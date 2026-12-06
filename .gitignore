@@ -4,8 +4,14 @@ linux/native/darpan-capture
 linux/packaging/cache/
 mac/.build/
 mac/build/
+windows/target/
 *.dmg
 *.deb
+*.exe
+*.dll
+*.msi
+# local toolchains and scratch kept inside the repo checkout
+.local/
 # python / editors / OS
 __pycache__/
 *.pyc

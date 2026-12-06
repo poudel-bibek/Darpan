@@ -1,0 +1,175 @@
+# CI for Darpan: runs on pull requests, pushes to main, and manual dispatch.
+#
+# Jobs:
+#   privacy       - verifies no personal data, IPs, emails, or home paths appear in tracked files.
+#   linux         - builds darpan-capture and runs host (Xvfb), browser CDP, APT, and fake_host tests.
+#   mac           - builds libtailscale + Darpan for Mac and runs SelfTest on macOS.
+#   windows-core  - tests darpan-core (Rust), darpan-net (Go), cross-builds darpan-net.exe with
+#                   path-leak verification, and runs fake_host self-check on x64 and ARM64 Windows.
+#                   (Wave 2 extends this workflow with darpan-win, UI CDP tests, and Inno Setup.)
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  privacy:
+    name: Privacy check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check for private data
+        run: bash scripts/check-private-data.sh
+
+  linux:
+    name: Linux host & web client
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install headless Xvfb, GStreamer, and packaging test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            xvfb x11-xserver-utils xclip \
+            libx11-6 libxext6 libxdamage1 libxfixes3 libxrender1 libxtst6 \
+            python3-gi python3-pil gir1.2-gstreamer-1.0 \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-ugly gstreamer1.0-x gstreamer1.0-libav \
+            libopus0 apt-utils dpkg-dev gnupg
+
+      - name: Build native capture/encoder helper
+        run: make -C linux/native
+
+      - name: Host end-to-end tests (private Xvfb)
+        run: python3 linux/tools/test_host.py
+
+      - name: Browser client CDP end-to-end tests
+        run: node linux/tools/webclient_test.mjs
+
+      - name: Signed APT index tests
+        run: python3 linux/tools/apt_test.py
+
+      - name: Cross-platform fake_host self-check
+        run: python3 tools/fake_host.py --self-check
+
+  mac:
+    name: Mac client (SelfTest)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # mac/tailscale/build-libtailscale.sh pins tailscale.com v1.94.1 (Go 1.25).
+      - name: Set up Go for libtailscale
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Cache libtailscale archive
+        uses: actions/cache@v4
+        with:
+          path: mac/.build/libtailscale
+          key: libtailscale-${{ runner.os }}-${{ hashFiles('mac/tailscale/build-libtailscale.sh') }}
+
+      - name: Build libtailscale
+        run: bash mac/tailscale/build-libtailscale.sh
+
+      - name: Build Mac app and run SelfTest
+        run: |
+          cd mac
+          swift build
+          swift run SelfTest
+
+  windows-core:
+    name: Windows core (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            goarch: amd64
+            runner: windows-latest
+          - arch: arm64
+            goarch: arm64
+            runner: windows-11-arm
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            windows/target/
+          key: cargo-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('windows/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: windows/tailnet/go.mod
+          cache-dependency-path: windows/tailnet/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run darpan-core unit tests
+        run: cargo test --manifest-path windows/Cargo.toml -p darpan-core
+
+      - name: Run darpan-net Go unit tests
+        run: |
+          cd windows/tailnet
+          go test -v ./...
+
+      - name: Build darpan-net.exe and verify zero path leaks
+        env:
+          ARCHS: ${{ matrix.goarch }}
+        run: bash windows/tailnet/build.sh
+
+      - name: Run fake_host self-check
+        run: python tools/fake_host.py --self-check

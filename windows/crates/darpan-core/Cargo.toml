@@ -1,0 +1,19 @@
+[package]
+name = "darpan-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OS-agnostic Darpan v1 client core (protocol, auth, Annex-B, input, audio, files, updates)"
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "2"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+url = "2"
