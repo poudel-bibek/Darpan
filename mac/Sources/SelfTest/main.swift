@@ -8,6 +8,7 @@ inputTests()
 audioTests()
 updateTests()
 filesTests()
+hostTests()
 
 print(failures == 0 ? "PASS: \(checks) checks" : "FAILED: \(failures) of \(checks) checks")
 exit(failures == 0 ? 0 : 1)

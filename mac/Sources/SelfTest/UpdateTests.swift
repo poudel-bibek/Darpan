@@ -48,6 +48,21 @@ func updateTests() {
         eq(run(manifest(url: "https://example.com/\(repo)/releases/download/v1.3.0/Darpan.dmg")).failure, .url, "other host refused")
         eq(run(manifest(url: "https://github.com/other/Darpan/releases/download/v1.3.0/Darpan.dmg")).failure, .url, "other repository refused")
         eq(run(manifest(url: "https://github.com/\(repo)/releases/download/v1.3.0/Other.dmg")).failure, .url, "other file refused")
+        eq((try? run(manifest(url: "https://github.com/\(repo)/releases/download/v2.1.0/Darpan-macOS-Full.dmg")).get())?.build, 4,
+           "Full App intuitive asset name accepted")
+        eq(run(manifest(url: "https://github.com/\(repo)/releases/download/v2.1.0/Darpan-macOS-Host.dmg")).failure, .url,
+           "Full App rejects Host-Only asset")
+        let hostJSON = manifest("2.1.0", build: "13", url: "https://github.com/\(repo)/releases/download/v2.1.0/Darpan-macOS-Host.dmg")
+        let hostOK = try? UpdateManifest.verify(json: hostJSON, signature: sign(hostJSON), publicKey: pub, repo: repo,
+                                                currentVersion: "2.0.0", currentBuild: 12, macOS: sonoma,
+                                                allowedAssets: UpdateManifest.hostAppAssets)
+        eq(hostOK?.version, "2.1.0", "Host Only accepts Darpan-macOS-Host.dmg")
+        let fullOnHost = Result {
+            try UpdateManifest.verify(json: manifest("2.1.0", build: "13"), signature: sign(manifest("2.1.0", build: "13")),
+                                      publicKey: pub, repo: repo, currentVersion: "2.0.0", currentBuild: 12,
+                                      macOS: sonoma, allowedAssets: UpdateManifest.hostAppAssets)
+        }.mapError { $0 as! UpdateManifest.Problem }
+        eq(fullOnHost.failure, .url, "Host Only rejects Full App Darpan.dmg")
         eq((try? run(manifest(url: "https://github.com/\(repo.uppercased())/releases/download/v1.3.0/Darpan.dmg")).get())?.build, 4,
            "repository compared without case")
         eq(run(manifest(minOS: "15.0")).failure, .macOS, "needs a newer macOS")

@@ -1,0 +1,171 @@
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import DarpanCore
+import Foundation
+import ScreenCaptureKit
+
+/// Abstract capture backend so `HostController` can swap cleanly between real `ScreenCaptureKit`
+/// (`CaptureEngine`) and deterministic headless test frames (`SyntheticCapture`).
+public protocol CaptureSource: AnyObject {
+    var onVideoFrame: ((CVPixelBuffer, CMTime, UInt64) -> Void)? { get set }
+    var onAudioSample: ((CMSampleBuffer, UInt64) -> Void)? { get set }
+    var onAudioPCM: (([Float], [Float], UInt64) -> Void)? { get set }
+    var onStopped: ((Error) -> Void)? { get set }
+
+    func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, captureAudio: Bool) async throws
+    func stop() async
+}
+
+/// Real macOS display + system audio capture backed by `ScreenCaptureKit`.
+///
+/// Safety invariants:
+/// - Pre-checks `CGPreflightScreenCaptureAccess()` and wraps `SCShareableContent` with a 5 s
+///   timeout so an ungranted process never hangs indefinitely.
+/// - Never calls `SCStream.updateConfiguration` on a running stream (which can wedge `stopCapture()`):
+///   every FPS, display, or audio change stops the stream, drains its sample-handler queues, and
+///   starts a fresh `SCStream`.
+/// - Drops `.idle` / non-`.complete` frames so static desktops send zero redundant frames.
+public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStreamDelegate {
+    public enum CaptureError: Error, LocalizedError {
+        case permissionDenied
+        case shareableContentTimeout
+        case displayNotFound
+
+        public var errorDescription: String? {
+            switch self {
+            case .permissionDenied:
+                return "Screen Recording permission is required. Enable Darpan in System Settings › Privacy & Security › Screen & System Audio Recording, then relaunch."
+            case .shareableContentTimeout:
+                return "Timed out waiting for ScreenCaptureKit display list."
+            case .displayNotFound:
+                return "No active display is available to capture."
+            }
+        }
+    }
+
+    public var onVideoFrame: ((CVPixelBuffer, CMTime, UInt64) -> Void)?
+    public var onAudioSample: ((CMSampleBuffer, UInt64) -> Void)?
+    public var onAudioPCM: (([Float], [Float], UInt64) -> Void)?
+    public var onStopped: ((Error) -> Void)?
+
+    private let videoQueue = DispatchQueue(label: "dev.darpan.host.sck.video", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "dev.darpan.host.sck.audio", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private var stream: SCStream?
+
+    public override init() {
+        super.init()
+    }
+
+    public func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, captureAudio: Bool) async throws {
+        await stop()
+
+        guard CGPreflightScreenCaptureAccess() else {
+            throw CaptureError.permissionDenied
+        }
+        guard let content = await Self.fetchShareableContent(timeoutSeconds: 5.0) else {
+            throw CaptureError.shareableContentTimeout
+        }
+        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+            throw CaptureError.displayNotFound
+        }
+
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        config.width = max(2, width & ~1)
+        config.height = max(2, height & ~1)
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, min(120, fps))))
+        config.queueDepth = 5
+        config.showsCursor = false
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.capturesAudio = captureAudio
+        config.excludesCurrentProcessAudio = true
+        config.sampleRate = Int(AudioEncoder.sampleRate)
+        config.channelCount = Int(AudioEncoder.channels)
+
+        let created = SCStream(filter: filter, configuration: config, delegate: self)
+        try created.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        if captureAudio {
+            try created.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        }
+
+        stateLock.lock()
+        stream = created
+        stateLock.unlock()
+
+        do {
+            try await created.startCapture()
+        } catch {
+            stateLock.lock()
+            if stream === created { stream = nil }
+            stateLock.unlock()
+            throw error
+        }
+    }
+
+    public func stop() async {
+        stateLock.lock()
+        let current = stream
+        stream = nil
+        stateLock.unlock()
+
+        guard let current else { return }
+        try? await current.stopCapture()
+        // Drain both callback queues so no stale frame reaches a freshly recreated encoder.
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            videoQueue.async { c.resume() }
+        }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            audioQueue.async { c.resume() }
+        }
+    }
+
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        let captureUs = UInt64(Clock.nowMs() * 1000)
+        switch type {
+        case .screen:
+            guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+                  let statusRaw = attachments.first?[.status] as? Int,
+                  let status = SCFrameStatus(rawValue: statusRaw),
+                  status == .complete,
+                  let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            onVideoFrame?(pixelBuffer, pts, captureUs)
+        case .audio:
+            onAudioSample?(sampleBuffer, captureUs)
+        @unknown default:
+            break
+        }
+    }
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        stateLock.lock()
+        let isCurrent = (self.stream === stream)
+        if isCurrent { self.stream = nil }
+        stateLock.unlock()
+        guard isCurrent else { return }
+        onStopped?(error)
+    }
+
+    private static func fetchShareableContent(timeoutSeconds: Double) async -> SCShareableContent? {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var finished = false
+            let finish: (SCShareableContent?) -> Void = { value in
+                lock.lock()
+                let first = !finished
+                finished = true
+                lock.unlock()
+                if first { continuation.resume(returning: value) }
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) {
+                finish(nil)
+            }
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in
+                finish(content)
+            }
+        }
+    }
+}

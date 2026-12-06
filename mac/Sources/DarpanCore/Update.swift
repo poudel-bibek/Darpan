@@ -14,16 +14,24 @@ public struct UpdateManifest: Equatable {
         self.version = version; self.build = build; self.url = url; self.sha256 = sha256; self.minMacOS = minMacOS
     }
 
+    /// Ed25519 raw 32-byte public half of the release signing key.
+    public static let releasePublicKey = Data(base64Encoded: "25WwdShAmjlKpC4Y0JyLHxjEPnF5YsFf09FTXDg9G4w=")!
+    /// Allowed release DMG names for the Full App (`darpan-mac.json`).
+    public static let fullAppAssets = ["Darpan-macOS-Full.dmg", "Darpan.dmg"]
+    /// Allowed release DMG names for the Host-Only App (`darpan-mac-host.json`).
+    public static let hostAppAssets = ["Darpan-macOS-Host.dmg"]
+
     public enum Problem: Error, Equatable {
         case signature, format, notNewer, url, macOS
     }
 
-    /// `json`: the exact bytes fetched; `signature`: the base64 text of `darpan-mac.json.sig`.
-    /// `repo`: "owner/name" of the GitHub repository the DMG must come from (GitHub names ignore
-    /// case, and so does this). The signature is
-    /// checked before anything is parsed.
+    /// `json`: the exact bytes fetched; `signature`: the base64 text of `darpan-mac.json.sig`
+    /// (or `darpan-mac-host.json.sig`). `repo`: "owner/name" of the GitHub repository the DMG must
+    /// come from (GitHub names ignore case, and so does this). The signature is checked before
+    /// anything is parsed.
     public static func verify(json: Data, signature: Data, publicKey: Data, repo: String,
-                              currentVersion: String, currentBuild: Int, macOS: OperatingSystemVersion) throws -> UpdateManifest {
+                              currentVersion: String, currentBuild: Int, macOS: OperatingSystemVersion,
+                              allowedAssets: [String] = UpdateManifest.fullAppAssets) throws -> UpdateManifest {
         guard let text = String(data: signature, encoding: .utf8),
               let sig = Data(base64Encoded: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey),
@@ -35,7 +43,9 @@ public struct UpdateManifest: Equatable {
               let sha = o["sha256"] as? String, sha.count == 64, sha.allSatisfy(\.isHexDigit),
               let minOS = o["min_macos"] as? String, let m = Self.parts(minOS) else { throw Problem.format }
         guard url.scheme == "https", url.host == "github.com", url.query == nil,
-              url.path.lowercased().hasPrefix("/\(repo.lowercased())/releases/download/"), url.lastPathComponent == "Darpan.dmg" else { throw Problem.url }
+              !url.pathComponents.contains(".."),
+              url.path.lowercased().hasPrefix("/\(repo.lowercased())/releases/download/"),
+              allowedAssets.contains(url.lastPathComponent) else { throw Problem.url }
         let current = Self.parts(currentVersion) ?? [0, 0, 0]
         guard v.lexicographicallyPrecedes(current) == false,
               v != current || build > currentBuild else { throw Problem.notNewer }

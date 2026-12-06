@@ -1,10 +1,14 @@
 import AppKit
+import Combine
 import DarpanCore
+import DarpanHost
 
 /// App lifecycle: the connect window, which stays (any computer in it connects, each in a window of
 /// its own), the sessions, the menu bar.
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var connectWindow: ConnectWindowController!
+    private var hostMenu: HostStatusMenu?
+    private var shareWatch: AnyCancellable?
     /// Every computer connected or connecting, each in its own window.
     private var sessions: [Session] = []
     /// The one the connect window is connecting: its progress and failure show there.
@@ -43,7 +47,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NotificationCenter.default.addObserver(self, selector: #selector(windowBecameMain(_:)),
                                                name: NSWindow.didBecomeMainNotification, object: nil)
         connectWindow.model.autoConnect(environment: ProcessInfo.processInfo.environment)
+        Updater.shared.configure(.fullApp, autoCheckEnabled: { Settings.shared.checkUpdates })
         Updater.shared.start()
+        let menu = HostStatusMenu(host: .shared, net: .shared, updater: .shared, displayName: AppInfo.name) { [weak self] in
+            self?.connectWindow.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        hostMenu = menu
+        shareWatch = HostController.shared.$isSharing
+            .receive(on: DispatchQueue.main)
+            .sink { sharing in menu.setVisible(sharing) }
+        if HostController.savedSharingEnabled {
+            HostController.shared.startSharing()
+        }
         #if DEBUG
         DebugHooks.install(self)
         if ProcessInfo.processInfo.environment["DARPAN_DEBUG_FILES_WINDOW"] != nil {   // the Files window alone, for screenshots
@@ -61,14 +77,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        HostController.shared.stopSharing()
         Tailnet.shared.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !sessions.isEmpty else { return .terminateNow }
-        // Say goodbye properly: each host ends its session (and restores its resolution) at once.
+        let hasActiveWork = !sessions.isEmpty || HostController.shared.isSharing
+        guard hasActiveWork else { return .terminateNow }
+        // Say goodbye properly: close viewer sessions and tear down any active host stream/input.
         terminating = true
         for s in sessions { s.end() }
+        if HostController.shared.isSharing { HostController.shared.stopSharing() }
+        guard !sessions.isEmpty else { return .terminateNow }
         // A run-loop timer, not a main-queue block: terminate() may have been called from inside a
         // main-queue block, and the main queue doesn't run another block until that one returns.
         let t = Timer(timeInterval: 0.3, repeats: false) { _ in NSApp.reply(toApplicationShouldTerminate: true) }
@@ -154,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             .applicationName: AppInfo.name,
             .applicationVersion: DarpanVersion.string,
             .version: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1",
-            .credits: NSAttributedString(string: "Your Linux desktop on this Mac, over Tailscale.",
+            .credits: NSAttributedString(string: "Fast, private remote desktop over Tailscale.",
                                          attributes: [.font: NSFont.systemFont(ofSize: 11),
                                                       .foregroundColor: NSColor.secondaryLabelColor]),
         ])
