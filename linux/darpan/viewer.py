@@ -5,14 +5,17 @@ Contains:
   `snapshot.append_scaled_texture` (NEAREST on 1:1 / integer physical match, TRILINEAR/LINEAR
   otherwise) with client-drawn remote cursors.
 * `ViewerWindow`: full interactive remote desktop session (keyboard via evdev+8 inverted from
-  keymap.py, mouse/scroll, clipboard sync with 0 Hz idle overhead, floating overlay toolbar for
-  display/fit/monitors/quality/4:4:4/audio/fullscreen, drag-and-drop file upload, and Files dialog).
-* `FilesDialog`: dual-pane local <-> remote /fs/ file browser with conflict prompt, progress, cancel.
+  keymap.py, mouse/touchpad scroll, clipboard sync with 0 Hz idle overhead & 1 MiB cap, floating
+  overlay toolbar for display/fit/monitors/quality/4:4:4/audio/fullscreen, drag-and-drop file
+  upload, and Files dialog).
+* `FilesDialog`: dual-pane local <-> remote /fs/ file browser with async directory scans,
+  path-traversal containment, conflict prompt, transfer queue, and cancel.
 * `ConnectPage`: native Adwaita peer list + saved hosts + manual connect embedded in `gui.py`.
 """
 import logging
 import os
 import posixpath
+import stat
 import subprocess
 import threading
 import time
@@ -40,6 +43,7 @@ for _w3c_code, _evdev_code in keymap.EVDEV.items():
 _GTK_TO_DOM_BUTTON = {1: 0, 2: 1, 3: 2, 8: 3, 9: 4}
 
 _EMOJIS = ("", "💻", "🖥️", "🚀", "🏠", "🏢", "⚡", "🎮", "🛠️")
+_MAX_CLIP_BYTES = 1 << 20
 
 _HAS_BGRX_FORMAT = hasattr(Gdk.MemoryFormat, "B8G8R8X8")
 _PIXEL_FORMAT = "BGRx" if _HAS_BGRX_FORMAT else "BGRA"
@@ -239,6 +243,10 @@ class FilesDialog(Adw.Window):
         self.remote_dir = "/"
         self._cancel_ev = None
         self._busy = False
+        self._closed = False
+        self._local_gen = 0
+        self._remote_gen = 0
+        self._upload_queue = []
 
         self.toasts = Adw.ToastOverlay()
         toolbar = Adw.ToolbarView()
@@ -277,7 +285,6 @@ class FilesDialog(Adw.Window):
             extra_btn=("go-previous-symbolic", "Download selected file", self._download_selected),
             mkdir_cb=self._remote_mkdir,
         )
-        # Allow dropping local files directly onto the remote list to upload.
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("drop", self._on_remote_drop)
         right.add_controller(drop)
@@ -301,9 +308,17 @@ class FilesDialog(Adw.Window):
         toolbar.set_content(root)
         self.toasts.set_child(toolbar)
         self.set_content(self.toasts)
+        self.connect("close-request", self._on_close_request)
 
         self._refresh_local()
         self._init_remote()
+
+    def _on_close_request(self, _win):
+        self._closed = True
+        self._upload_queue.clear()
+        if self._cancel_ev is not None:
+            self._cancel_ev.set()
+        return False
 
     def _build_pane(self, title, path_lbl, listbox, *, on_up, on_refresh, extra_btn, mkdir_cb=None):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=8, margin_end=8, margin_top=8, margin_bottom=8)
@@ -342,7 +357,8 @@ class FilesDialog(Adw.Window):
         return box
 
     def _toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+        if not self._closed:
+            self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
 
     def _clear_list(self, lb):
         while (row := lb.get_first_child()) is not None:
@@ -364,28 +380,42 @@ class FilesDialog(Adw.Window):
         row.set_child(box)
         return row
 
-    # ---- local pane
+    # ---- local pane (scanned off GTK main thread; skips FIFOs/sockets/devices)
     def _refresh_local(self):
-        self.local_path_lbl.set_label(self.local_dir)
-        self._clear_list(self.local_list)
-        try:
+        target = self.local_dir
+        self.local_path_lbl.set_label(target)
+        self._local_gen += 1
+        gen = self._local_gen
+
+        def scan():
             entries = []
-            with os.scandir(self.local_dir) as it:
+            with os.scandir(target) as it:
                 for de in it:
                     if de.name.startswith("."):
                         continue
                     try:
                         st = de.stat()
-                        kind = "d" if de.is_dir() else "f"
-                        size = st.st_size if kind == "f" else 0
                     except OSError:
                         continue
-                    entries.append((de.name, kind, size))
+                    if stat.S_ISDIR(st.st_mode):
+                        entries.append((de.name, "d", 0))
+                    elif stat.S_ISREG(st.st_mode):
+                        entries.append((de.name, "f", st.st_size))
             entries.sort(key=lambda e: (e[1] != "d", e[0].casefold()))
-            for name, kind, size in entries:
+            return entries
+
+        def done(res):
+            if self._closed or gen != self._local_gen:
+                return False
+            if isinstance(res, Exception):
+                self._toast("Cannot read folder: %s" % res)
+                return False
+            self._clear_list(self.local_list)
+            for name, kind, size in res:
                 self.local_list.append(self._make_entry_row(name, kind, size))
-        except OSError as e:
-            self._toast("Cannot read folder: %s" % e)
+            return False
+
+        _bg(scan, done)
 
     def _local_up(self):
         parent = os.path.dirname(self.local_dir.rstrip("/")) or "/"
@@ -408,6 +438,8 @@ class FilesDialog(Adw.Window):
             return fut.result(timeout=10.0)
 
         def done(res):
+            if self._closed:
+                return False
             if isinstance(res, Exception):
                 self._toast("File access unavailable: %s" % res)
                 return False
@@ -419,22 +451,26 @@ class FilesDialog(Adw.Window):
         _bg(fetch, done)
 
     def _refresh_remote(self):
-        if self.fs_client is None:
+        if self.fs_client is None or self._closed:
             return
         target = self.remote_dir
         self.remote_path_lbl.set_label(target)
+        self._remote_gen += 1
+        gen = self._remote_gen
 
         def fetch():
             return self.session.call_coro(self.fs_client.list_dir(target)).result(timeout=20.0)
 
         def done(res):
+            if self._closed or gen != self._remote_gen:
+                return False
             if isinstance(res, Exception):
                 self._toast("Cannot list remote folder: %s" % res)
                 return False
             self._clear_list(self.remote_list)
             for ent in res.get("entries") or []:
                 name = ent.get("name") or ""
-                if name.startswith("."):
+                if name.startswith(".") or not viewer_net.validate_remote_name(name, deep=False):
                     continue
                 self.remote_list.append(self._make_entry_row(name, ent.get("type", "f"), int(ent.get("size") or 0)))
             return False
@@ -449,6 +485,8 @@ class FilesDialog(Adw.Window):
 
     def _on_remote_activated(self, _lb, row):
         name, kind, _ = row._entry
+        if not viewer_net.validate_remote_name(name, deep=False):
+            return
         if kind == "d":
             self.remote_dir = posixpath.join(self.remote_dir, name)
             self._refresh_remote()
@@ -468,20 +506,23 @@ class FilesDialog(Adw.Window):
         d.add_response("create", "Create")
         d.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
         d.set_default_response("create")
+        base_remote = self.remote_dir
 
         def on_resp(_dlg, resp):
-            if resp != "create":
+            if resp != "create" or self._closed:
                 return
             name = entry.get_text().strip()
-            if not name or "/" in name:
+            if not viewer_net.validate_remote_name(name, deep=False):
                 self._toast("Invalid folder name")
                 return
-            target = posixpath.join(self.remote_dir, name)
+            target = posixpath.join(base_remote, name)
 
             def mk():
                 return self.session.call_coro(self.fs_client.mkdir(target)).result(timeout=15.0)
 
             def done(res):
+                if self._closed:
+                    return False
                 if isinstance(res, Exception):
                     self._toast("Couldn't create folder: %s" % res)
                 else:
@@ -504,9 +545,11 @@ class FilesDialog(Adw.Window):
     def _end_xfer(self):
         self._busy = False
         self._cancel_ev = None
-        self.xfer_revealer.set_reveal_child(False)
+        if not self._closed:
+            self.xfer_revealer.set_reveal_child(False)
 
     def _on_cancel_xfer(self, _btn):
+        self._upload_queue.clear()
         if self._cancel_ev:
             self._cancel_ev.set()
 
@@ -532,47 +575,66 @@ class FilesDialog(Adw.Window):
         files = [f.get_path() for f in val.get_files() if f.get_path() and os.path.isfile(f.get_path())]
         if not files:
             return False
-        self._start_upload(files[0])
+        dest_remote = self.remote_dir
+        for p in files:
+            self._upload_queue.append((p, posixpath.join(dest_remote, os.path.basename(p))))
+        if not self._busy:
+            self._drain_upload_queue()
         return True
 
-    def _start_upload(self, local_path, exists="fail"):
-        if self.fs_client is None or self._busy:
+    def _drain_upload_queue(self):
+        if self._closed or self._busy or not self._upload_queue:
+            return
+        local_path, remote_path = self._upload_queue.pop(0)
+        self._start_upload(local_path, remote_path=remote_path)
+
+    def _start_upload(self, local_path, remote_path=None, exists="fail"):
+        if self.fs_client is None or self._busy or self._closed:
             return
         name = os.path.basename(local_path)
-        remote_path = posixpath.join(self.remote_dir, name)
+        remote_target = remote_path or posixpath.join(self.remote_dir, name)
         self._begin_xfer("Uploading %s…" % name)
         cancel_ev = self._cancel_ev
 
         def progress(sent, total):
-            frac = (sent / total) if total > 0 else 1.0
-            GLib.idle_add(self.xfer_bar.set_fraction, min(1.0, frac))
+            frac = min(1.0, (sent / total) if total > 0 else 1.0)
+            def upd():
+                if not self._closed:
+                    self.xfer_bar.set_fraction(frac)
+                return False
+            GLib.idle_add(upd)
 
         def work():
             return self.session.call_coro(
-                self.fs_client.upload_file(local_path, remote_path, exists=exists, progress_cb=progress, cancel_ev=cancel_ev)
+                self.fs_client.upload_file(local_path, remote_target, exists=exists, progress_cb=progress, cancel_ev=cancel_ev)
             ).result()
 
         def done(res):
             self._end_xfer()
+            if self._closed:
+                return False
             if isinstance(res, viewer_net.FsError) and res.status == 409 and res.code == "exists":
-                self._prompt_conflict(local_path, name)
+                self._prompt_conflict(local_path, remote_target, name)
                 return False
             if isinstance(res, Exception):
                 if cancel_ev and cancel_ev.is_set():
                     self._toast("Upload cancelled")
                 else:
                     self._toast("Upload failed: %s" % res)
+                self._drain_upload_queue()
                 return False
             self._toast("Uploaded %s" % os.path.basename(res.get("path") or name))
             self._refresh_remote()
+            self._drain_upload_queue()
             return False
 
         _bg(work, done)
 
-    def _prompt_conflict(self, local_path, name):
+    def _prompt_conflict(self, local_path, remote_path, name):
+        parent_dir = posixpath.dirname(remote_path) or "/"
         d = Adw.AlertDialog(
             heading="File already exists",
-            body="“%s” is already in %s." % (name, self.remote_dir),
+            body="“%s” is already in %s." % (name, parent_dir),
         )
         d.add_response("cancel", "Cancel")
         d.add_response("rename", "Keep both")
@@ -582,30 +644,47 @@ class FilesDialog(Adw.Window):
         d.set_default_response("rename")
 
         def on_resp(_dlg, resp):
+            if self._closed:
+                return
             if resp in ("rename", "replace"):
-                self._start_upload(local_path, exists=resp)
+                self._start_upload(local_path, remote_path=remote_path, exists=resp)
+            else:
+                self._drain_upload_queue()
 
         d.connect("response", on_resp)
         d.present(self)
 
     def _start_download(self, remote_path, name):
-        if self.fs_client is None or self._busy:
+        if self.fs_client is None or self._busy or self._closed:
             return
-        local_path = os.path.join(self.local_dir, name)
+        dest_dir = self.local_dir
+        try:
+            local_path = viewer_net.safe_local_join(dest_dir, name, deep=False)
+        except viewer_net.FsError as e:
+            self._toast("Refused unsafe filename: %s" % e)
+            return
         self._begin_xfer("Downloading %s…" % name)
         cancel_ev = self._cancel_ev
 
         def progress(got, total):
-            frac = (got / total) if total > 0 else 1.0
-            GLib.idle_add(self.xfer_bar.set_fraction, min(1.0, frac))
+            frac = min(1.0, (got / total) if total > 0 else 1.0)
+            def upd():
+                if not self._closed:
+                    self.xfer_bar.set_fraction(frac)
+                return False
+            GLib.idle_add(upd)
 
         def work():
             return self.session.call_coro(
-                self.fs_client.download_file(remote_path, local_path, progress_cb=progress, cancel_ev=cancel_ev)
+                self.fs_client.download_file(
+                    remote_path, local_path, progress_cb=progress, cancel_ev=cancel_ev, dest_dir=dest_dir,
+                )
             ).result()
 
         def done(res):
             self._end_xfer()
+            if self._closed:
+                return False
             if isinstance(res, Exception):
                 if cancel_ev and cancel_ev.is_set():
                     self._toast("Download cancelled")
@@ -644,7 +723,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         host_label = rec.get("custom_name") or rec.get("host") or viewer_keys.parse_origin(self.origin)[1]
         super().__init__(application=app, title="%s — Darpan" % host_label, default_width=1200, default_height=760)
 
-        prefs = rec.get("settings") or {}
+        prefs = rec.get("settings") if isinstance(rec.get("settings"), dict) else {}
         self.bitrate = int(prefs.get("bitrate", self.saved_hosts.get_pref("bitrate", 15000)))
         self.fps = int(prefs.get("fps", self.saved_hosts.get_pref("fps", 60)))
         self.full_gpu = bool(prefs.get("full_gpu", False))
@@ -665,13 +744,16 @@ class ViewerWindow(Adw.ApplicationWindow):
         self._paint_scheduled = False
         self._paint_lock = threading.Lock()
         self._held_keys = set()
+        self._pressed_buttons = set()
         self._pending_move = None
         self._move_tick_id = 0
         self._remote_clip = ""
+        self._ignore_clip_echo = None
         self._last_sent_clip = None
         self._clip_handler_id = 0
+        self._lockout_timer_id = 0
+        self._lockout_remaining = 0
         self._files_dialog = None
-        self._fullscreen = False
         self._closed = False
         self._paused_for_suspend = False
 
@@ -681,6 +763,7 @@ class ViewerWindow(Adw.ApplicationWindow):
             pixel_format=_PIXEL_FORMAT,
         )
         self.audio_player = viewer_media.AudioPlayer(headless=self._headless_audio)
+        self.audio_player.set_enabled(self.audio_on)
         self.session = None
 
         # --- UI layout
@@ -786,38 +869,93 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.connect("close-request", self._on_close_request)
         if self.find_property("suspended") is not None:
             self.connect("notify::suspended", self._on_suspended_changed)
+        if self.find_property("fullscreened") is not None:
+            self.connect("notify::fullscreened", self._on_fullscreened_changed)
 
         if auto_connect:
             self.connect_session(password=password)
 
     # ---------------------------------------------------------------- session lifecycle
 
-    def connect_session(self, password=None, remember=True):
-        if self.session is not None:
-            self.session.stop()
-            self.session = None
+    def _clear_lockout_timer(self):
+        if self._lockout_timer_id:
+            GLib.source_remove(self._lockout_timer_id)
+            self._lockout_timer_id = 0
+        self._lockout_remaining = 0
+
+    def _start_lockout_countdown(self, seconds):
+        self._clear_lockout_timer()
+        self._lockout_remaining = max(0, int(seconds))
+        if self._lockout_remaining <= 0:
+            self.retry_btn.set_sensitive(True)
+            return
+        self.retry_btn.set_sensitive(False)
+        self.card_sub.set_label("Locked out for %d s" % self._lockout_remaining)
+
+        def tick():
+            if self._closed:
+                self._lockout_timer_id = 0
+                return False
+            self._lockout_remaining -= 1
+            if self._lockout_remaining <= 0:
+                self._lockout_timer_id = 0
+                self.card_sub.set_label("Lockout ended. You can reconnect now.")
+                self.retry_btn.set_sensitive(True)
+                return False
+            self.card_sub.set_label("Locked out for %d s" % self._lockout_remaining)
+            return True
+
+        self._lockout_timer_id = GLib.timeout_add_seconds(1, tick)
+
+    def _mark_disconnected_ui(self):
         self.connected = False
-        self.decoder.reset()
+        self._held_keys.clear()
+        self._pressed_buttons.clear()
+        self.audio_btn.set_sensitive(False)
+        self.files_btn.set_sensitive(False)
+        self._detach_clipboard()
         self.audio_player.stop()
+
+    def connect_session(self, password=None, remember=True):
+        self._clear_lockout_timer()
+        old = self.session
+        self.session = None
+        if old is not None:
+            old.stop()
+        self._mark_disconnected_ui()
+        self.decoder.reset()
+        self.audio_player.set_enabled(self.audio_on)
         self._show_status("Connecting…", self.origin, spinning=True)
 
+        sess_holder = [None]
+
+        def ui_cb(fn):
+            def dispatch(*args):
+                s = sess_holder[0]
+                def run():
+                    if not self._closed and s is self.session:
+                        fn(*args)
+                    return False
+                GLib.idle_add(run)
+            return dispatch
+
         callbacks = {
-            "on_state": lambda st, detail: GLib.idle_add(self._on_net_state, st, detail),
-            "on_ok": lambda msg: GLib.idle_add(self._on_ok, msg),
-            "on_denied": lambda reason, retry: GLib.idle_add(self._on_denied, reason, retry),
-            "on_stream": self._on_stream_bg,
-            "on_video": self._on_video_bg,
-            "on_audio_packet": self._on_audio_packet_bg,
-            "on_audio_state": lambda active, info: GLib.idle_add(self._on_audio_state, active, info),
-            "on_modes": lambda msg: GLib.idle_add(self._on_modes, msg),
-            "on_cursor": lambda cid, cur: GLib.idle_add(self._on_cursor, cid, cur),
-            "on_clip": lambda text, initial: GLib.idle_add(self._on_remote_clip, text, initial),
-            "on_stats": lambda msg: GLib.idle_add(self._on_stats, msg),
-            "on_latency": lambda rtt, offset: GLib.idle_add(self._on_latency, rtt, offset),
-            "on_notice": lambda level, text: GLib.idle_add(self._on_notice, level, text),
-            "on_bye": lambda reason, _c: GLib.idle_add(self._on_bye, reason),
+            "on_state": ui_cb(self._on_net_state),
+            "on_ok": ui_cb(self._on_ok),
+            "on_denied": ui_cb(self._on_denied),
+            "on_stream": lambda msg: self._on_stream_bg(sess_holder[0], msg),
+            "on_video": lambda sid, seq, fl, cus, pl: self._on_video_bg(sess_holder[0], sid, seq, fl, cus, pl),
+            "on_audio_packet": lambda fl, sl, cus, pl: self._on_audio_packet_bg(sess_holder[0], fl, sl, cus, pl),
+            "on_audio_state": ui_cb(self._on_audio_state),
+            "on_modes": ui_cb(self._on_modes),
+            "on_cursor": ui_cb(self._on_cursor),
+            "on_clip": ui_cb(self._on_remote_clip),
+            "on_stats": ui_cb(self._on_stats),
+            "on_latency": ui_cb(self._on_latency),
+            "on_notice": ui_cb(self._on_notice),
+            "on_bye": ui_cb(self._on_bye),
         }
-        self.session = viewer_net.ViewerSession(
+        sess = viewer_net.ViewerSession(
             self.origin,
             password=password,
             saved_hosts=self.saved_hosts,
@@ -830,7 +968,9 @@ class ViewerWindow(Adw.ApplicationWindow):
             allow_444=self.allow_444,
             callbacks=callbacks,
         )
-        self.session.start()
+        sess_holder[0] = sess
+        self.session = sess
+        sess.start()
 
     def _show_status(self, title, sub="", spinning=False, ask_pw=False, show_retry=False):
         self.card_title.set_label(title)
@@ -840,6 +980,8 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.card_spinner.set_spinning(spinning)
         self.pw_box.set_visible(ask_pw)
         self.retry_btn.set_visible(show_retry)
+        if show_retry:
+            self.retry_btn.set_sensitive(True)
         self.card.set_visible(True)
         if ask_pw:
             self.pw_entry.set_text("")
@@ -852,13 +994,12 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.connect_session(password=pw, remember=self.remember_row.get_active())
 
     def _on_net_state(self, state, detail):
-        if self._closed:
-            return False
         if state == "connecting":
             self._show_status("Connecting…", str(detail or self.origin), spinning=True)
         elif state == "authenticating":
             self._show_status("Signing in…", str(detail or ""), spinning=True)
         elif state == "auth_required":
+            self._mark_disconnected_ui()
             info = detail if isinstance(detail, dict) else {}
             host = info.get("host") or self.host_lbl.get_label()
             reason = info.get("reason")
@@ -866,33 +1007,33 @@ class ViewerWindow(Adw.ApplicationWindow):
                 sub = "That password didn’t match. Try again."
             elif reason == "changed":
                 sub = "This computer’s password changed. Enter the new password:"
+            elif reason == "keyring":
+                sub = "Keyring was unavailable. Enter the password for %s:" % host
             else:
                 sub = "Enter the access password for %s:" % host
             self._show_status("Password required", sub, spinning=False, ask_pw=True)
         elif state == "reconnecting":
-            self.connected = False
+            self._mark_disconnected_ui()
             self._show_status("Reconnecting…", "Waiting for host…", spinning=True)
         elif state == "disconnected":
-            self.connected = False
-            self._detach_clipboard()
+            self._mark_disconnected_ui()
             info = detail if isinstance(detail, dict) else {}
             reason = info.get("reason") or ("Disconnected by host" if info.get("code") == 4003 else "Connection closed")
             self._show_status("Disconnected", reason, spinning=False, show_retry=True)
         elif state == "error":
-            self.connected = False
-            self._detach_clipboard()
+            self._mark_disconnected_ui()
             if isinstance(detail, dict):
                 reason = detail.get("reason") or "error"
-                retry = detail.get("retry") or 0
+                retry = int(detail.get("retry") or 0)
                 sub = "Locked out for %d s" % retry if reason == "locked" else str(reason)
+                self._show_status("Couldn’t connect", sub, spinning=False, show_retry=True)
+                if reason == "locked" and retry > 0:
+                    self._start_lockout_countdown(retry)
             else:
-                sub = str(detail)
-            self._show_status("Couldn’t connect", sub, spinning=False, show_retry=True)
-        return False
+                self._show_status("Couldn’t connect", str(detail), spinning=False, show_retry=True)
 
     def _on_ok(self, msg):
-        if self._closed:
-            return False
+        self._clear_lockout_timer()
         self.connected = True
         caps = set(msg.get("caps") or [])
         self.audio_btn.set_sensitive("audio" in caps)
@@ -900,44 +1041,46 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.canvas.clear_cursor_cache()
         self._attach_clipboard()
         self.canvas.grab_focus()
-        return False
 
     def _on_denied(self, reason, retry):
         if reason == "locked":
             self._toast("Too many attempts — wait %d s" % retry)
         elif reason == "busy":
             self._toast("Host already has the maximum number of viewers")
-        return False
 
-    def _on_stream_bg(self, msg):
-        # Reset decoder cleanly on the network thread before frames of the new stream arrive.
+    def _on_stream_bg(self, sess, msg):
+        if sess is not self.session or self._closed:
+            return
         sid = int(msg.get("id") or 0)
         self.decoder.reset(stream_id=sid)
-        GLib.idle_add(self._on_stream_ui, msg)
+        def upd():
+            if not self._closed and sess is self.session:
+                self._on_stream_ui(msg)
+            return False
+        GLib.idle_add(upd)
 
     def _on_stream_ui(self, msg):
         self.last_stream = msg
         self._update_stats_label()
-        return False
 
-    def _on_video_bg(self, stream_id, seq, flags, capture_us, payload):
-        if self._closed:
+    def _on_video_bg(self, sess, stream_id, seq, flags, capture_us, payload):
+        if sess is not self.session or self._closed:
             return
         self.decoder.push(payload, stream_id=stream_id, seq=seq, flags=flags, capture_us=capture_us)
 
     def _on_decoded_frame(self, frame):
         # Zero-queue flow control: ack ONLY after the frame has been decoded!
-        if self.session is not None and not self._closed:
-            self.session.call(self.session.client.send_ack, frame.stream_id, frame.seq)
+        sess = self.session
+        if sess is not None and not self._closed:
+            sess.call(sess.client.send_ack, frame.stream_id, frame.seq)
             self.frames_acked += 1
-        # Update capture->decode latency excluding REFRESH frames (PROTOCOL.md §3.4).
-        if not (frame.flags & viewer_net.FLAG_REFRESH) and self.session is not None:
-            off = self.session.client.clock_offset_us
-            if off is not None and frame.capture_us > 0:
-                now_host_us = time.monotonic() * 1_000_000.0 + off
-                lat = (now_host_us - frame.capture_us) / 1000.0
-                if 0.0 <= lat <= 2000.0:
-                    self.last_latency_ms = lat
+            if not (frame.flags & viewer_net.FLAG_REFRESH):
+                off = sess.client.clock_offset_us
+                if off is not None and frame.capture_us > 0:
+                    now_host_us = time.monotonic() * 1_000_000.0 + off
+                    lat = (now_host_us - frame.capture_us) / 1000.0
+                    if 0.0 <= lat <= 2000.0:
+                        self.last_latency_ms = lat
         with self._paint_lock:
             if not self._paint_scheduled:
                 self._paint_scheduled = True
@@ -957,47 +1100,42 @@ class ViewerWindow(Adw.ApplicationWindow):
         return False
 
     def _on_decoder_error(self, _text):
-        if self.session is not None and self.connected:
-            self.session.call(self.session.client.send_kf)
+        sess = self.session
+        if sess is not None and self.connected and not self._closed:
+            sess.call(sess.client.send_kf)
 
-    def _on_audio_packet_bg(self, flags, _slot, _capture_us, payload):
-        if self._closed or not self.audio_on:
+    def _on_audio_packet_bg(self, sess, flags, _slot, _capture_us, payload):
+        if sess is not self.session or self._closed or not self.audio_on:
             return
         self.audio_player.push(payload, first=bool(flags & viewer_net.FLAG_AUDIO_FIRST))
 
     def _on_audio_state(self, active, _info):
         if not active:
             self.audio_player.stop()
-        return False
 
     def _on_modes(self, msg):
         self.last_modes = msg
         self._rebuild_display_menu()
-        return False
 
     def _on_cursor(self, cid, cur):
         self.last_cursor_id = cid
         self.canvas.set_remote_cursor(cid, cur)
-        return False
 
     def _on_remote_clip(self, text, initial):
         self._remote_clip = text
         if initial:
-            return False  # PROTOCOL.md §6: do not overwrite local clipboard with initial snapshot
-        if self.connected and text != self._last_sent_clip:
-            self._last_sent_clip = text
+            return  # PROTOCOL.md §6: do not overwrite local clipboard with initial snapshot
+        if self.connected:
+            self._ignore_clip_echo = text
             self.get_clipboard().set(text)
-        return False
 
     def _on_stats(self, msg):
         self._last_stats = msg
         self._update_stats_label()
-        return False
 
     def _on_latency(self, rtt, _offset):
         self.last_rtt_ms = rtt
         self._update_stats_label()
-        return False
 
     def _update_stats_label(self):
         if not self.show_stats:
@@ -1020,15 +1158,14 @@ class ViewerWindow(Adw.ApplicationWindow):
     def _on_notice(self, _level, text):
         if text:
             self._toast(text)
-        return False
 
-    def _on_bye(self, reason):
+    def _on_bye(self, reason, _code):
         if reason:
             self._toast(reason)
-        return False
 
     def _toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+        if not self._closed:
+            self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
 
     # ---------------------------------------------------------------- clipboard (0 Hz idle)
 
@@ -1057,14 +1194,24 @@ class ViewerWindow(Adw.ApplicationWindow):
         cb = cb or self.get_clipboard()
 
         def on_read(source, res):
+            if self._closed or not self.connected:
+                return
             try:
                 text = source.read_text_finish(res)
             except GLib.Error:
                 return
-            if text and text != self._remote_clip and text != self._last_sent_clip:
+            if not text:
+                return
+            if self._ignore_clip_echo is not None and text == self._ignore_clip_echo:
+                self._ignore_clip_echo = None
+                return
+            if len(text.encode("utf-8")) > _MAX_CLIP_BYTES:
+                return
+            if text != self._remote_clip and text != self._last_sent_clip:
                 self._last_sent_clip = text
-                if self.session is not None:
-                    self.session.call(self.session.client.send_clip, text)
+                sess = self.session
+                if sess is not None:
+                    sess.call(sess.client.send_clip, text)
 
         cb.read_text_async(None, on_read)
 
@@ -1087,7 +1234,7 @@ class ViewerWindow(Adw.ApplicationWindow):
             b = Gtk.Button(label=("✓ " if active else "   ") + label)
             b.add_css_class("flat")
             b.set_halign(Gtk.Align.FILL)
-            b.connect("clicked", lambda *_: (cb(), self.display_popover.popdown(), self.canvas.grab_focus()))
+            b.connect("clicked", lambda _b, fn=cb: (fn(), self.display_popover.popdown(), self.canvas.grab_focus()))
             self.display_box.append(b)
 
         modes = self.last_modes or {}
@@ -1129,9 +1276,14 @@ class ViewerWindow(Adw.ApplicationWindow):
 
         add_section("Frame rate & options")
         fps_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        first_fps_btn = None
         for f in (30, 60, 120):
             b = Gtk.ToggleButton(label="%d fps" % f, active=(self.fps == f))
             b.add_css_class("flat")
+            if first_fps_btn is None:
+                first_fps_btn = b
+            else:
+                b.set_group(first_fps_btn)
             b.connect("toggled", lambda btn, val=f: btn.get_active() and self._set_fps(val))
             fps_row.append(b)
         self.display_box.append(fps_row)
@@ -1149,26 +1301,30 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.display_box.append(chk_stats)
 
     def _send_fit(self, scale):
-        if self.session is None:
+        sess = self.session
+        if sess is None:
             return
         self._fit_scale = int(scale)
         self._save_host_setting(fit_scale=self._fit_scale)
         pw, ph = self.canvas.physical_size()
-        self.session.call(self.session.client.send_res_fit, pw, ph, self._fit_scale)
+        sess.call(sess.client.send_res_fit, pw, ph, self._fit_scale)
 
     def _set_bitrate(self, kbps):
         self.bitrate = int(kbps)
         self._save_host_setting(bitrate=self.bitrate)
-        if self.session is not None and self.connected:
-            self.session.call(self.session.client.send_cfg, bitrate=self.bitrate)
+        sess = self.session
+        if sess is not None and self.connected:
+            sess.call(sess.client.send_cfg, bitrate=self.bitrate)
         self._rebuild_display_menu()
 
     def _set_fps(self, fps):
+        if self.fps == int(fps):
+            return
         self.fps = int(fps)
         self._save_host_setting(fps=self.fps)
-        if self.session is not None and self.connected:
-            self.session.call(self.session.client.send_cfg, fps=self.fps)
-        self._rebuild_display_menu()
+        sess = self.session
+        if sess is not None and self.connected:
+            sess.call(sess.client.send_cfg, fps=self.fps)
 
     def _on_toggle_444(self, btn):
         self.allow_444 = btn.get_active()
@@ -1179,8 +1335,9 @@ class ViewerWindow(Adw.ApplicationWindow):
     def _on_toggle_gpu(self, btn):
         self.full_gpu = btn.get_active()
         self._save_host_setting(full_gpu=self.full_gpu)
-        if self.session is not None and self.connected:
-            self.session.call(self.session.client.send_cfg, gpu="full" if self.full_gpu else "lean")
+        sess = self.session
+        if sess is not None and self.connected:
+            sess.call(sess.client.send_cfg, gpu="full" if self.full_gpu else "lean")
 
     def _on_toggle_stats(self, btn):
         self.show_stats = btn.get_active()
@@ -1191,10 +1348,10 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.audio_on = btn.get_active()
         btn.set_icon_name("audio-volume-high-symbolic" if self.audio_on else "audio-volume-muted-symbolic")
         self._save_host_setting(audio=self.audio_on)
-        if not self.audio_on:
-            self.audio_player.stop()
-        if self.session is not None and self.connected:
-            self.session.call(self.session.client.set_audio, self.audio_on)
+        self.audio_player.set_enabled(self.audio_on)
+        sess = self.session
+        if sess is not None and self.connected:
+            sess.call(sess.client.set_audio, self.audio_on)
         self.canvas.grab_focus()
 
     def _on_open_files(self, _btn):
@@ -1206,77 +1363,76 @@ class ViewerWindow(Adw.ApplicationWindow):
         self._files_dialog.present()
 
     def _on_toggle_fullscreen(self, _btn):
-        if self._fullscreen:
+        if self.is_fullscreen():
             self.unfullscreen()
-            self._fullscreen = False
-            self.fs_btn.set_icon_name("view-fullscreen-symbolic")
         else:
             self.fullscreen()
-            self._fullscreen = True
-            self.fs_btn.set_icon_name("view-restore-symbolic")
         self.canvas.grab_focus()
+
+    def _on_fullscreened_changed(self, _win, _pspec):
+        self.fs_btn.set_icon_name("view-restore-symbolic" if self.is_fullscreen() else "view-fullscreen-symbolic")
 
     # ---------------------------------------------------------------- input wiring
 
     def _wire_input(self):
-        # Keyboard (evdev + 8 -> W3C code)
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         key_ctrl.connect("key-released", self._on_key_released)
         self.canvas.add_controller(key_ctrl)
 
-        # Focus enter/leave -> release all held keys on blur, sync clipboard on focus
         focus_ctrl = Gtk.EventControllerFocus()
         focus_ctrl.connect("leave", self._on_focus_leave)
         focus_ctrl.connect("enter", lambda *_: self._sync_local_clipboard())
         self.canvas.add_controller(focus_ctrl)
 
-        # Pointer motion (coalesced at display frame rate; zero idle tick)
         motion = Gtk.EventControllerMotion()
         motion.connect("motion", self._on_pointer_motion)
         self.canvas.add_controller(motion)
 
-        # Mouse buttons (all buttons)
         click = Gtk.GestureClick(button=0)
         click.connect("pressed", self._on_mouse_pressed)
         click.connect("released", self._on_mouse_released)
+        click.connect("cancel", self._on_mouse_cancel)
+        click.connect("stopped", self._on_mouse_stopped)
         self.canvas.add_controller(click)
 
-        # Scroll wheel (1/120 notch units)
         scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
         scroll.connect("scroll", self._on_scroll)
         self.canvas.add_controller(scroll)
 
-        # Drag-and-drop local files directly onto the desktop canvas -> upload to inbox
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("drop", self._on_canvas_drop)
         self.canvas.add_controller(drop)
 
     def _on_key_pressed(self, _ctrl, _keyval, keycode, _state):
-        if not self.connected or self.session is None:
+        sess = self.session
+        if not self.connected or sess is None:
             return False
         code = keycode_to_w3c(keycode)
         if not code:
             return False
         self._held_keys.add(code)
-        self.session.call(self.session.client.send_key, code, True)
+        sess.call(sess.client.send_key, code, True)
         return True
 
     def _on_key_released(self, _ctrl, _keyval, keycode, _state):
-        if not self.connected or self.session is None:
+        sess = self.session
+        if not self.connected or sess is None:
             return False
         code = keycode_to_w3c(keycode)
         if not code:
             return False
         self._held_keys.discard(code)
-        self.session.call(self.session.client.send_key, code, False)
+        sess.call(sess.client.send_key, code, False)
         return True
 
     def _on_focus_leave(self, _ctrl):
-        if self._held_keys or self.connected:
+        if self._held_keys or self._pressed_buttons or self.connected:
             self._held_keys.clear()
-            if self.session is not None and self.connected:
-                self.session.call(self.session.client.send_rel)
+            self._pressed_buttons.clear()
+            sess = self.session
+            if sess is not None and self.connected:
+                sess.call(sess.client.send_rel)
 
     def _on_pointer_motion(self, _ctrl, x, y):
         if not self.connected or self.session is None:
@@ -1288,62 +1444,99 @@ class ViewerWindow(Adw.ApplicationWindow):
         if not self._move_tick_id:
             self._move_tick_id = self.canvas.add_tick_callback(self._flush_move)
 
+    def _clear_pending_move(self):
+        self._pending_move = None
+        if self._move_tick_id:
+            self.canvas.remove_tick_callback(self._move_tick_id)
+            self._move_tick_id = 0
+
     def _flush_move(self, _widget, _clock):
         self._move_tick_id = 0
         pt = self._pending_move
         self._pending_move = None
-        if pt is not None and self.connected and self.session is not None:
-            self.session.call(self.session.client.send_mouse_move, pt[0], pt[1])
+        sess = self.session
+        if pt is not None and self.connected and sess is not None:
+            sess.call(sess.client.send_mouse_move, pt[0], pt[1])
         return GLib.SOURCE_REMOVE
 
     def _on_mouse_pressed(self, gesture, _n_press, x, y):
         self.canvas.grab_focus()
-        if not self.connected or self.session is None:
+        sess = self.session
+        if not self.connected or sess is None:
             return
         dom = _GTK_TO_DOM_BUTTON.get(gesture.get_current_button())
         if dom is None:
             return
+        self._clear_pending_move()
         pt = self.canvas.widget_to_remote(x, y)
         if pt is not None:
-            self.session.call(self.session.client.send_mouse_button, dom, True, pt[0], pt[1])
+            self._pressed_buttons.add(dom)
+            sess.call(sess.client.send_mouse_button, dom, True, pt[0], pt[1])
 
     def _on_mouse_released(self, gesture, _n_press, x, y):
-        if not self.connected or self.session is None:
+        sess = self.session
+        if not self.connected or sess is None:
             return
         dom = _GTK_TO_DOM_BUTTON.get(gesture.get_current_button())
         if dom is None:
             return
+        self._clear_pending_move()
+        self._pressed_buttons.discard(dom)
         pt = self.canvas.widget_to_remote(x, y)
         if pt is not None:
-            self.session.call(self.session.client.send_mouse_button, dom, False, pt[0], pt[1])
+            sess.call(sess.client.send_mouse_button, dom, False, pt[0], pt[1])
 
-    def _on_scroll(self, _ctrl, dx, dy):
-        if not self.connected or self.session is None:
+    def _release_pressed_buttons(self):
+        if not self._pressed_buttons:
+            return
+        buttons = list(self._pressed_buttons)
+        self._pressed_buttons.clear()
+        sess = self.session
+        if sess is not None and self.connected:
+            for dom in buttons:
+                sess.call(sess.client.send_mouse_button, dom, False)
+
+    def _on_mouse_cancel(self, _gesture, _sequence):
+        self._release_pressed_buttons()
+
+    def _on_mouse_stopped(self, _gesture):
+        self._release_pressed_buttons()
+
+    def _on_scroll(self, ctrl, dx, dy):
+        sess = self.session
+        if not self.connected or sess is None:
             return False
-        sx = int(round(dx * 120.0))
-        sy = int(round(dy * 120.0))
+        scale = 120.0
+        if hasattr(ctrl, "get_unit") and hasattr(Gdk, "ScrollUnit"):
+            if ctrl.get_unit() == Gdk.ScrollUnit.SURFACE:
+                scale = 4.0  # surface pixels -> 1/120 notch units (avoids 30x touchpad amplification)
+        sx = int(round(dx * scale))
+        sy = int(round(dy * scale))
         if sx or sy:
-            self.session.call(self.session.client.send_wheel, sx, sy)
+            sess.call(sess.client.send_wheel, sx, sy)
         return True
 
     def _on_canvas_drop(self, _target, val, _x, _y):
-        if not self.connected or self.session is None or not isinstance(val, Gdk.FileList):
+        sess = self.session
+        if not self.connected or sess is None or not isinstance(val, Gdk.FileList):
             return False
         paths = [f.get_path() for f in val.get_files() if f.get_path() and os.path.isfile(f.get_path())]
         if not paths:
             return False
 
         def upload_all():
-            fs_client, info = self.session.call_coro(self.session.client.request_fs()).result(timeout=10.0)
+            fs_client, info = sess.call_coro(sess.client.request_fs()).result(timeout=10.0)
             inbox = info.get("inbox") or info.get("home") or "/"
             uploaded = []
             for p in paths:
                 remote = posixpath.join(inbox, os.path.basename(p))
-                res = self.session.call_coro(fs_client.upload_file(p, remote, exists="rename")).result()
+                res = sess.call_coro(fs_client.upload_file(p, remote, exists="rename")).result()
                 uploaded.append(os.path.basename(res.get("path") or remote))
             return uploaded
 
         def done(res):
+            if self._closed:
+                return False
             if isinstance(res, Exception):
                 self._toast("Upload failed: %s" % res)
             else:
@@ -1355,15 +1548,16 @@ class ViewerWindow(Adw.ApplicationWindow):
         return True
 
     def _on_suspended_changed(self, _win, _pspec):
-        if not self.connected or self.session is None:
+        sess = self.session
+        if not self.connected or sess is None:
             return
         suspended = bool(self.get_property("suspended"))
         if suspended and not self._paused_for_suspend:
             self._paused_for_suspend = True
-            self.session.call(self.session.client.send_stop)
+            sess.call(sess.client.send_stop)
         elif not suspended and self._paused_for_suspend:
             self._paused_for_suspend = False
-            self.session.call(self.session.client.send_start, self.fps, self.bitrate, "full" if self.full_gpu else "lean")
+            sess.call(sess.client.send_start, self.fps, self.bitrate, "full" if self.full_gpu else "lean")
 
     def _on_close_request(self, _win):
         self.teardown()
@@ -1373,17 +1567,24 @@ class ViewerWindow(Adw.ApplicationWindow):
         if self._closed:
             return
         self._closed = True
+        self._clear_lockout_timer()
+        self._clear_pending_move()
         self._detach_clipboard()
+        self._held_keys.clear()
+        self._pressed_buttons.clear()
+        was_connected = self.connected
+        self.connected = False
         if self._files_dialog is not None:
             self._files_dialog.close()
             self._files_dialog = None
-        if self.session is not None:
-            if self.connected:
-                self.session.call(self.session.client.send_rel)
-            self.session.stop()
-            self.session = None
+        sess = self.session
+        self.session = None
+        if sess is not None:
+            if was_connected:
+                sess.call(sess.client.send_rel)
+            sess.stop()
         self.decoder.close()
-        self.audio_player.stop()
+        self.audio_player.close()
 
 
 # ---------------------------------------------------------------- ConnectPage (for gui.py)
@@ -1407,7 +1608,7 @@ class ConnectPage(Gtk.Box):
             title="Network",
             description="Darpan connects directly through its bundled Tailscale network, or through this computer’s own network.",
         )
-        self.net_status = Adw.ActionRow(title="Private network", subtitle="Checking…")
+        self.net_status = Adw.ActionRow(title="Private network", subtitle="Checking…", use_markup=False)
         self.net_signin_btn = Gtk.Button(label="Sign in", valign=Gtk.Align.CENTER, visible=False)
         self.net_signin_btn.add_css_class("suggested-action")
         self.net_signin_btn.connect("clicked", self._on_signin)
@@ -1469,6 +1670,8 @@ class ConnectPage(Gtk.Box):
             return tailscale.login(config.hostname().lower())
 
         def done(url):
+            if getattr(self.main_window, "_closed", False):
+                return False
             btn.set_sensitive(True)
             if isinstance(url, Exception):
                 self.main_window._toast("Sign-in failed: %s" % url)
@@ -1481,7 +1684,7 @@ class ConnectPage(Gtk.Box):
         _bg(login, done)
 
     def refresh_peers(self):
-        if self._discovering:
+        if self._discovering or getattr(self.main_window, "_closed", False):
             return
         self._discovering = True
         self.refresh_btn.set_sensitive(False)
@@ -1492,6 +1695,8 @@ class ConnectPage(Gtk.Box):
 
         def done(res):
             self._discovering = False
+            if getattr(self.main_window, "_closed", False):
+                return False
             self.refresh_btn.set_sensitive(True)
             if isinstance(res, Exception):
                 self.net_status.set_subtitle("Error: %s" % res)
@@ -1514,6 +1719,8 @@ class ConnectPage(Gtk.Box):
         _bg(work, done)
 
     def _render_hosts(self):
+        if getattr(self.main_window, "_closed", False):
+            return
         for r in self._host_rows:
             self.hosts_group.remove(r)
         self._host_rows = []
@@ -1533,7 +1740,10 @@ class ConnectPage(Gtk.Box):
                 "ver": None,
             }
         for peer in self._discovered:
-            orig = viewer_keys.normalize_origin(peer["origin"])
+            try:
+                orig = viewer_keys.normalize_origin(peer["origin"])
+            except ValueError:
+                continue
             rec = merged.get(orig) or {
                 "origin": orig,
                 "host": peer.get("host") or orig,
@@ -1561,7 +1771,7 @@ class ConnectPage(Gtk.Box):
                 sub_parts.append("direct" if rec.get("direct") else ("relay " + rec["relay"] if rec.get("relay") else "online"))
             if rec.get("has_key"):
                 sub_parts.append("password saved")
-            row = Adw.ActionRow(title=title, subtitle=" · ".join(sub_parts))
+            row = Adw.ActionRow(title=title, subtitle=" · ".join(sub_parts), use_markup=False)
             if rec.get("emoji"):
                 em = Gtk.Label(label=rec["emoji"])
                 em.add_css_class("title-2")
@@ -1579,20 +1789,27 @@ class ConnectPage(Gtk.Box):
             pop = Gtk.Popover()
             pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_start=6, margin_end=6, margin_top=6, margin_bottom=6)
 
-            def add_opt(lbl, cb, destructive=False):
+            def add_opt(lbl, cb, destructive=False, popover=pop):
                 b = Gtk.Button(label=lbl)
                 b.add_css_class("flat")
                 if destructive:
                     b.add_css_class("destructive-action")
-                b.connect("clicked", lambda *_: (pop.popdown(), cb()))
+                b.connect("clicked", lambda _b, p=popover, fn=cb: (p.popdown(), fn()))
                 pbox.append(b)
 
             add_opt("Rename…", lambda o=rec["origin"], cur=title: self._rename_host(o, cur))
             add_opt("Choose icon…", lambda o=rec["origin"], cur=rec.get("emoji", ""): self._choose_emoji(o, cur))
             if rec.get("has_key"):
-                add_opt("Forget saved password", lambda o=rec["origin"]: (self.saved_hosts.forget_key(o), self._render_hosts()))
+                add_opt(
+                    "Forget saved password",
+                    lambda o=rec["origin"]: _bg(lambda: self.saved_hosts.forget_key(o), lambda _: (self._render_hosts(), False)[1]),
+                )
             if rec.get("saved"):
-                add_opt("Remove", lambda o=rec["origin"]: (self.saved_hosts.forget(o), self._render_hosts()), destructive=True)
+                add_opt(
+                    "Remove",
+                    lambda o=rec["origin"]: _bg(lambda: self.saved_hosts.forget(o), lambda _: (self._render_hosts(), False)[1]),
+                    destructive=True,
+                )
             pop.set_child(pbox)
             more.set_popover(pop)
             row.add_suffix(more)

@@ -104,6 +104,9 @@ class Window(Adw.ApplicationWindow):
         self.reveal = False
         self.serve_url = None
         self.last = None
+        self._closed = False
+        self._refresh_timer_id = 0
+        self._update_timer_id = 0
 
         self.toasts = Adw.ToastOverlay()
         view = Adw.ToolbarView()
@@ -117,7 +120,7 @@ class Window(Adw.ApplicationWindow):
         self.update.connect("button-clicked", self.on_update)
         view.add_top_bar(self.update)
         _bg(update.available, self._update_found)
-        GLib.timeout_add_seconds(3600, self._check_update)     # the system refreshes APT's lists daily
+        self._update_timer_id = GLib.timeout_add_seconds(3600, self._check_update)     # the system refreshes APT's lists daily
         page = Adw.PreferencesPage()
         # First run: a few friendly steps instead of the settings (which stay one "Done" away).
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
@@ -171,7 +174,7 @@ class Window(Adw.ApplicationWindow):
 
         # --- how to connect
         g = Adw.PreferencesGroup(title="Connect from another computer")
-        self.addr = Adw.ActionRow(title="Address", subtitle="—", subtitle_selectable=True)
+        self.addr = Adw.ActionRow(title="Address", subtitle="—", subtitle_selectable=True, use_markup=False)
         self.addr_copy = self._icon_button("edit-copy-symbolic", "Copy address", lambda *_: self._copy(self.serve_url))
         self.addr_copy.set_visible(False)
         self.addr.add_suffix(self.addr_copy)
@@ -201,7 +204,7 @@ class Window(Adw.ApplicationWindow):
         g = Adw.PreferencesGroup(title="Private network",
                                  description="Tailscale links this computer and your devices end-to-end encrypted. "
                                              "Nothing is exposed to the internet.")
-        self.net = Adw.ActionRow(title="Tailscale", subtitle="…")
+        self.net = Adw.ActionRow(title="Tailscale", subtitle="…", use_markup=False)
         g.add(self.net)
         page.add(g)
 
@@ -227,15 +230,26 @@ class Window(Adw.ApplicationWindow):
 
         # --- about
         g = Adw.PreferencesGroup()
-        self.enc = Adw.ActionRow(title="Video encoder", subtitle="…")
+        self.enc = Adw.ActionRow(title="Video encoder", subtitle="…", use_markup=False)
         g.add(self.enc)
         g.add(Adw.ActionRow(title="Version", subtitle=config.VERSION, subtitle_selectable=True))
         page.add(g)
 
-        self.refresh(force=True)
+        self.connect("close-request", self._on_close_request)
+        if self._share_tab_visible():
+            self.refresh(force=True)
         if self.connect_page is not None:
             self.connect_page.refresh_peers()
-        GLib.timeout_add_seconds(2, self.refresh)
+        self._refresh_timer_id = GLib.timeout_add_seconds(2, self.refresh)
+
+    def _on_close_request(self, _win):
+        self._closed = True
+        for attr in ("_refresh_timer_id", "_update_timer_id"):
+            tid = getattr(self, attr, 0)
+            if tid:
+                GLib.source_remove(tid)
+                setattr(self, attr, 0)
+        return False
 
     def _share_tab_visible(self):
         return self.view_stack is None or self.view_stack.get_visible_child_name() == "share"
@@ -369,7 +383,7 @@ class Window(Adw.ApplicationWindow):
             self.stack.set_visible_child_name("welcome")
 
     def _published(self, res):
-        if isinstance(res, Exception) or not self.onboarding:
+        if self._closed or isinstance(res, Exception) or not self.onboarding or not self._share_tab_visible():
             return False
         ok, msg = res
         if ok:
@@ -434,7 +448,9 @@ class Window(Adw.ApplicationWindow):
 
     # ---------------------------------------------------------------- refresh
     def refresh(self, force=False):
-        if not force and self.last is not None and not self._share_tab_visible():
+        if self._closed:
+            return False
+        if not force and not self._share_tab_visible():
             return True
 
         def collect():
@@ -449,11 +465,11 @@ class Window(Adw.ApplicationWindow):
         return True
 
     def apply(self, res):
-        if isinstance(res, Exception):
+        if self._closed or isinstance(res, Exception):
             return False
         st, ts, served = res
         self.last = res
-        if self.onboarding is None:
+        if self.onboarding is None and self._share_tab_visible():
             self.onboarding = self._first_run(ts, served)
             if self.onboarding is False:
                 self.stack.set_visible_child_name("main")
@@ -493,7 +509,7 @@ class Window(Adw.ApplicationWindow):
         else:
             self.enc.set_subtitle("Not running")
             self._sessions([])
-        if self.onboarding:
+        if self.onboarding and self._share_tab_visible():
             self._onboard(st, ts, served)
         return False
 
@@ -522,7 +538,7 @@ class Window(Adw.ApplicationWindow):
         self.session_rows = []
         self.none_row.set_visible(not items)
         for sid, title, sub in items:
-            row = Adw.ActionRow(title=title, subtitle=sub)
+            row = Adw.ActionRow(title=title, subtitle=sub, use_markup=False)
             row.add_prefix(Gtk.Image.new_from_icon_name("computer-symbolic"))
             b = Gtk.Button(label="Disconnect", valign=Gtk.Align.CENTER)
             b.add_css_class("destructive-action")
@@ -575,15 +591,20 @@ class Window(Adw.ApplicationWindow):
             _bg(publish, done)
 
     def _check_update(self):
+        if self._closed:
+            return False
         if self.update.get_sensitive():                        # not while one is being installed
             _bg(update.available, self._update_found)
         return True
 
     def _update_found(self, version):
+        if self._closed:
+            return False
         if isinstance(version, str):
             name = "Darpan" if self.has_viewer else "Darpan Host"
             self.update.set_title("%s %s is available" % (name, version))
         self.update.set_revealed(isinstance(version, str))
+        return False
 
     def on_update(self, banner):
         banner.set_sensitive(False)
@@ -695,7 +716,7 @@ class App(Adw.Application):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
 
     def do_activate(self):
-        win = self.props.active_window or Window(self)
+        win = next((w for w in self.get_windows() if isinstance(w, Window)), None) or Window(self)
         win.present()
 
 

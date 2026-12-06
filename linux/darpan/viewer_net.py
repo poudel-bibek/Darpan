@@ -1,27 +1,31 @@
 """Darpan v1 viewer networking (stdlib asyncio only):
 
 * Tailscale userspace tunneling over the bundled tailscaled Unix socket via
-  `POST /localapi/v0/dial` (`Connection: upgrade`, `Upgrade: ts-dial`) + TLS upgrade,
+  `POST /localapi/v0/dial` (`Connection: upgrade`, `Upgrade: ts-dial`) on a raw non-blocking
+  socket (zero pre-TLS over-read), followed by TLS wrap via `asyncio.open_connection(sock=...)`,
   falling back to direct TCP on `Dial-Self: true`, loopback, or "This PC's network" mode.
-* Tailscale peer discovery (`GET /localapi/v0/status` + concurrent `GET /api/info` probes).
+* Tailscale peer discovery (`GET /localapi/v0/status` + bounded concurrent `GET /api/info` probes).
 * RFC 6455 masked WebSocket client for `/ws` (video/control) and `/audio` (Opus audio).
-* HTTP `/fs/` client (list, mkdir, head, ticket, resumable Range/If-Range download, streaming PUT).
+* HTTP `/fs/` client (list, mkdir, head, ticket, resumable Range/If-Range download with path
+  traversal protection, streaming PUT).
 """
 import asyncio
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
 import os
-import secrets
+import posixpath
+import re
 import socket
 import ssl
 import struct
 import threading
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from . import auth, config, tailscale
 from .viewer_keys import parse_origin
@@ -32,7 +36,13 @@ WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_HEADER = 16 * 1024
 MAX_TEXT = 2 << 20
 MAX_BINARY = 8 << 20
+MAX_INFO_BODY = 64 * 1024
+MAX_LIST_BODY = 32 * 1024 * 1024
 FS_CHUNK = 256 * 1024
+MIN_KDF_ITER = 100_000
+MAX_KDF_ITER = 10_000_000
+DISCOVERY_CONCURRENCY = 8
+WATCHDOG_SILENT_S = 15.0
 
 VIDEO_HDR = struct.Struct(">BBHIQ")  # kind=0x01, flags, stream_id, seq, capture_us
 AUDIO_HDR = struct.Struct(">BBIQ")   # kind=0x03, flags, slot, capture_us
@@ -40,6 +50,10 @@ AUDIO_HDR = struct.Struct(">BBIQ")   # kind=0x03, flags, slot, capture_us
 FLAG_KEY = 0x01
 FLAG_REFRESH = 0x02
 FLAG_AUDIO_FIRST = 0x01
+
+_TS_V4 = ipaddress.ip_network("100.64.0.0/10")
+_TS_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 QUALITY_PRESETS = (
     ("Faster", 6000),
@@ -51,6 +65,10 @@ QUALITY_PRESETS = (
 
 class TransportError(Exception):
     pass
+
+
+class _UnixConnectError(TransportError):
+    """Raised only when connecting to the local tailscaled Unix socket itself fails."""
 
 
 class FsError(Exception):
@@ -70,10 +88,32 @@ def _is_loopback(host):
         return False
 
 
+def _is_tailscale_target(host):
+    h = (host or "").strip().lower().strip("[]")
+    if h.endswith(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip in _TS_V4 or ip in _TS_V6
+    except ValueError:
+        return False
+
+
+def _check_header_val(val, label="header"):
+    if not isinstance(val, str) or any(c in val for c in ("\r", "\n", "\0")):
+        raise ValueError("invalid characters in %s" % label)
+    return val
+
+
 def _host_header(host, port, use_tls):
+    _check_header_val(host, "host")
     h = "[%s]" % host if ":" in host else host
     default_port = 443 if use_tls else 80
     return h if port == default_port else "%s:%d" % (h, port)
+
+
+def _qs(params):
+    return urlencode(params, quote_via=quote)
 
 
 def _set_nodelay(writer):
@@ -85,13 +125,12 @@ def _set_nodelay(writer):
             pass
 
 
-async def _read_http_head(reader, timeout=10.0):
-    raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+def _parse_http_head_bytes(raw):
     if len(raw) > MAX_HEADER:
         raise TransportError("HTTP response header too large")
     lines = raw.decode("latin-1").split("\r\n")
     parts = lines[0].split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/1."):
+    if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not parts[1].isdigit():
         raise TransportError("malformed HTTP response: %r" % lines[0])
     status = int(parts[1])
     reason = parts[2] if len(parts) > 2 else ""
@@ -103,20 +142,66 @@ async def _read_http_head(reader, timeout=10.0):
     return status, reason, headers
 
 
-async def _upgrade_tls(reader, writer, host, timeout=10.0):
-    ssl_ctx = ssl.create_default_context()
-    if hasattr(writer, "start_tls"):
-        await asyncio.wait_for(writer.start_tls(ssl_ctx, server_hostname=host), timeout)
-        return reader, writer
-    # Fallback for Python 3.10
+async def _read_http_head(reader, timeout=10.0):
+    raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+    return _parse_http_head_bytes(raw)
+
+
+async def _recv_exact_http_head(sock, timeout=10.0):
+    """Read HTTP response headers up to '\\r\\n\\r\\n' on a non-blocking socket with ZERO over-read."""
     loop = asyncio.get_running_loop()
-    new_tr = await asyncio.wait_for(
-        loop.start_tls(writer.transport, writer._protocol, ssl_ctx, server_hostname=host),
-        timeout,
-    )
-    writer._transport = new_tr
-    reader._transport = new_tr
-    return reader, writer
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+
+    async def wait_readable():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise asyncio.TimeoutError("timed out waiting for Tailscale dial response")
+        fut = loop.create_future()
+
+        def on_read():
+            loop.remove_reader(sock.fileno())
+            if not fut.done():
+                fut.set_result(None)
+
+        loop.add_reader(sock.fileno(), on_read)
+        try:
+            await asyncio.wait_for(fut, rem)
+        except BaseException:
+            loop.remove_reader(sock.fileno())
+            raise
+
+    while True:
+        avail = MAX_HEADER - len(buf)
+        if avail <= 0:
+            raise TransportError("Tailscale dial response header too large")
+        try:
+            peeked = sock.recv(avail, socket.MSG_PEEK)
+        except BlockingIOError:
+            await wait_readable()
+            continue
+        if not peeked:
+            raise TransportError("Tailscale dial closed before HTTP response")
+        tail_len = min(3, len(buf))
+        joined = bytes(buf[-tail_len:]) + peeked
+        idx = joined.find(b"\r\n\r\n")
+        if idx >= 0:
+            need = idx + 4 - tail_len
+            while need > 0:
+                chunk = sock.recv(need)
+                if not chunk:
+                    raise TransportError("Tailscale dial closed mid-header")
+                buf.extend(chunk)
+                need -= len(chunk)
+            break
+        consume = len(peeked)
+        while consume > 0:
+            chunk = sock.recv(consume)
+            if not chunk:
+                raise TransportError("Tailscale dial closed mid-header")
+            buf.extend(chunk)
+            consume -= len(chunk)
+    return bytes(buf)
 
 
 async def _open_tcp(host, port, use_tls, timeout=10.0):
@@ -130,9 +215,18 @@ async def _open_tcp(host, port, use_tls, timeout=10.0):
 
 
 async def _open_ts_dial(sock_path, host, port, use_tls, timeout=10.0):
-    """Dial a Tailscale peer over bundled tailscaled LocalAPI (`POST /localapi/v0/dial`)."""
-    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(sock_path), timeout)
+    """Dial a Tailscale peer over bundled tailscaled LocalAPI (`POST /localapi/v0/dial`)
+    without over-reading past `\\r\\n\\r\\n` before TLS handshake."""
+    _check_header_val(host, "host")
+    loop = asyncio.get_running_loop()
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cli.setblocking(False)
     try:
+        try:
+            await asyncio.wait_for(loop.sock_connect(cli, sock_path), timeout)
+        except OSError as e:
+            raise _UnixConnectError("Darpan private network is not running (%s)" % e) from e
+
         # tailscaled localapi.go requires exact lowercase "Connection: upgrade".
         req = (
             "POST /localapi/v0/dial HTTP/1.1\r\n"
@@ -145,65 +239,124 @@ async def _open_ts_dial(sock_path, host, port, use_tls, timeout=10.0):
             "Dial-Network: tcp\r\n"
             "\r\n" % (host, port)
         )
-        writer.write(req.encode("latin-1"))
-        await asyncio.wait_for(writer.drain(), timeout)
-        status, reason, headers = await _read_http_head(reader, timeout)
+        await asyncio.wait_for(loop.sock_sendall(cli, req.encode("latin-1")), timeout)
+        raw_head = await _recv_exact_http_head(cli, timeout=timeout)
+        status, reason, headers = _parse_http_head_bytes(raw_head)
         if status == 200 and headers.get("dial-self", "").lower() == "true":
-            writer.close()
+            cli.close()
+            cli = None
             return await _open_tcp(host, port, use_tls, timeout)
         if status != 101:
             detail = reason
             cl = headers.get("content-length")
             if cl and cl.isdigit() and 0 < int(cl) <= 2048:
                 try:
-                    extra = await asyncio.wait_for(reader.readexactly(int(cl)), 1.0)
+                    extra = await asyncio.wait_for(loop.sock_recv(cli, int(cl)), 1.0)
                     detail = extra.decode("utf-8", "replace").strip() or detail
                 except Exception:
                     pass
             raise TransportError("Tailscale dial failed (%d): %s" % (status, detail))
-        if use_tls:
-            reader, writer = await _upgrade_tls(reader, writer, host, timeout)
-        return reader, writer
-    except BaseException:
+
+        ssl_ctx = ssl.create_default_context() if use_tls else None
+        sock_obj = cli
+        cli = None  # ownership transfers to asyncio transport on open_connection
         try:
-            writer.close()
-        except Exception:
-            pass
-        raise
+            return await asyncio.wait_for(
+                asyncio.open_connection(sock=sock_obj, ssl=ssl_ctx, server_hostname=host if use_tls else None),
+                timeout,
+            )
+        except BaseException:
+            try:
+                sock_obj.close()
+            except Exception:
+                pass
+            raise
+    finally:
+        if cli is not None:
+            try:
+                cli.close()
+            except Exception:
+                pass
 
 
 async def open_stream(host, port, use_tls, network_mode="tailscale", timeout=10.0, ts_socket=None):
-    """Open a TCP/TLS stream directly or via bundled tailscaled ts-dial."""
-    sock_path = ts_socket or tailscale.SOCKET
-    if network_mode == "system" or _is_loopback(host) or not os.path.exists(sock_path):
+    """Open a TCP/TLS stream directly or via bundled tailscaled ts-dial.
+
+    Enforces TLS for all non-loopback destinations and fails closed for Tailscale targets when
+    network_mode == 'tailscale' and bundled tailscaled is unavailable.
+    """
+    _check_header_val(host, "host")
+    if not use_tls and not _is_loopback(host):
+        raise TransportError("HTTPS/WSS is required for non-loopback hosts")
+    if network_mode == "system" or _is_loopback(host):
         return await _open_tcp(host, port, use_tls, timeout)
+
+    sock_path = ts_socket or tailscale.SOCKET
+    if not os.path.exists(sock_path):
+        if _is_tailscale_target(host):
+            raise TransportError("Darpan private network is not running")
+        return await _open_tcp(host, port, use_tls, timeout)
+
     try:
         return await _open_ts_dial(sock_path, host, port, use_tls, timeout)
-    except OSError as e:
-        if host.lower().endswith(".ts.net"):
-            raise TransportError("Darpan private network is not running (%s)" % e) from e
+    except _UnixConnectError:
+        if _is_tailscale_target(host):
+            raise
         return await _open_tcp(host, port, use_tls, timeout)
 
 
-async def _read_http_body(reader, headers, timeout=15.0):
+async def _read_http_body(reader, headers, timeout=15.0, max_bytes=MAX_INFO_BODY):
+    deadline = time.monotonic() + timeout
+
+    def rem():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise asyncio.TimeoutError("HTTP body read timed out")
+        return left
+
     if headers.get("transfer-encoding", "").lower() == "chunked":
         chunks = []
+        total = 0
         while True:
-            line = await asyncio.wait_for(reader.readline(), timeout)
-            if not line:
-                break
-            size = int(line.split(b";", 1)[0].strip(), 16)
+            line = await asyncio.wait_for(reader.readline(), rem())
+            if not line or len(line) > 256:
+                raise TransportError("malformed chunked response")
+            size_txt = line.split(b";", 1)[0].strip().decode("latin-1")
+            if not _HEX_RE.fullmatch(size_txt):
+                raise TransportError("invalid chunk size: %r" % size_txt)
+            size = int(size_txt, 16)
             if size == 0:
-                await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout)
+                await asyncio.wait_for(reader.readuntil(b"\r\n"), rem())
                 break
-            chunks.append(await asyncio.wait_for(reader.readexactly(size), timeout))
-            await asyncio.wait_for(reader.readexactly(2), timeout)
+            if size > max_bytes - total:
+                raise TransportError("HTTP response body exceeds limit (%d bytes)" % max_bytes)
+            chunks.append(await asyncio.wait_for(reader.readexactly(size), rem()))
+            crlf = await asyncio.wait_for(reader.readexactly(2), rem())
+            if crlf != b"\r\n":
+                raise TransportError("invalid chunk terminator")
+            total += size
         return b"".join(chunks)
+
     cl = headers.get("content-length")
-    if cl is not None and cl.isdigit():
+    if cl is not None:
+        if not cl.isdigit():
+            raise TransportError("invalid Content-Length: %r" % cl)
         n = int(cl)
-        return await asyncio.wait_for(reader.readexactly(n), timeout) if n else b""
-    return await asyncio.wait_for(reader.read(), timeout)
+        if n > max_bytes:
+            raise TransportError("HTTP response body exceeds limit (%d bytes)" % max_bytes)
+        return await asyncio.wait_for(reader.readexactly(n), rem()) if n else b""
+
+    chunks = []
+    total = 0
+    while True:
+        chunk = await asyncio.wait_for(reader.read(min(65536, max_bytes - total + 1)), rem())
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise TransportError("HTTP response body exceeds limit (%d bytes)" % max_bytes)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 async def fetch_info(origin, network_mode="tailscale", timeout=3.0, ts_socket=None):
@@ -220,10 +373,13 @@ async def fetch_info(origin, network_mode="tailscale", timeout=3.0, ts_socket=No
         writer.write(req.encode("latin-1"))
         await asyncio.wait_for(writer.drain(), timeout)
         status, reason, headers = await _read_http_head(reader, timeout)
-        body = await _read_http_body(reader, headers, timeout)
+        body = await _read_http_body(reader, headers, timeout, max_bytes=MAX_INFO_BODY)
         if status != 200:
             raise TransportError("HTTP %d %s" % (status, reason))
-        return json.loads(body.decode("utf-8"))
+        obj = json.loads(body.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise TransportError("invalid /api/info response")
+        return obj
     finally:
         try:
             writer.close()
@@ -231,15 +387,49 @@ async def fetch_info(origin, network_mode="tailscale", timeout=3.0, ts_socket=No
             pass
 
 
+def _tailscale_summary_on_socket(ts_socket=None):
+    """Query Tailscale LocalAPI status on ts_socket (or default tailscale.SOCKET)."""
+    if not ts_socket:
+        return tailscale.summary()
+    conn = http.client.HTTPConnection("local-tailscaled.sock", timeout=5)
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(ts_socket)
+        conn.sock = s
+        conn.request("GET", "/localapi/v0/status", headers={"Sec-Tailscale": "localapi"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status >= 400:
+            return {"state": "stopped"}
+        st = json.loads(raw)
+    except (OSError, ValueError, http.client.HTTPException):
+        return {"state": "stopped"}
+    finally:
+        conn.close()
+    me = st.get("Self") or {}
+    dns = (me.get("DNSName") or "").rstrip(".")
+    user = ((st.get("User") or {}).get(str(me.get("UserID", ""))) or {}).get("LoginName")
+    peers = [{"name": (p.get("DNSName") or p.get("HostName") or "").rstrip("."), "os": p.get("OS"),
+              "online": p.get("Online"), "direct": bool(p.get("CurAddr")), "relay": p.get("Relay")}
+             for p in (st.get("Peer") or {}).values()]
+    return {"state": st.get("BackendState", "?"), "dns": dns or None, "url": ("https://" + dns) if dns else None,
+            "ips": me.get("TailscaleIPs") or [], "auth_url": st.get("AuthURL") or None,
+            "tailnet": (st.get("CurrentTailnet") or {}).get("Name"), "user": user, "peers": peers,
+            "https": True}
+
+
 async def discover_peers_async(network_mode="tailscale", timeout=2.5, ts_socket=None):
     """Inspect bundled tailscaled peers and concurrently probe online peers for Darpan /api/info."""
-    ts = tailscale.summary()
+    loop = asyncio.get_running_loop()
+    ts = await loop.run_in_executor(None, _tailscale_summary_on_socket, ts_socket)
     peers = []
     if ts.get("state") == "Running":
         raw_peers = [p for p in (ts.get("peers") or []) if p.get("name")]
+        sem = asyncio.Semaphore(DISCOVERY_CONCURRENCY)
 
         async def probe(p):
-            dns = p["name"]
+            dns = str(p["name"]).rstrip(".")
             origin = "https://" + dns
             rec = {
                 "origin": origin,
@@ -254,17 +444,19 @@ async def discover_peers_async(network_mode="tailscale", timeout=2.5, ts_socket=
                 "proto": None,
             }
             if rec["online"]:
-                try:
-                    info = await fetch_info(origin, network_mode=network_mode, timeout=timeout, ts_socket=ts_socket)
-                    if isinstance(info, dict) and info.get("app") == "darpan":
-                        rec["darpan"] = True
-                        rec["host"] = info.get("host") or rec["host"]
-                        rec["ver"] = info.get("ver")
-                        rec["proto"] = info.get("proto")
-                        if info.get("url"):
-                            rec["origin"] = info["url"].rstrip("/")
-                except Exception:
-                    pass
+                async with sem:
+                    try:
+                        info = await fetch_info(origin, network_mode=network_mode, timeout=timeout, ts_socket=ts_socket)
+                        if (isinstance(info, dict) and info.get("app") == "darpan"
+                                and info.get("proto") == config.PROTO):
+                            rec["darpan"] = True
+                            if isinstance(info.get("host"), str) and info["host"].strip():
+                                rec["host"] = info["host"].strip()
+                            rec["ver"] = info.get("ver") if isinstance(info.get("ver"), str) else None
+                            rec["proto"] = config.PROTO
+                            # Keep canonical Tailscale-derived origin; never trust peer-supplied info["url"].
+                    except Exception:
+                        pass
             return rec
 
         if raw_peers:
@@ -302,6 +494,7 @@ class ClientWebSocket:
 
     @classmethod
     async def connect(cls, host, port, use_tls, path, network_mode="tailscale", timeout=10.0, ts_socket=None):
+        _check_header_val(path, "path")
         reader, writer = await open_stream(host, port, use_tls, network_mode=network_mode, timeout=timeout, ts_socket=ts_socket)
         try:
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -370,7 +563,10 @@ class ClientWebSocket:
         try:
             self.transport.abort()
         except Exception:
-            pass
+            try:
+                self.w.close()
+            except Exception:
+                pass
 
     async def recv(self):
         """Return (is_text, bytes), or None when closed."""
@@ -388,7 +584,7 @@ class ClientWebSocket:
                 elif n == 127:
                     n = struct.unpack(">Q", await self.r.readexactly(8))[0]
                 if op >= 8:
-                    if n > 125 or not fin:
+                    if op not in (8, 9, 10) or n > 125 or not fin:
                         self.close(1002)
                         return None
                 else:
@@ -430,19 +626,48 @@ class ClientWebSocket:
 
 # ---------------------------------------------------------------- /fs/ HTTP client (PROTOCOL.md §7.1)
 
+def validate_remote_name(name, deep=False):
+    """Reject malicious/traversal entry names returned by an untrusted remote host."""
+    if not isinstance(name, str) or not name or "\0" in name or "\\" in name:
+        return False
+    if name in (".", "..") or name.startswith("/"):
+        return False
+    if not deep and "/" in name:
+        return False
+    for seg in name.split("/"):
+        if not seg or seg in (".", ".."):
+            return False
+    return True
+
+
+def safe_local_join(dest_dir, rel_name, deep=False):
+    """Join a validated remote entry name under dest_dir, enforcing realpath containment."""
+    if not validate_remote_name(rel_name, deep=deep):
+        raise FsError(400, "invalid_path", "refused unsafe remote filename: %r" % (rel_name,))
+    base_real = os.path.realpath(os.path.abspath(dest_dir))
+    cand = os.path.normpath(os.path.join(base_real, rel_name))
+    parent_real = os.path.realpath(os.path.dirname(cand))
+    if not (parent_real == base_real or parent_real.startswith(base_real + os.sep)):
+        raise FsError(400, "invalid_path", "destination escapes target directory")
+    final_real = os.path.realpath(cand)
+    if final_real == base_real or not final_real.startswith(base_real + os.sep):
+        raise FsError(400, "invalid_path", "destination escapes target directory")
+    return cand
+
+
 class FsClient:
     """Async HTTP client for PROTOCOL.md §7.1 `/fs/` browsing and streaming transfers."""
 
     def __init__(self, origin, token, network_mode="tailscale", ts_socket=None):
         self.origin, self.host, self.port, self.use_tls = parse_origin(origin)
-        self.token = token
+        self.token = _check_header_val(token, "token")
         self.network_mode = network_mode
         self.ts_socket = ts_socket
 
     def _auth_header(self):
         return "Authorization: Bearer %s\r\n" % self.token
 
-    async def _json_req(self, method, target, timeout=30.0):
+    async def _json_req(self, method, target, timeout=30.0, max_bytes=MAX_INFO_BODY):
         reader, writer = await open_stream(
             self.host, self.port, self.use_tls,
             network_mode=self.network_mode, timeout=timeout, ts_socket=self.ts_socket,
@@ -458,17 +683,24 @@ class FsClient:
             writer.write(req.encode("latin-1"))
             await asyncio.wait_for(writer.drain(), timeout)
             status, reason, headers = await _read_http_head(reader, timeout)
-            body = b"" if method == "HEAD" else await _read_http_body(reader, headers, timeout)
+            body = b"" if method == "HEAD" else await _read_http_body(reader, headers, timeout, max_bytes=max_bytes)
             if status >= 400:
                 code = reason.lower().replace(" ", "_")
                 try:
-                    code = json.loads(body.decode("utf-8")).get("e", code)
+                    obj = json.loads(body.decode("utf-8"))
+                    if isinstance(obj, dict) and isinstance(obj.get("e"), str):
+                        code = obj["e"]
                 except Exception:
                     pass
                 raise FsError(status, code)
+            if status not in (200, 201):
+                raise FsError(status, "unexpected_status", "unexpected HTTP %d %s" % (status, reason))
             if method == "HEAD":
                 return headers
-            return json.loads(body.decode("utf-8"))
+            obj = json.loads(body.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise FsError(500, "invalid", "malformed JSON response")
+            return obj
         finally:
             try:
                 writer.close()
@@ -479,154 +711,233 @@ class FsClient:
         params = {"path": path}
         if deep:
             params["deep"] = "1"
-        return await self._json_req("GET", "/fs/list?" + urlencode(params))
+        res = await self._json_req("GET", "/fs/list?" + _qs(params), max_bytes=MAX_LIST_BODY)
+        raw_entries = res.get("entries")
+        if not isinstance(raw_entries, list):
+            raise FsError(500, "invalid", "malformed directory listing")
+        clean = []
+        for ent in raw_entries:
+            if isinstance(ent, dict) and validate_remote_name(ent.get("name"), deep=deep):
+                clean.append(ent)
+        res["entries"] = clean
+        return res
 
     async def mkdir(self, path):
-        return await self._json_req("POST", "/fs/mkdir?" + urlencode({"path": path}))
+        return await self._json_req("POST", "/fs/mkdir?" + _qs({"path": path}))
 
     async def head_file(self, path):
-        return await self._json_req("HEAD", "/fs/file?" + urlencode({"path": path}))
+        return await self._json_req("HEAD", "/fs/file?" + _qs({"path": path}))
 
     async def create_ticket(self, path):
-        res = await self._json_req("POST", "/fs/ticket?" + urlencode({"path": path}))
-        return res["ticket"]
+        res = await self._json_req("POST", "/fs/ticket?" + _qs({"path": path}))
+        tok = res.get("ticket")
+        if not isinstance(tok, str) or not tok:
+            raise FsError(500, "invalid", "missing ticket")
+        return tok
 
-    async def download_file(self, remote_path, local_path, progress_cb=None, cancel_ev=None, resume=True):
-        """Stream remote file to local_path with Range/If-Range resume support."""
-        target = "/fs/file?" + urlencode({"path": remote_path})
-        part_path = local_path + ".darpan-part"
-        meta_path = local_path + ".darpan-part.json"
-        offset = 0
-        etag = None
-        if resume and os.path.isfile(part_path) and os.path.isfile(meta_path):
-            try:
-                meta = json.loads(open(meta_path, encoding="utf-8").read())
-                if meta.get("remote") == remote_path and meta.get("etag"):
-                    offset = os.path.getsize(part_path)
-                    etag = meta["etag"]
-            except Exception:
-                offset, etag = 0, None
+    async def download_file(
+        self,
+        remote_path,
+        local_path,
+        progress_cb=None,
+        cancel_ev=None,
+        resume=True,
+        dest_dir=None,
+    ):
+        """Stream remote file to local_path with Range/If-Range resume and path containment checks."""
+        abs_local = os.path.abspath(local_path)
+        if dest_dir is not None:
+            base_real = os.path.realpath(os.path.abspath(dest_dir))
+            parent_real = os.path.realpath(os.path.dirname(abs_local))
+            target_real = os.path.realpath(abs_local)
+            if (not (parent_real == base_real or parent_real.startswith(base_real + os.sep))
+                    or target_real == base_real
+                    or not target_real.startswith(base_real + os.sep)):
+                raise FsError(400, "invalid_path", "download path escapes destination directory")
 
-        reader, writer = await open_stream(
-            self.host, self.port, self.use_tls,
-            network_mode=self.network_mode, timeout=30.0, ts_socket=self.ts_socket,
-        )
-        try:
-            extra = ""
-            if offset > 0 and etag:
-                extra = "Range: bytes=%d-\r\nIf-Range: %s\r\n" % (offset, etag)
-            req = (
-                "GET %s HTTP/1.1\r\n"
-                "Host: %s\r\n"
-                "%s"
-                "%s"
-                "Connection: close\r\n"
-                "\r\n" % (target, _host_header(self.host, self.port, self.use_tls), self._auth_header(), extra)
-            )
-            writer.write(req.encode("latin-1"))
-            await asyncio.wait_for(writer.drain(), 30.0)
-            status, reason, headers = await _read_http_head(reader, 30.0)
-            if status >= 400:
-                body = await _read_http_body(reader, headers, 10.0)
-                code = reason.lower()
+        part_path = abs_local + ".darpan-part"
+        meta_path = abs_local + ".darpan-part.json"
+
+        for attempt in range(2):
+            use_resume = resume and attempt == 0
+            offset = 0
+            etag = None
+            if use_resume and os.path.isfile(part_path) and os.path.isfile(meta_path):
                 try:
-                    code = json.loads(body.decode("utf-8")).get("e", code)
+                    with open(meta_path, encoding="utf-8") as mf:
+                        meta = json.load(mf)
+                    raw_etag = meta.get("etag") if isinstance(meta, dict) else None
+                    if (isinstance(meta, dict) and meta.get("remote") == remote_path
+                            and isinstance(raw_etag, str) and raw_etag
+                            and "\r" not in raw_etag and "\n" not in raw_etag):
+                        offset = os.path.getsize(part_path)
+                        etag = raw_etag
+                except Exception:
+                    offset, etag = 0, None
+
+            target = "/fs/file?" + _qs({"path": remote_path})
+            reader, writer = await open_stream(
+                self.host, self.port, self.use_tls,
+                network_mode=self.network_mode, timeout=30.0, ts_socket=self.ts_socket,
+            )
+            try:
+                extra = ""
+                if offset > 0 and etag:
+                    extra = "Range: bytes=%d-\r\nIf-Range: %s\r\n" % (offset, etag)
+                req = (
+                    "GET %s HTTP/1.1\r\n"
+                    "Host: %s\r\n"
+                    "%s"
+                    "%s"
+                    "Connection: close\r\n"
+                    "\r\n" % (target, _host_header(self.host, self.port, self.use_tls), self._auth_header(), extra)
+                )
+                writer.write(req.encode("latin-1"))
+                await asyncio.wait_for(writer.drain(), 30.0)
+                status, reason, headers = await _read_http_head(reader, 30.0)
+                if status == 416 and use_resume and offset > 0:
+                    # Stale partial file exceeds current remote size: discard and retry cleanly once.
+                    for p in (part_path, meta_path):
+                        try:
+                            os.unlink(p)
+                        except FileNotFoundError:
+                            pass
+                    continue
+                if status >= 400:
+                    body = await _read_http_body(reader, headers, 10.0, max_bytes=MAX_INFO_BODY)
+                    code = reason.lower()
+                    try:
+                        obj = json.loads(body.decode("utf-8"))
+                        if isinstance(obj, dict) and isinstance(obj.get("e"), str):
+                            code = obj["e"]
+                    except Exception:
+                        pass
+                    raise FsError(status, code)
+                if status not in (200, 206):
+                    raise FsError(status, "unexpected_status", "unexpected HTTP %d %s" % (status, reason))
+
+                cl = headers.get("content-length")
+                if cl is None or not cl.isdigit():
+                    raise FsError(500, "invalid", "missing or invalid Content-Length on download")
+                rem = int(cl)
+
+                resumed = (status == 206 and offset > 0)
+                if status == 206:
+                    cr = headers.get("content-range", "")
+                    if not resumed or not cr.startswith("bytes %d-" % offset):
+                        raise FsError(500, "invalid", "unexpected Content-Range: %r" % cr)
+                else:
+                    offset = 0
+
+                total = offset + rem
+                cur_etag = headers.get("etag")
+                if isinstance(cur_etag, str) and ("\r" in cur_etag or "\n" in cur_etag):
+                    cur_etag = None
+
+                parent_dir = os.path.dirname(abs_local)
+                await asyncio.to_thread(os.makedirs, parent_dir, exist_ok=True)
+                if cur_etag:
+                    def _write_meta():
+                        with open(meta_path, "w", encoding="utf-8") as mf:
+                            json.dump({"remote": remote_path, "etag": cur_etag}, mf)
+                    try:
+                        await asyncio.to_thread(_write_meta)
+                    except OSError:
+                        pass
+
+                mode = "ab" if resumed else "wb"
+                received = offset
+                f = await asyncio.to_thread(open, part_path, mode)
+                try:
+                    left = rem
+                    while left > 0:
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            raise asyncio.CancelledError("download cancelled")
+                        chunk = await asyncio.wait_for(reader.read(min(FS_CHUNK, left)), 60.0)
+                        if not chunk:
+                            raise TransportError("download cut short (%d / %d bytes)" % (received, total))
+                        await asyncio.to_thread(f.write, chunk)
+                        left -= len(chunk)
+                        received += len(chunk)
+                        if progress_cb:
+                            progress_cb(received, total)
+                finally:
+                    await asyncio.to_thread(f.close)
+
+                await asyncio.to_thread(os.replace, part_path, abs_local)
+                try:
+                    os.unlink(meta_path)
+                except FileNotFoundError:
+                    pass
+                return {"path": abs_local, "bytes": received, "resumed": resumed, "etag": cur_etag}
+            finally:
+                try:
+                    writer.close()
                 except Exception:
                     pass
-                raise FsError(status, code)
-
-            resumed = (status == 206 and offset > 0)
-            if not resumed:
-                offset = 0
-            rem = int(headers.get("content-length") or 0)
-            total = offset + rem
-            cur_etag = headers.get("etag")
-            if cur_etag:
-                try:
-                    with open(meta_path, "w", encoding="utf-8") as mf:
-                        json.dump({"remote": remote_path, "etag": cur_etag}, mf)
-                except OSError:
-                    pass
-
-            os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
-            mode = "ab" if resumed else "wb"
-            received = offset
-            with open(part_path, mode) as f:
-                left = rem
-                while left > 0:
-                    if cancel_ev is not None and cancel_ev.is_set():
-                        raise asyncio.CancelledError("download cancelled")
-                    chunk = await asyncio.wait_for(reader.read(min(FS_CHUNK, left)), 60.0)
-                    if not chunk:
-                        raise TransportError("download cut short (%d / %d bytes)" % (received, total))
-                    f.write(chunk)
-                    left -= len(chunk)
-                    received += len(chunk)
-                    if progress_cb:
-                        progress_cb(received, total)
-            os.replace(part_path, local_path)
-            try:
-                os.unlink(meta_path)
-            except FileNotFoundError:
-                pass
-            return {"path": local_path, "bytes": received, "resumed": resumed, "etag": cur_etag}
-        finally:
-            try:
-                writer.close()
-            except Exception:
-                pass
+        raise FsError(416, "range")
 
     async def upload_file(self, local_path, remote_path, exists="fail", progress_cb=None, cancel_ev=None):
         """Stream a local file to remote_path via PUT /fs/file with explicit Content-Length."""
-        size = os.path.getsize(local_path)
-        target = "/fs/file?" + urlencode({"path": remote_path, "exists": exists})
-        reader, writer = await open_stream(
-            self.host, self.port, self.use_tls,
-            network_mode=self.network_mode, timeout=30.0, ts_socket=self.ts_socket,
-        )
+        target = "/fs/file?" + _qs({"path": remote_path, "exists": exists})
+        f = await asyncio.to_thread(open, local_path, "rb")
         try:
-            req = (
-                "PUT %s HTTP/1.1\r\n"
-                "Host: %s\r\n"
-                "%s"
-                "Content-Length: %d\r\n"
-                "Connection: close\r\n"
-                "\r\n" % (target, _host_header(self.host, self.port, self.use_tls), self._auth_header(), size)
+            size = (await asyncio.to_thread(os.fstat, f.fileno())).st_size
+            reader, writer = await open_stream(
+                self.host, self.port, self.use_tls,
+                network_mode=self.network_mode, timeout=30.0, ts_socket=self.ts_socket,
             )
-            writer.write(req.encode("latin-1"))
-            await asyncio.wait_for(writer.drain(), 30.0)
-            sent = 0
-            with open(local_path, "rb") as f:
+            try:
+                req = (
+                    "PUT %s HTTP/1.1\r\n"
+                    "Host: %s\r\n"
+                    "%s"
+                    "Content-Length: %d\r\n"
+                    "Connection: close\r\n"
+                    "\r\n" % (target, _host_header(self.host, self.port, self.use_tls), self._auth_header(), size)
+                )
+                writer.write(req.encode("latin-1"))
+                await asyncio.wait_for(writer.drain(), 30.0)
+                sent = 0
                 while sent < size:
                     if cancel_ev is not None and cancel_ev.is_set():
                         raise asyncio.CancelledError("upload cancelled")
-                    chunk = f.read(FS_CHUNK)
+                    chunk = await asyncio.to_thread(f.read, min(FS_CHUNK, size - sent))
                     if not chunk:
-                        break
+                        raise TransportError("local file shrank during upload")
                     try:
                         writer.write(chunk)
                         await asyncio.wait_for(writer.drain(), 60.0)
-                    except ConnectionError:
+                    except (ConnectionError, ssl.SSLError, OSError):
                         # Host may refuse early (e.g. 409 exists) before reading the full body.
                         break
                     sent += len(chunk)
                     if progress_cb:
                         progress_cb(sent, size)
-            status, reason, headers = await _read_http_head(reader, 30.0)
-            body = await _read_http_body(reader, headers, 15.0)
-            if status >= 400:
-                code = reason.lower()
+                status, reason, headers = await _read_http_head(reader, 30.0)
+                body = await _read_http_body(reader, headers, 15.0, max_bytes=MAX_INFO_BODY)
+                if status >= 400:
+                    code = reason.lower()
+                    try:
+                        obj = json.loads(body.decode("utf-8"))
+                        if isinstance(obj, dict) and isinstance(obj.get("e"), str):
+                            code = obj["e"]
+                    except Exception:
+                        pass
+                    raise FsError(status, code)
+                if status not in (200, 201):
+                    raise FsError(status, "unexpected_status", "unexpected HTTP %d %s" % (status, reason))
+                obj = json.loads(body.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    raise FsError(500, "invalid", "malformed upload response")
+                return obj
+            finally:
                 try:
-                    code = json.loads(body.decode("utf-8")).get("e", code)
+                    writer.close()
                 except Exception:
                     pass
-                raise FsError(status, code)
-            return json.loads(body.decode("utf-8"))
         finally:
-            try:
-                writer.close()
-            except Exception:
-                pass
+            await asyncio.to_thread(f.close)
 
 
 # ---------------------------------------------------------------- Darpan v1 session client
@@ -667,6 +978,7 @@ class ViewerClient:
         self.audio_ws = None
         self._audio_task = None
         self._ping_task = None
+        self._run_task = None
         self._stop_ev = asyncio.Event()
         self._connected = False
         self._streaming = False
@@ -754,7 +1066,8 @@ class ViewerClient:
         self.send_json({"t": "txt", "s": text})
 
     def send_clip(self, text):
-        self.send_json({"t": "clip", "text": text})
+        if isinstance(text, str) and len(text.encode("utf-8")) <= (1 << 20):
+            self.send_json({"t": "clip", "text": text})
 
     def send_monitor(self, name):
         self.send_json({"t": "monitor", "name": name})
@@ -795,11 +1108,12 @@ class ViewerClient:
         return FsClient(self.origin, info["token"], network_mode=self.network_mode, ts_socket=self.ts_socket), info
 
     def _close_audio(self):
-        if self._audio_task and not self._audio_task.done():
-            self._audio_task.cancel()
+        task = self._audio_task
         self._audio_task = None
+        if task and not task.done():
+            task.cancel()
         if self.audio_ws:
-            self.audio_ws.close(1000)
+            self.audio_ws.abort()
             self.audio_ws = None
         self._emit("on_audio_state", False, None)
 
@@ -811,18 +1125,28 @@ class ViewerClient:
             self._ping_task.cancel()
         if self.ws:
             self.ws.close(1000)
+            self.ws.abort()
+        if self._run_task and not self._run_task.done():
+            self._run_task.cancel()
 
     async def _ping_loop(self):
         try:
             while not self._stop_ev.is_set() and self.ws and not self.ws.closed:
                 await asyncio.sleep(2.0)
-                if self.ws and not self.ws.closed and self._connected:
+                if not self.ws or self.ws.closed:
+                    break
+                if time.monotonic() - self.ws.last_rx > WATCHDOG_SILENT_S:
+                    log.warning("host silent for >%.0fs; aborting connection", WATCHDOG_SILENT_S)
+                    self.ws.abort()
+                    break
+                if self._connected:
                     self.send_json({"t": "ping", "c": time.monotonic() * 1000.0})
         except asyncio.CancelledError:
             pass
 
     async def _run_audio(self, token, info):
         ws = None
+        me = asyncio.current_task()
         try:
             ws = await ClientWebSocket.connect(
                 self.host, self.port, self.use_tls, "/audio",
@@ -835,10 +1159,11 @@ class ViewerClient:
             if not first or not first[0]:
                 return
             ack = json.loads(first[1].decode("utf-8"))
-            if ack.get("t") != "ok":
+            if not isinstance(ack, dict) or ack.get("t") != "ok":
                 return
-            self._emit("on_audio_state", True, info)
-            while not self._stop_ev.is_set() and not ws.closed:
+            if self._audio_task is me:
+                self._emit("on_audio_state", True, info)
+            while not self._stop_ev.is_set() and not ws.closed and self._audio_task is me:
                 msg = await ws.recv()
                 if msg is None:
                     break
@@ -857,48 +1182,76 @@ class ViewerClient:
                 ws.close(1000)
             if self.audio_ws is ws:
                 self.audio_ws = None
-            self._emit("on_audio_state", False, None)
+            if self._audio_task is me:
+                self._audio_task = None
+                self._emit("on_audio_state", False, None)
+
+    def _fail_hello(self, reason):
+        self._auto_reconnect = False
+        if self.ws:
+            self.ws.close(4000)
+        self._emit("on_state", "error", reason)
+        return False
 
     async def _handle_hello(self, msg):
+        if self._connected:
+            return self._fail_hello("unexpected hello after authentication")
         self._emit("on_hello", msg)
-        self.host_name = msg.get("host") or self.host
-        kdf = msg.get("kdf") or {}
-        salt_b64 = kdf.get("salt") or ""
-        iterations = int(kdf.get("iter") or auth.ITERATIONS)
-        nonce_b64 = msg.get("nonce") or ""
-        try:
-            salt = base64.b64decode(salt_b64)
-            nonce = base64.b64decode(nonce_b64)
-        except (ValueError, TypeError):
-            self.ws.close(4000)
-            self._emit("on_state", "error", "invalid authentication challenge")
-            return False
+        if msg.get("proto") != config.PROTO:
+            return self._fail_hello("unsupported host protocol version: %r" % (msg.get("proto"),))
+        host_val = msg.get("host")
+        if isinstance(host_val, str) and host_val.strip():
+            self.host_name = host_val.strip()
 
+        kdf = msg.get("kdf")
+        if not isinstance(kdf, dict) or kdf.get("alg") != "pbkdf2-sha256":
+            return self._fail_hello("unsupported KDF algorithm")
+        raw_iter = kdf.get("iter")
+        if isinstance(raw_iter, bool) or not isinstance(raw_iter, int):
+            return self._fail_hello("invalid KDF iteration count")
+        if not (MIN_KDF_ITER <= raw_iter <= MAX_KDF_ITER):
+            return self._fail_hello("KDF iterations out of allowed range (%d)" % raw_iter)
+        salt_b64 = kdf.get("salt")
+        nonce_b64 = msg.get("nonce")
+        if not isinstance(salt_b64, str) or not isinstance(nonce_b64, str):
+            return self._fail_hello("missing salt or nonce")
+        try:
+            salt = base64.b64decode(salt_b64, validate=True)
+            nonce = base64.b64decode(nonce_b64, validate=True)
+        except (ValueError, TypeError):
+            return self._fail_hello("invalid base64 in authentication challenge")
+        if not (8 <= len(salt) <= 1024) or not (16 <= len(nonce) <= 1024):
+            return self._fail_hello("invalid salt or nonce length")
+
+        loop = asyncio.get_running_loop()
         key = None
-        had_saved = bool(self.saved_hosts and self.saved_hosts.get(self.origin) and self.saved_hosts.get(self.origin).get("has_key"))
+        key_status = "none"
         if self.password is not None:
             self._emit("on_state", "authenticating", "Verifying password…")
-            loop = asyncio.get_running_loop()
-            key = await loop.run_in_executor(None, auth.derive, self.password, salt, iterations)
-        elif self._derived_key is not None and self._kdf_salt == salt_b64 and self._kdf_iter == iterations:
+            key = await loop.run_in_executor(None, auth.derive, self.password, salt, raw_iter)
+        elif self._derived_key is not None and self._kdf_salt == salt_b64 and self._kdf_iter == raw_iter:
             key = self._derived_key
+            key_status = "ok"
         elif self.saved_hosts is not None:
-            key = self.saved_hosts.get_key(self.origin, salt_b64, iterations)
+            key, key_status = await loop.run_in_executor(
+                None, self.saved_hosts.get_key_status, self.origin, salt_b64, raw_iter
+            )
 
         if key is None:
-            if had_saved and self.saved_hosts is not None:
-                self.saved_hosts.forget_key(self.origin)
+            if key_status == "mismatch" and self.saved_hosts is not None:
+                # Only clear saved key on genuine salt/iter change — never on transient keyring timeout.
+                await loop.run_in_executor(None, self.saved_hosts.forget_key, self.origin)
             self._auto_reconnect = False
             self.ws.close(1000)
             self._emit("on_state", "auth_required", {
                 "host": self.host_name,
-                "reason": "changed" if had_saved else "needed",
+                "reason": "changed" if key_status == "mismatch" else ("keyring" if key_status == "keyring_error" else "needed"),
             })
             return False
 
         self._derived_key = key
         self._kdf_salt = salt_b64
-        self._kdf_iter = iterations
+        self._kdf_iter = raw_iter
         proof = hmac.new(key, auth.LABEL + nonce, hashlib.sha256).digest()
         caps = ["monitors"]
         if self.allow_444:
@@ -918,25 +1271,35 @@ class ViewerClient:
             msg = json.loads(raw.decode("utf-8"))
         except Exception:
             return
+        if not isinstance(msg, dict):
+            return
         t = msg.get("t")
         if t == "hello":
             await self._handle_hello(msg)
         elif t == "ok":
             self._connected = True
             self.sid = msg.get("sid")
-            sc = msg.get("screen") or {}
+            sc = msg.get("screen") if isinstance(msg.get("screen"), dict) else {}
             self.screen = (int(sc.get("w") or 0), int(sc.get("h") or 0))
-            self.caps = set(msg.get("caps") or [])
+            caps_raw = msg.get("caps")
+            self.caps = set(caps_raw) if isinstance(caps_raw, list) else set()
             self.cursors.clear()
             self.clip_seen = False
             self.fs_info = None
             if self.saved_hosts is not None:
+                loop = asyncio.get_running_loop()
                 if self.remember and self._derived_key is not None and self._kdf_salt:
-                    self.saved_hosts.save_key(
-                        self.origin, self._derived_key, self._kdf_salt, self._kdf_iter, host=self.host_name,
+                    await loop.run_in_executor(
+                        None,
+                        self.saved_hosts.save_key,
+                        self.origin,
+                        self._derived_key,
+                        self._kdf_salt,
+                        self._kdf_iter,
+                        self.host_name,
                     )
                 else:
-                    self.saved_hosts.touch(self.origin, host=self.host_name)
+                    await loop.run_in_executor(None, self.saved_hosts.touch, self.origin, self.host_name)
             # Clear plaintext password from memory once authenticated.
             self.password = None
             self._emit("on_state", "connected", msg)
@@ -948,12 +1311,13 @@ class ViewerClient:
             if self.want_audio and "audio" in self.caps:
                 self.send_json({"t": "audio", "on": True})
         elif t == "denied":
-            reason = msg.get("reason", "password")
-            retry = int(msg.get("retry") or 0)
+            reason = str(msg.get("reason") or "password")
+            retry = int(msg.get("retry") or 0) if not isinstance(msg.get("retry"), bool) else 0
             self._auto_reconnect = False
             self._derived_key = None
             if reason == "password" and self.saved_hosts is not None:
-                self.saved_hosts.forget_key(self.origin)
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, self.saved_hosts.forget_key, self.origin)
             self._emit("on_denied", reason, retry)
             self._emit("on_state", "auth_required" if reason == "password" else "error", {
                 "host": self.host_name,
@@ -976,8 +1340,10 @@ class ViewerClient:
                 self._emit("on_cursor", 0, None)
             else:
                 if "png" in msg:
+                    if not isinstance(msg["png"], str):
+                        return
                     try:
-                        png_bytes = base64.b64decode(msg["png"])
+                        png_bytes = base64.b64decode(msg["png"], validate=True)
                         self.cursors[cid] = {
                             "id": cid,
                             "w": int(msg.get("w") or 0),
@@ -1010,21 +1376,21 @@ class ViewerClient:
                 self.clock_offset_us = float(s) - (float(c) + rtt * 0.5) * 1000.0
                 self._emit("on_latency", rtt, self.clock_offset_us)
         elif t == "notice":
-            self._emit("on_notice", msg.get("level", "info"), msg.get("text", ""))
+            self._emit("on_notice", str(msg.get("level") or "info"), str(msg.get("text") or ""))
         elif t == "bye":
-            self._emit("on_bye", msg.get("reason", ""), None)
+            self._emit("on_bye", str(msg.get("reason") or ""), None)
         elif t == "audio":
-            if msg.get("token") and self.want_audio:
+            if isinstance(msg.get("token"), str) and msg["token"] and self.want_audio:
                 self._close_audio()
                 self._audio_task = asyncio.create_task(self._run_audio(msg["token"], msg))
             elif msg.get("error"):
                 self._emit("on_audio_state", False, msg)
         elif t == "fs":
-            if msg.get("token"):
+            if isinstance(msg.get("token"), str) and msg["token"]:
                 self.fs_info = {
                     "token": msg["token"],
-                    "home": msg.get("home") or "/",
-                    "inbox": msg.get("inbox") or msg.get("home") or "/",
+                    "home": msg.get("home") if isinstance(msg.get("home"), str) else "/",
+                    "inbox": msg.get("inbox") if isinstance(msg.get("inbox"), str) else (msg.get("home") if isinstance(msg.get("home"), str) else "/"),
                 }
                 if self._fs_waiter and not self._fs_waiter.done():
                     self._fs_waiter.set_result(self.fs_info)
@@ -1040,7 +1406,6 @@ class ViewerClient:
             return
         if self.need_key:
             if not (flags & FLAG_KEY):
-                # Discard non-key frame after stream reset and ack so the host doesn't stall.
                 self.send_ack(stream_id, seq)
                 return
             self.need_key = False
@@ -1050,6 +1415,7 @@ class ViewerClient:
         """Connect and run a single session until closed. Returns close code or None."""
         self._connected = False
         self.ws = None
+        self.fs_info = None
         self._emit("on_state", "connecting", self.origin)
         try:
             self.ws = await ClientWebSocket.connect(
@@ -1068,49 +1434,65 @@ class ViewerClient:
             return self.ws.close_code
         finally:
             self._connected = False
+            self.fs_info = None
+            tasks = []
+            audio_t = self._audio_task
             self._close_audio()
-            if self._ping_task and not self._ping_task.done():
-                self._ping_task.cancel()
+            if audio_t is not None:
+                tasks.append(audio_t)
+            if self._ping_task is not None:
+                if not self._ping_task.done():
+                    self._ping_task.cancel()
+                tasks.append(self._ping_task)
+                self._ping_task = None
             if self._fs_waiter and not self._fs_waiter.done():
                 self._fs_waiter.cancel()
             if self.ws:
                 self.ws.close(1000)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def run(self):
         """Run session with automatic reconnect on host restart (close 4004) or transient drops."""
+        self._run_task = asyncio.current_task()
         backoff = 1.0
         ever_connected = False
-        while not self._stop_ev.is_set():
-            prev_sid = self.sid
-            self.sid = None
-            try:
-                code = await self.run_once()
-                if self.sid is not None:
-                    ever_connected = True
-                    backoff = 1.0
-            except Exception as e:
-                if self._stop_ev.is_set():
-                    break
-                if not ever_connected or not self._auto_reconnect:
-                    self._emit("on_state", "error", str(e))
-                    break
-                code = 4004
-
-            if self._stop_ev.is_set() or not self._auto_reconnect:
-                break
-            if code in (4001, 4003, 4005):
-                self._emit("on_state", "disconnected", {"code": code, "reason": self.ws.close_reason if self.ws else ""})
-                break
-            if code == 4004 or ever_connected or prev_sid is not None:
-                self._emit("on_state", "reconnecting", {"code": code, "delay": backoff})
+        try:
+            while not self._stop_ev.is_set():
+                prev_sid = self.sid
+                self.sid = None
                 try:
-                    await asyncio.wait_for(self._stop_ev.wait(), backoff)
-                except asyncio.TimeoutError:
-                    pass
-                backoff = min(5.0, backoff * 1.5)
-                continue
-            self._emit("on_state", "disconnected", {"code": code, "reason": ""})
-            break
+                    code = await self.run_once()
+                    if self.sid is not None:
+                        ever_connected = True
+                        backoff = 1.0
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    if self._stop_ev.is_set():
+                        break
+                    if not ever_connected or not self._auto_reconnect:
+                        self._emit("on_state", "error", str(e))
+                        break
+                    code = 4004
+
+                if self._stop_ev.is_set() or not self._auto_reconnect:
+                    break
+                if code in (4001, 4003, 4005):
+                    self._emit("on_state", "disconnected", {"code": code, "reason": self.ws.close_reason if self.ws else ""})
+                    break
+                if code == 4004 or ever_connected or prev_sid is not None:
+                    self._emit("on_state", "reconnecting", {"code": code, "delay": backoff})
+                    try:
+                        await asyncio.wait_for(self._stop_ev.wait(), backoff)
+                    except asyncio.TimeoutError:
+                        pass
+                    backoff = min(5.0, backoff * 1.5)
+                    continue
+                self._emit("on_state", "disconnected", {"code": code, "reason": ""})
+                break
+        finally:
+            self._run_task = None
 
 
 class ViewerSession:
@@ -1133,6 +1515,8 @@ class ViewerSession:
             self._ready.set()
             try:
                 loop.run_until_complete(self.client.run())
+            except asyncio.CancelledError:
+                pass
             finally:
                 pending = asyncio.all_tasks(loop)
                 for t in pending:

@@ -5,9 +5,12 @@ Key design choices (measured on GStreamer 1.24 + PyGObject):
   frames (no +16.7 ms frame-threading pipeline delay) and decodes both 4:2:0 and 4:4:4 High Predictive.
 * `GLib.Bytes.new(bytes(mi.data))` copies out of `Gst.MapInfo` in ~2 ms at 1440p BGRx instead of the
   ~290 ms PyGObject buffer-protocol iteration trap (`GLib.Bytes.new(mi.data)`).
-* Opus audio pipeline (`appsrc ! opusdec ! audioconvert ! audioresample ! autoaudiosink`) is created
-  lazily on first audio packet and torn down completely on mute/disconnect (0% idle overhead), with
-  `pulsesink` low-latency tuning (`buffer-time=40000`, `latency-time=10000`) and `fakesink` fallback.
+* Pipeline teardown (`set_state(Gst.State.NULL)`) ALWAYS executes OUTSIDE internal locks so it can
+  never AB-BA deadlock with `appsink`'s `new-sample` streaming thread (`GST_PAD_STREAM_LOCK`), and
+  generation counters drop any late samples from a superseded stream.
+* Opus audio pipeline (`appsrc do-timestamp=true ! opusdec ! audioconvert ! audioresample ! autoaudiosink`)
+  is created lazily on first packet and torn down automatically after silence (~2.5 s) or on
+  mute/disconnect (0% idle overhead), with `pulsesink` low-latency tuning and `fakesink` fallback.
 """
 import base64
 import logging
@@ -26,6 +29,7 @@ log = logging.getLogger("darpan.viewer_media")
 
 _GST_INIT = False
 _GST_LOCK = threading.Lock()
+_AUDIO_SILENCE_TEARDOWN_S = 2.5
 
 
 def ensure_gst():
@@ -52,7 +56,7 @@ class DecodedFrame:
 
 
 class VideoDecoder:
-    """Zero-buffered-frame GStreamer H.264 Annex-B decoder with single-slot frame coalescing."""
+    """Zero-buffered-frame GStreamer H.264 Annex-B decoder with lock-free teardown & single-slot coalescing."""
 
     def __init__(self, on_frame=None, on_error=None, pixel_format="BGRx"):
         ensure_gst()
@@ -62,45 +66,21 @@ class VideoDecoder:
         self._pipe = None
         self._src = None
         self._sink = None
-        self._bus_watch = None
         self._lock = threading.Lock()
         self._slot_lock = threading.Lock()
         self._latest = None
         self._inflight = {}
         self._counter = 0
+        self._gen = 0
         self._stream_id = None
         self._closed = False
         self.decoded_count = 0
         self.errors = []
 
-    def _build_pipeline(self):
-        desc = (
-            "appsrc name=src is-live=true format=time do-timestamp=false "
-            "caps=video/x-h264,stream-format=byte-stream,alignment=au "
-            "! avdec_h264 name=dec max-threads=2 thread-type=2 "
-            "! videoconvert n-threads=2 "
-            "! video/x-raw,format=%s "
-            "! appsink name=sink sync=false drop=true max-buffers=1 "
-            "emit-signals=true enable-last-sample=false" % self.pixel_format
-        )
-        pipe = Gst.parse_launch(desc)
-        src = pipe.get_by_name("src")
-        sink = pipe.get_by_name("sink")
-        sink.connect("new-sample", self._on_new_sample)
-        bus = pipe.get_bus()
-        bus.add_signal_watch()
-        bus.connect("message::error", self._on_bus_error)
-        self._pipe = pipe
-        self._src = src
-        self._sink = sink
-        ret = pipe.set_state(Gst.State.PLAYING)
-        if ret == Gst.StateChangeReturn.FAILURE:
-            raise RuntimeError("failed to start H.264 GStreamer decoder pipeline")
-
-    def _drain_bus_errors_locked(self):
-        if self._pipe is None:
+    def _drain_bus_errors(self, pipe):
+        if pipe is None:
             return
-        bus = self._pipe.get_bus()
+        bus = pipe.get_bus()
         if bus is None:
             return
         while True:
@@ -117,35 +97,69 @@ class VideoDecoder:
                 except Exception:
                     pass
 
-    def _teardown_locked(self):
-        self._drain_bus_errors_locked()
-        if self._pipe is not None:
-            try:
-                bus = self._pipe.get_bus()
-                if bus is not None:
-                    bus.remove_signal_watch()
-            except Exception:
-                pass
-            try:
-                self._pipe.set_state(Gst.State.NULL)
-            except Exception:
-                pass
+    def _stop_pipeline(self, pipe):
+        """Teardown GStreamer pipeline OUTSIDE self._lock to avoid AB-BA with GST_PAD_STREAM_LOCK."""
+        if pipe is None:
+            return
+        self._drain_bus_errors(pipe)
+        try:
+            bus = pipe.get_bus()
+            if bus is not None:
+                bus.remove_signal_watch()
+        except Exception:
+            pass
+        try:
+            pipe.set_state(Gst.State.NULL)
+        except Exception:
+            pass
+
+    def _detach_locked(self):
+        pipe = self._pipe
         self._pipe = None
         self._src = None
         self._sink = None
         self._inflight.clear()
+        self._counter = 0
+        self._gen += 1
+        with self._slot_lock:
+            self._latest = None
+        return pipe
+
+    def _create_pipeline(self, gen):
+        desc = (
+            "appsrc name=src is-live=true format=time do-timestamp=false "
+            "caps=video/x-h264,stream-format=byte-stream,alignment=au "
+            "! avdec_h264 name=dec max-threads=2 thread-type=2 "
+            "! videoconvert n-threads=2 "
+            "! video/x-raw,format=%s "
+            "! appsink name=sink sync=false drop=true max-buffers=1 "
+            "emit-signals=true enable-last-sample=false" % self.pixel_format
+        )
+        pipe = Gst.parse_launch(desc)
+        src = pipe.get_by_name("src")
+        sink = pipe.get_by_name("sink")
+        sink.connect("new-sample", self._on_new_sample, gen)
+        bus = pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_bus_error)
+        ret = pipe.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            self._stop_pipeline(pipe)
+            raise RuntimeError("failed to start H.264 GStreamer decoder pipeline")
+        return pipe, src, sink
 
     def reset(self, stream_id=None):
         """Reset decoder pipeline cleanly for a new stream id / resolution / chroma."""
         with self._lock:
-            self._teardown_locked()
+            old_pipe = self._detach_locked()
             self._stream_id = stream_id
-            self._counter = 0
+        self._stop_pipeline(old_pipe)
 
     def close(self):
         with self._lock:
             self._closed = True
-            self._teardown_locked()
+            old_pipe = self._detach_locked()
+        self._stop_pipeline(old_pipe)
 
     def take_latest(self):
         """Pop the single latest decoded frame for UI rendering, or None."""
@@ -156,25 +170,52 @@ class VideoDecoder:
 
     def push(self, au_bytes, stream_id=0, seq=0, flags=0, capture_us=0):
         """Push one Annex-B H.264 access unit into the decoder."""
+        old_pipe = None
+        need_build = False
+        build_gen = 0
         with self._lock:
             if self._closed:
                 return False
             if self._pipe is None or (self._stream_id is not None and stream_id != self._stream_id):
-                self._teardown_locked()
+                old_pipe = self._detach_locked()
                 self._stream_id = stream_id
-                self._counter = 0
-                self._build_pipeline()
-            self._counter += 1
-            pts = self._counter * 16_666_667
-            self._inflight[pts] = (stream_id, seq, flags, capture_us, time.monotonic())
-            if len(self._inflight) > 64:
-                oldest = min(self._inflight)
-                self._inflight.pop(oldest, None)
-            buf = Gst.Buffer.new_wrapped(au_bytes)
-            buf.pts = pts
-            buf.dts = pts
-            buf.duration = 16_666_667
-            src = self._src
+                build_gen = self._gen
+                need_build = True
+            else:
+                src = self._src
+                self._counter += 1
+                pts = self._counter * 16_666_667
+                self._inflight[pts] = (stream_id, seq, flags, capture_us, time.monotonic())
+                if len(self._inflight) > 64:
+                    self._inflight.pop(min(self._inflight), None)
+
+        if old_pipe is not None:
+            self._stop_pipeline(old_pipe)
+
+        if need_build:
+            new_pipe, new_src, new_sink = self._create_pipeline(build_gen)
+            with self._lock:
+                if self._closed or self._gen != build_gen:
+                    # Another reset/close happened concurrently while starting the pipeline.
+                    stale = new_pipe
+                    src = None
+                else:
+                    stale = None
+                    self._pipe = new_pipe
+                    self._src = new_src
+                    self._sink = new_sink
+                    src = new_src
+                    self._counter += 1
+                    pts = self._counter * 16_666_667
+                    self._inflight[pts] = (stream_id, seq, flags, capture_us, time.monotonic())
+            if stale is not None:
+                self._stop_pipeline(stale)
+                return False
+
+        buf = Gst.Buffer.new_wrapped(au_bytes)
+        buf.pts = pts
+        buf.dts = pts
+        buf.duration = 16_666_667
         ret = src.emit("push-buffer", buf)
         return ret == Gst.FlowReturn.OK
 
@@ -189,9 +230,12 @@ class VideoDecoder:
             except Exception:
                 pass
 
-    def _on_new_sample(self, sink):
+    def _on_new_sample(self, sink, gen):
         sample = sink.emit("pull-sample")
         if sample is None:
+            return Gst.FlowReturn.OK
+        # Fast-path drop if this pipeline generation has already been superseded.
+        if gen != self._gen or self._closed:
             return Gst.FlowReturn.OK
         caps = sample.get_caps()
         st = caps.get_structure(0) if caps else None
@@ -208,17 +252,26 @@ class VideoDecoder:
             raw = bytes(mi.data)
         finally:
             buf.unmap(mi)
-        stride = len(raw) // h if h else w * 4
+        if len(raw) < w * h * 4 or (len(raw) % h) != 0:
+            log.warning("unexpected decoded frame buffer size %d for %dx%d", len(raw), w, h)
+            return Gst.FlowReturn.OK
+        stride = len(raw) // h
         gbytes = GLib.Bytes.new(raw)
 
         pts = buf.pts
         with self._lock:
+            if gen != self._gen or self._closed:
+                return Gst.FlowReturn.OK
             meta = self._inflight.pop(pts, None)
-            stream_id, seq, flags, capture_us, t0 = meta if meta else (self._stream_id or 0, 0, 0, 0, time.monotonic())
+            if meta is None:
+                return Gst.FlowReturn.OK
+            stream_id, seq, flags, capture_us, t0 = meta
             self.decoded_count += 1
         decode_ms = (time.monotonic() - t0) * 1000.0
         frame = DecodedFrame(w, h, stride, self.pixel_format, gbytes, stream_id, seq, flags, capture_us, decode_ms)
         with self._slot_lock:
+            if gen != self._gen or self._closed:
+                return Gst.FlowReturn.OK
             self._latest = frame
         if self._on_frame:
             try:
@@ -229,16 +282,21 @@ class VideoDecoder:
 
 
 class AudioPlayer:
-    """Lazy GStreamer Opus audio player (0% idle CPU when muted or disconnected)."""
+    """Lazy GStreamer Opus audio player (0% idle CPU on silence, mute, or disconnect)."""
 
-    def __init__(self, headless=False, on_pcm=None):
+    def __init__(self, headless=False, on_pcm=None, silence_timeout_s=_AUDIO_SILENCE_TEARDOWN_S):
         ensure_gst()
         self.headless = bool(headless or os.environ.get("DARPAN_AUDIO_SINK") == "fakesink")
         self._on_pcm = on_pcm
+        self._silence_timeout_s = float(silence_timeout_s)
         self._lock = threading.Lock()
         self._pipe = None
         self._src = None
-        self._pts_ns = 0
+        self._gen = 0
+        self._enabled = True
+        self._closed = False
+        self._last_push = 0.0
+        self._silence_timer = None
         self.packets_pushed = 0
         self.pcm_buffers = 0
         self.using_fakesink = False
@@ -253,50 +311,101 @@ class AudioPlayer:
             except Exception:
                 pass
 
-    def _start_locked(self):
-        if self._pipe is not None:
-            return True
+    def _stop_pipeline(self, pipe):
+        if pipe is None:
+            return
+        try:
+            pipe.set_state(Gst.State.NULL)
+        except Exception:
+            pass
+
+    def _detach_locked(self):
+        pipe = self._pipe
+        self._pipe = None
+        self._src = None
+        self._gen += 1
+        timer = self._silence_timer
+        self._silence_timer = None
+        if timer is not None:
+            timer.cancel()
+        return pipe
+
+    def _arm_silence_timer_locked(self, delay):
+        if self._silence_timeout_s <= 0 or self._silence_timer is not None:
+            return
+        timer = threading.Timer(max(0.1, delay), self._on_silence_check)
+        timer.daemon = True
+        self._silence_timer = timer
+        timer.start()
+
+    def _on_silence_check(self):
+        old_pipe = None
+        with self._lock:
+            self._silence_timer = None
+            if self._pipe is None:
+                return
+            idle = time.monotonic() - self._last_push
+            if idle >= self._silence_timeout_s - 0.05:
+                old_pipe = self._detach_locked()
+            else:
+                self._arm_silence_timer_locked(self._silence_timeout_s - idle)
+        self._stop_pipeline(old_pipe)
+
+    def _create_pipeline(self, gen):
         if self._on_pcm is not None:
             sink_desc = "appsink name=sink sync=false emit-signals=true enable-last-sample=false"
-            self.using_fakesink = True
+            using_fakesink = True
         elif self.headless:
             sink_desc = "fakesink name=sink sync=false"
-            self.using_fakesink = True
+            using_fakesink = True
         else:
             sink_desc = "autoaudiosink name=sink"
-            self.using_fakesink = False
+            using_fakesink = False
 
+        # do-timestamp=true timestamps live Opus buffers against the running clock so silence gaps
+        # never get dropped as late on real sync=true PulseAudio/PipeWire sinks.
         base = (
-            "appsrc name=src is-live=true format=time do-timestamp=false "
+            "appsrc name=src is-live=true format=time do-timestamp=true "
             "caps=audio/x-opus,rate=48000,channels=2,channel-mapping-family=0 "
             "! opusdec name=dec "
             "! audioconvert "
             "! audioresample "
             "! "
         )
-        pipe = Gst.parse_launch(base + sink_desc)
+        try:
+            pipe = Gst.parse_launch(base + sink_desc)
+        except GLib.Error as e:
+            log.warning("audio pipeline launch failed (%s); falling back to fakesink", e)
+            try:
+                pipe = Gst.parse_launch(base + "fakesink name=sink sync=false")
+                using_fakesink = True
+            except GLib.Error:
+                return None, None, True
+
         sink = pipe.get_by_name("sink")
         if self._on_pcm is not None:
-            sink.connect("new-sample", self._on_new_pcm)
-        elif not self.using_fakesink:
+            sink.connect("new-sample", self._on_new_pcm, gen)
+        elif not using_fakesink:
             sink.connect("child-added", self._on_sink_child_added)
         ret = pipe.set_state(Gst.State.PLAYING)
-        if ret == Gst.StateChangeReturn.FAILURE and not self.using_fakesink:
-            pipe.set_state(Gst.State.NULL)
-            pipe = Gst.parse_launch(base + "fakesink name=sink sync=false")
-            self.using_fakesink = True
+        if ret == Gst.StateChangeReturn.FAILURE and not using_fakesink:
+            self._stop_pipeline(pipe)
+            try:
+                pipe = Gst.parse_launch(base + "fakesink name=sink sync=false")
+            except GLib.Error:
+                return None, None, True
+            using_fakesink = True
             ret = pipe.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
-            pipe.set_state(Gst.State.NULL)
-            return False
-        self._pipe = pipe
-        self._src = pipe.get_by_name("src")
-        self._pts_ns = 0
-        return True
+            self._stop_pipeline(pipe)
+            return None, None, using_fakesink
+        return pipe, pipe.get_by_name("src"), using_fakesink
 
-    def _on_new_pcm(self, sink):
+    def _on_new_pcm(self, sink, gen):
         sample = sink.emit("pull-sample")
         if sample is None:
+            return Gst.FlowReturn.OK
+        if gen != self._gen or self._closed or not self._enabled:
             return Gst.FlowReturn.OK
         buf = sample.get_buffer()
         if buf is not None:
@@ -310,30 +419,70 @@ class AudioPlayer:
                         buf.unmap(mi)
         return Gst.FlowReturn.OK
 
-    def push(self, opus_bytes, first=False):
+    def set_enabled(self, enabled):
+        old_pipe = None
         with self._lock:
-            if not self._start_locked():
+            self._enabled = bool(enabled) and not self._closed
+            if not self._enabled:
+                old_pipe = self._detach_locked()
+        self._stop_pipeline(old_pipe)
+
+    def push(self, opus_bytes, first=False):
+        old_pipe = None
+        need_build = False
+        build_gen = 0
+        with self._lock:
+            if self._closed or not self._enabled:
                 return False
-            if first:
-                self._pts_ns = 0
-            buf = Gst.Buffer.new_wrapped(opus_bytes)
-            buf.pts = self._pts_ns
-            buf.duration = 10_000_000  # 10 ms at 48 kHz
-            self._pts_ns += 10_000_000
+            if self._pipe is None:
+                build_gen = self._gen
+                need_build = True
+                src = None
+            else:
+                src = self._src
+                self._last_push = time.monotonic()
+                self._arm_silence_timer_locked(self._silence_timeout_s)
+
+        if need_build:
+            new_pipe, new_src, using_fakesink = self._create_pipeline(build_gen)
+            if new_pipe is None or new_src is None:
+                return False
+            with self._lock:
+                if self._closed or not self._enabled or self._gen != build_gen or self._pipe is not None:
+                    old_pipe = new_pipe
+                    src = None
+                else:
+                    self._pipe = new_pipe
+                    self._src = new_src
+                    self.using_fakesink = using_fakesink
+                    self._last_push = time.monotonic()
+                    self._arm_silence_timer_locked(self._silence_timeout_s)
+                    src = new_src
+            if old_pipe is not None:
+                self._stop_pipeline(old_pipe)
+                return False
+
+        buf = Gst.Buffer.new_wrapped(opus_bytes)
+        buf.duration = 10_000_000  # 10 ms at 48 kHz
+        ret = src.emit("push-buffer", buf)
+        if ret == Gst.FlowReturn.OK:
             self.packets_pushed += 1
-            src = self._src
-        return src.emit("push-buffer", buf) == Gst.FlowReturn.OK
+            return True
+        return False
 
     def stop(self):
+        """Teardown pipeline cleanly (can resume lazily if still enabled)."""
         with self._lock:
-            if self._pipe is not None:
-                try:
-                    self._pipe.set_state(Gst.State.NULL)
-                except Exception:
-                    pass
-                self._pipe = None
-                self._src = None
-                self._pts_ns = 0
+            old_pipe = self._detach_locked()
+        self._stop_pipeline(old_pipe)
+
+    def close(self):
+        """Permanently disable and teardown pipeline (no further push can resurrect it)."""
+        with self._lock:
+            self._closed = True
+            self._enabled = False
+            old_pipe = self._detach_locked()
+        self._stop_pipeline(old_pipe)
 
 
 # ---------------------------------------------------------------- Self-test helpers
@@ -389,7 +538,6 @@ def psnr_bgrx_vs_png(frame, ref_png_path):
     if frame.width < rw or frame.height < rh:
         raise ValueError("decoded %dx%d smaller than reference %dx%d" % (frame.width, frame.height, rw, rh))
 
-    # Compare pixel-by-pixel over the reference region (top-left rw x rh).
     sq_rgb = 0
     sq_y = 0
     count = rw * rh
@@ -407,7 +555,6 @@ def psnr_bgrx_vs_png(frame, ref_png_path):
             dg_d = dg - rg
             db_d = db - rb
             sq_rgb += dr_d * dr_d + dg_d * dg_d + db_d * db_d
-            # BT.709 integer-scaled luma difference
             dy = (2126 * dr_d + 7152 * dg_d + 722 * db_d) / 10000.0
             sq_y += dy * dy
 
@@ -516,6 +663,6 @@ def run_self_test(fixtures_dir=None, verbose=True):
                 "PASS" if opus_ok else "FAIL", "opus-48khz-stereo-10ms", len(pcm_chunks), sum(pcm_chunks),
             ))
     finally:
-        player.stop()
+        player.close()
 
     return all_ok, results
