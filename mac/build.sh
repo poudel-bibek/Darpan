@@ -101,13 +101,36 @@ sign_and_check() {
     fi
 }
 
+RELEASE_BUILT=0
+ARM64_BIN_DIR=""
+X86_64_BIN_DIR=""
+
+ensure_release_binaries() {
+    [[ $RELEASE_BUILT -eq 1 ]] && return 0
+    # Build all products once per arch (omitting --product) and remove any cached native-build
+    # release.yaml before each arch so a prior SelfTest or single-product build cannot leave a
+    # stale build description in SwiftPM's --build-system native.
+    for arch in arm64 x86_64; do
+        rm -f "$MAC/.build/release.yaml"
+        swift build -c release "${SWIFT[@]}" --arch "$arch" "${MAP[@]}"
+        local bin_dir
+        bin_dir="$(swift build -c release "${SWIFT[@]}" --arch "$arch" --show-bin-path "${MAP[@]}")"
+        if [[ "$arch" == "arm64" ]]; then
+            ARM64_BIN_DIR="$bin_dir"
+        else
+            X86_64_BIN_DIR="$bin_dir"
+        fi
+    done
+    RELEASE_BUILT=1
+}
+
 build_universal_binary() {
     local product="$1"
     local output="$2"
-    local bins=()
-    for arch in arm64 x86_64; do
-        swift build -c release "${SWIFT[@]}" --arch "$arch" --product "$product" "${MAP[@]}"
-        bins+=("$(swift build -c release "${SWIFT[@]}" --arch "$arch" --show-bin-path "${MAP[@]}")/$product")
+    ensure_release_binaries
+    local bins=("$ARM64_BIN_DIR/$product" "$X86_64_BIN_DIR/$product")
+    for bin in "${bins[@]}"; do
+        [[ -x "$bin" ]] || { echo "missing release binary: $bin" >&2; exit 1; }
     done
     lipo -create "${bins[@]}" -output "$output"
     lipo -info "$output"
