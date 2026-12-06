@@ -395,6 +395,7 @@
     }
 
     .footer-right {
+      margin-left: auto;
       display: flex;
       align-items: center;
       gap: 6px;
@@ -467,6 +468,195 @@
       background: var(--stroke-divider);
       margin: 4px 6px;
     }
+
+    /* Share this PC view */
+    .share-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .setting-card {
+      overflow: hidden;
+    }
+
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 13px;
+    }
+
+    .setting-row + .setting-row,
+    .setting-row + .drawer,
+    .drawer + .setting-row {
+      border-top: 1px solid var(--stroke-divider);
+    }
+
+    .setting-copy {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .setting-title {
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.35;
+    }
+
+    .setting-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    .setting-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .kv-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+    }
+
+    .kv-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .kv-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .kv-body {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .mono-value {
+      min-width: 0;
+      flex: 1;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      user-select: text;
+    }
+
+    .mono-value.muted {
+      color: var(--text-secondary);
+      user-select: none;
+    }
+
+    .btn-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .share-notice {
+      padding: 9px 13px;
+      border-top: 1px solid var(--stroke-divider);
+      background: var(--layer-alt);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+    }
+
+    .share-notice.is-error {
+      background: var(--status-error-bg);
+      color: var(--status-error);
+    }
+
+    .pw-validation {
+      margin: 0;
+      min-height: 16px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .pw-validation.valid {
+      color: var(--status-good);
+    }
+
+    .pw-validation.invalid {
+      color: var(--status-error);
+    }
+
+    .session-empty {
+      padding: 13px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .session-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 13px;
+    }
+
+    .session-item + .session-item {
+      border-top: 1px solid var(--stroke-divider);
+    }
+
+    .session-main {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .session-meta {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .session-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .session-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   </style>
 </head>
 <body>
@@ -516,6 +706,14 @@
       <h1 class="brand-title">Darpan</h1>
       <p id="brandSub" class="brand-sub">Your Linux desktop, on this PC.</p>
     </header>
+
+    <!-- Mode switcher (shown only when host capability is installed) -->
+    <div id="modeTabs" class="segmented" role="tablist" aria-label="Mode" hidden>
+      <button id="tabConnect" class="seg-tab" type="button" role="tab"
+              aria-selected="true" aria-controls="viewComputers">Connect</button>
+      <button id="tabShare" class="seg-tab" type="button" role="tab"
+              aria-selected="false" aria-controls="viewShare">Share this PC</button>
+    </div>
 
     <!-- View 1: Tailscale onboarding / sign-in -->
     <section id="viewSignin" class="signin-stack" hidden>
@@ -595,6 +793,99 @@
         </div>
         <button id="btnManualConnect" class="btn btn-accent btn-block" type="submit">Connect</button>
       </form>
+    </section>
+
+    <!-- View 4: Share this PC (Windows host controls) -->
+    <section id="viewShare" class="share-stack" role="tabpanel" aria-labelledby="tabShare" hidden>
+      <div class="surface setting-card">
+        <div class="setting-row">
+          <div class="setting-copy">
+            <span class="setting-title">Allow connections to this PC</span>
+            <span id="hostMasterSub" class="setting-sub">Turn on to use this PC from another device.</span>
+          </div>
+          <div class="setting-controls">
+            <span id="hostStatusPill" class="pill">Off</span>
+            <button id="toggleHostRunning" class="switch" type="button" role="switch"
+                    aria-checked="false" aria-label="Allow connections to this PC"></button>
+          </div>
+        </div>
+        <div id="hostNotice" class="share-notice" hidden>
+          <span id="hostNoticeText"></span>
+          <button id="btnHostNoticeAction" class="btn btn-accent btn-sm" type="button" hidden></button>
+        </div>
+      </div>
+
+      <div class="surface setting-card">
+        <div class="setting-row kv-row">
+          <div class="kv-head">
+            <span class="kv-label">Address</span>
+          </div>
+          <div class="kv-body">
+            <span id="hostUrlValue" class="mono-value muted">—</span>
+            <div class="btn-row">
+              <button id="btnHostCopyUrl" class="btn btn-sm" type="button" hidden disabled>Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row kv-row">
+          <div class="kv-head">
+            <span class="kv-label">Password</span>
+          </div>
+          <div class="kv-body">
+            <span id="hostPwValue" class="mono-value muted">Not set</span>
+            <div class="btn-row">
+              <button id="btnHostReveal" class="btn btn-sm" type="button" disabled>Reveal</button>
+              <button id="btnHostCopyPw" class="btn btn-sm" type="button" disabled>Copy</button>
+              <button id="btnHostGenPw" class="btn btn-sm" type="button" title="Generate a new random password">New</button>
+              <button id="btnHostChangePw" class="btn btn-sm" type="button" aria-expanded="false">Change</button>
+            </div>
+          </div>
+        </div>
+
+        <form id="hostPwDrawer" class="drawer" novalidate hidden>
+          <div class="field">
+            <label for="hostNewPw">New password</label>
+            <input id="hostNewPw" class="input" type="password" autocomplete="new-password"
+                   placeholder="At least 8 characters">
+          </div>
+          <div class="field">
+            <label for="hostConfirmPw">Confirm password</label>
+            <input id="hostConfirmPw" class="input" type="password" autocomplete="new-password"
+                   placeholder="Repeat the password">
+          </div>
+          <p id="hostPwValidation" class="pw-validation" aria-live="polite"></p>
+          <div class="drawer-row">
+            <span class="drawer-hint">Disconnects active viewers.</span>
+            <div class="btn-row">
+              <button id="btnHostPwCancel" class="btn btn-sm" type="button">Cancel</button>
+              <button id="btnHostPwSave" class="btn btn-accent btn-sm" type="submit" disabled>Save password</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="setting-row">
+          <div class="setting-copy">
+            <span class="setting-title">Start at sign-in</span>
+            <span class="setting-sub">Keep sharing ready in the system tray</span>
+          </div>
+          <div class="setting-controls">
+            <button id="toggleHostAutostart" class="switch" type="button" role="switch"
+                    aria-checked="false" aria-label="Start at sign-in"></button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="list-head">
+          <span class="section-label">Connected devices</span>
+          <button id="btnHostKickAll" class="btn-link" type="button" hidden>Disconnect all</button>
+        </div>
+        <div class="surface setting-card">
+          <div id="hostSessionsEmpty" class="session-empty">Nobody connected — 0% idle</div>
+          <div id="hostSessionsList" role="list" hidden></div>
+        </div>
+      </div>
     </section>
 
     <!-- Connection error & lockout countdown -->

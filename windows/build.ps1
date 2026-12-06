@@ -1,18 +1,22 @@
 <#
 .SYNOPSIS
-Builds Darpan for Windows: darpan-net.exe (Go sidecar), Darpan.exe (Rust Win32/D3D11/MF viewer),
-runs self-tests, checks binaries for local user-path leaks, and packages a portable .zip and
-Inno Setup installer (Darpan-Setup.exe) when iscc is available.
+Builds Darpan for Windows: darpan-net.exe (Go sidecar), Darpan.exe (Full App viewer), and
+darpan-host.exe (Host daemon), runs self-tests, checks every binary for local path leaks, and
+packages cleanly separated Full App and Host Only release artifacts (.zip, Inno Setup .exe,
+and SHA256SUMS.txt).
 
 .EXAMPLE
 pwsh windows/build.ps1
-pwsh windows/build.ps1 -Arch arm64 -Version 1.5.0
+pwsh windows/build.ps1 -Arch arm64 -Edition all -Version 2.0.0
+pwsh windows/build.ps1 -Arch x64 -Edition host -Version 2.0.0
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('x64', 'arm64')]
     [string]$Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }),
-    [string]$Version = '',
+    [ValidateSet('all', 'full', 'host')]
+    [string]$Edition = 'all',
+    [string]$Version = '2.0.0',
     [switch]$SkipSelfTest,
     [switch]$SkipInstaller
 )
@@ -23,10 +27,15 @@ $ErrorActionPreference = 'Stop'
 $WinDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $WinDir
 $Dist = Join-Path $Root 'dist'
-$Stage = Join-Path $Dist "Darpan-$Arch"
+$BinDir = Join-Path $Dist "_bin-$Arch"
 
 $GoArch = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }
 $RustTarget = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+
+$BuildFull = ($Edition -eq 'all' -or $Edition -eq 'full')
+$BuildHost = ($Edition -eq 'all' -or $Edition -eq 'host')
+$NeedViewer = $BuildFull
+$NeedHost = ($BuildFull -or $BuildHost)
 
 # Determine GitHub repository ("owner/name") for self-update checks.
 $Repo = $env:DARPAN_REPO
@@ -40,7 +49,7 @@ if ($Repo -and $Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
     throw "Can't parse GitHub repository '$Repo' (set DARPAN_REPO=owner/name)"
 }
 
-# Resolve app version from windows/Cargo.toml (or mac/Sources/DarpanCore/Auth.swift fallback).
+# Resolve app version (defaults to 2.0.0; pass -Version '' to auto-read windows/Cargo.toml).
 if (-not $Version) {
     $CargoToml = Join-Path $WinDir 'Cargo.toml'
     if (Test-Path $CargoToml) {
@@ -48,16 +57,26 @@ if (-not $Version) {
         if ($m.Success) { $Version = $m.Groups[1].Value }
     }
 }
-if (-not $Version) {
-    $AuthSwift = Join-Path $Root 'mac\Sources\DarpanCore\Auth.swift'
-    if (Test-Path $AuthSwift) {
-        $m = [regex]::Match((Get-Content -Raw $AuthSwift), 'static let string = "([^"]+)"')
-        if ($m.Success) { $Version = $m.Groups[1].Value }
+if (-not $Version) { $Version = '2.0.0' }
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Version must look like 2.0.0 (got '$Version')"
+}
+
+Write-Host "==> Darpan for Windows v$Version ($Arch / edition=$Edition / $RustTarget)"
+
+# Upfront crate availability checks
+if ($NeedViewer) {
+    $WinManifest = Join-Path $WinDir 'crates\darpan-win\Cargo.toml'
+    if (-not (Test-Path $WinManifest)) {
+        throw "darpan-win crate not found at $WinManifest (required for -Edition $Edition)"
     }
 }
-if (-not $Version) { $Version = '1.5.0' }
-
-Write-Host "==> Darpan for Windows v$Version ($Arch / $RustTarget)"
+if ($NeedHost) {
+    $HostManifest = Join-Path $WinDir 'crates\darpan-host\Cargo.toml'
+    if (-not (Test-Path $HostManifest)) {
+        throw "darpan-host crate not found at $HostManifest (required for -Edition $Edition)"
+    }
+}
 
 # 1) Ensure multi-size Darpan.ico exists
 $IcoPath = Join-Path $WinDir 'packaging\Darpan.ico'
@@ -70,13 +89,15 @@ if (-not (Test-Path $IcoPath)) {
 }
 
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
-New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+if (Test-Path $BinDir) { Remove-Item -Recurse -Force $BinDir }
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+$BuiltBins = @()
 
 # 2) Build pure-Go darpan-net.exe sidecar (path-stripped, no console window)
 Write-Host "==> darpan-net.exe ($GoArch)"
 $TailnetDir = Join-Path $WinDir 'tailnet'
-$NetExe = Join-Path $Stage 'darpan-net.exe'
+$NetExe = Join-Path $BinDir 'darpan-net.exe'
 Push-Location $TailnetDir
 try {
     $env:CGO_ENABLED = '0'
@@ -87,13 +108,9 @@ try {
 } finally {
     Pop-Location
 }
+$BuiltBins += $NetExe
 
-# 3) Build Rust Darpan.exe with local path stripping
-$AppManifest = Join-Path $WinDir 'crates\darpan-win\Cargo.toml'
-if (-not (Test-Path $AppManifest)) {
-    throw "darpan-win crate not found at $AppManifest (build.ps1 requires the darpan-win executable crate)"
-}
-Write-Host "==> Darpan.exe ($RustTarget)"
+# 3) Build Rust executables with local path stripping (CARGO_ENCODED_RUSTFLAGS handles spaces)
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $RemapFlags = @(
     "--remap-path-prefix=$Root="
@@ -111,12 +128,25 @@ if ($OldEncodedRustFlags) {
 } elseif ($env:RUSTFLAGS) {
     $ExistingFlags = ($env:RUSTFLAGS -split '\s+') | Where-Object { $_ }
 }
+
+$DarpanExe = $null
+$HostExe = $null
+
 Push-Location $WinDir
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = (@($ExistingFlags) + $RemapFlags) -join $Sep
     if ($Repo) { $env:DARPAN_REPO = $Repo }
-    & cargo build --release --target $RustTarget -p darpan-win
-    if ($LASTEXITCODE -ne 0) { throw "cargo build darpan-win failed" }
+
+    if ($NeedViewer) {
+        Write-Host "==> Darpan.exe ($RustTarget)"
+        & cargo build --release --target $RustTarget -p darpan-win
+        if ($LASTEXITCODE -ne 0) { throw "cargo build darpan-win failed" }
+    }
+    if ($NeedHost) {
+        Write-Host "==> darpan-host.exe ($RustTarget)"
+        & cargo build --release --target $RustTarget -p darpan-host
+        if ($LASTEXITCODE -ne 0) { throw "cargo build darpan-host failed" }
+    }
 } finally {
     if ($null -eq $OldEncodedRustFlags) {
         Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
@@ -131,32 +161,49 @@ try {
     Pop-Location
 }
 
-$BuiltExe = Join-Path $WinDir "target\$RustTarget\release\darpan-win.exe"
-if (-not (Test-Path $BuiltExe)) {
-    $BuiltExe = Join-Path $WinDir "target\$RustTarget\release\Darpan.exe"
+if ($NeedViewer) {
+    $BuiltViewer = Join-Path $WinDir "target\$RustTarget\release\darpan-win.exe"
+    if (-not (Test-Path $BuiltViewer)) {
+        $BuiltViewer = Join-Path $WinDir "target\$RustTarget\release\Darpan.exe"
+    }
+    if (-not (Test-Path $BuiltViewer)) {
+        throw "Expected Darpan.exe not found under windows/target/$RustTarget/release/"
+    }
+    $DarpanExe = Join-Path $BinDir 'Darpan.exe'
+    Copy-Item -Force $BuiltViewer $DarpanExe
+    $BuiltBins += $DarpanExe
 }
-if (-not (Test-Path $BuiltExe)) {
-    throw "Expected compiled executable not found under windows/target/$RustTarget/release/"
-}
-$DarpanExe = Join-Path $Stage 'Darpan.exe'
-Copy-Item -Force $BuiltExe $DarpanExe
 
-$LicenseSrc = Join-Path $Root 'LICENSE'
-if (Test-Path $LicenseSrc) { Copy-Item -Force $LicenseSrc (Join-Path $Stage 'LICENSE') }
+if ($NeedHost) {
+    $BuiltHost = Join-Path $WinDir "target\$RustTarget\release\darpan-host.exe"
+    if (-not (Test-Path $BuiltHost)) {
+        throw "Expected darpan-host.exe not found under windows/target/$RustTarget/release/"
+    }
+    $HostExe = Join-Path $BinDir 'darpan-host.exe'
+    Copy-Item -Force $BuiltHost $HostExe
+    $BuiltBins += $HostExe
+}
 
 # 4) Run self-tests on matching host architecture
 if (-not $SkipSelfTest) {
     $HostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
     if ($Arch -eq $HostArch) {
-        Write-Host "==> Darpan.exe --self-test"
-        & $DarpanExe --self-test
-        if ($LASTEXITCODE -ne 0) { throw "Darpan.exe --self-test failed with exit code $LASTEXITCODE" }
+        if ($DarpanExe) {
+            Write-Host "==> Darpan.exe --self-test"
+            & $DarpanExe --self-test
+            if ($LASTEXITCODE -ne 0) { throw "Darpan.exe --self-test failed with exit code $LASTEXITCODE" }
+        }
+        if ($HostExe) {
+            Write-Host "==> darpan-host.exe --self-test"
+            & $HostExe --self-test
+            if ($LASTEXITCODE -ne 0) { throw "darpan-host.exe --self-test failed with exit code $LASTEXITCODE" }
+        }
     } else {
         Write-Host "==> skipping --self-test (cross-building $Arch on $HostArch host)"
     }
 }
 
-# 5) Scan binaries for leaked local home/workspace paths
+# 5) Scan every built binary for leaked local home/workspace paths
 Write-Host "==> checking binaries for local path leaks"
 $Needles = @()
 if ($env:USERPROFILE) {
@@ -169,7 +216,7 @@ if ($env:USERNAME -and $env:USERNAME.Length -ge 3) {
 }
 $Needles = $Needles | Where-Object { $_ } | Select-Object -Unique
 
-foreach ($Bin in @($DarpanExe, $NetExe)) {
+foreach ($Bin in $BuiltBins) {
     $RawText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Bin))
     foreach ($Needle in $Needles) {
         if ($RawText.IndexOf($Needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
@@ -178,15 +225,8 @@ foreach ($Bin in @($DarpanExe, $NetExe)) {
     }
 }
 
-# 6) Portable zip
-$ZipPath = Join-Path $Dist "Darpan-win-$Arch.zip"
-if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-Write-Host "==> $ZipPath"
-Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $ZipPath -Force
-$ZipHash = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLowerInvariant()
-Write-Host "$ZipHash  $(Split-Path -Leaf $ZipPath)"
-
-# 7) Inno Setup installer (if iscc is installed)
+# Locate Inno Setup compiler once (if needed)
+$Iscc = $null
 if (-not $SkipInstaller) {
     $Iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
     if (-not $Iscc) {
@@ -198,15 +238,71 @@ if (-not $SkipInstaller) {
             if (Test-Path $Candidate) { $Iscc = $Candidate; break }
         }
     }
+    if (-not $Iscc) {
+        Write-Host "==> iscc not found; skipping Inno Setup installers (portable zips will be built)"
+    }
+}
+
+$LicenseSrc = Join-Path $Root 'LICENSE'
+$IssPath = Join-Path $WinDir 'packaging\darpan.iss'
+
+function Package-Edition {
+    param(
+        [string]$Ed,
+        [string]$StageName,
+        [string]$ZipName,
+        [string]$SetupBase,
+        [string[]]$Files
+    )
+    $StagePath = Join-Path $Dist $StageName
+    if (Test-Path $StagePath) { Remove-Item -Recurse -Force $StagePath }
+    New-Item -ItemType Directory -Force -Path $StagePath | Out-Null
+
+    foreach ($F in $Files) {
+        Copy-Item -Force $F $StagePath
+    }
+    if (Test-Path $LicenseSrc) {
+        Copy-Item -Force $LicenseSrc (Join-Path $StagePath 'LICENSE')
+    }
+
+    $ZipPath = Join-Path $Dist $ZipName
+    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+    Write-Host "==> $ZipPath"
+    Compress-Archive -Path (Join-Path $StagePath '*') -DestinationPath $ZipPath -Force
+    $ZipHash = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLowerInvariant()
+    Write-Host "$ZipHash  $ZipName"
+
     if ($Iscc) {
-        $SetupBase = if ($Arch -eq 'arm64') { 'Darpan-Setup-arm64' } else { 'Darpan-Setup' }
         Write-Host "==> $Dist\$SetupBase.exe"
-        & $Iscc "/DMyAppVersion=$Version" "/DMyArch=$Arch" "/DStageDir=$Stage" "/DOutDir=$Dist" "/DOutBaseName=$SetupBase" (Join-Path $WinDir 'packaging\darpan.iss')
-        if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+        & $Iscc "/DMyEdition=$Ed" "/DMyAppVersion=$Version" "/DMyArch=$Arch" "/DStageDir=$StagePath" "/DOutDir=$Dist" "/DOutBaseName=$SetupBase" $IssPath
+        if ($LASTEXITCODE -ne 0) { throw "ISCC failed for edition=$Ed ($SetupBase)" }
         $SetupPath = Join-Path $Dist "$SetupBase.exe"
         $SetupHash = (Get-FileHash -Algorithm SHA256 $SetupPath).Hash.ToLowerInvariant()
-        Write-Host "$SetupHash  $(Split-Path -Leaf $SetupPath)"
-    } else {
-        Write-Host "==> iscc not found; skipping Inno Setup installer (portable zip built)"
+        Write-Host "$SetupHash  $SetupBase.exe"
     }
+}
+
+# 6) Package cleanly separated release artifacts
+if ($BuildFull) {
+    Package-Edition -Ed 'full' -StageName "Darpan-$Arch" -ZipName "Darpan-win-$Arch.zip" -SetupBase "Darpan-Setup-$Arch" -Files @($DarpanExe, $HostExe, $NetExe)
+}
+if ($BuildHost) {
+    Package-Edition -Ed 'host' -StageName "Darpan-Host-$Arch" -ZipName "Darpan-Host-win-$Arch.zip" -SetupBase "Darpan-Host-Setup-$Arch" -Files @($HostExe, $NetExe)
+}
+
+Remove-Item -Recurse -Force $BinDir -ErrorAction SilentlyContinue
+
+# 7) Emit SHA256SUMS.txt over packaged Windows release artifacts in dist/
+$SumFiles = @(Get-ChildItem -Path $Dist -File | Where-Object {
+    $_.Name -match '^Darpan-(?:Host-)?(?:Setup|win)-(?:x64|arm64)\.(?:exe|zip)$'
+} | Sort-Object Name)
+
+if ($SumFiles.Count -gt 0) {
+    $SumsPath = Join-Path $Dist 'SHA256SUMS.txt'
+    $Lines = @(foreach ($Item in $SumFiles) {
+        $Hash = (Get-FileHash -Algorithm SHA256 $Item.FullName).Hash.ToLowerInvariant()
+        "$Hash  $($Item.Name)"
+    })
+    [System.IO.File]::WriteAllText($SumsPath, ($Lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Host "==> $SumsPath ($($SumFiles.Count) artifacts)"
 }
