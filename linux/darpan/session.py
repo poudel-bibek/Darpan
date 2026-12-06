@@ -184,6 +184,9 @@ class Session:
         self.stream_id = 0
         self.seq = 0
         self.w = self.h = 0
+        self.monitor = "all"             # chosen monitor name, or "all" for the combined X screen
+        self.crop = None                 # (x, y, w, h) monitor rectangle, or None (whole screen)
+        self._start_gen = 0
         self.params = None
         self.paused_at = None
         self.inflight = {}
@@ -320,16 +323,64 @@ class Session:
         self._task(self._note_path())
         return True
 
+    def _init_monitor(self):
+        mons = self.hub.monitors
+        if len(mons) > 1 and "monitors" in self.caps:
+            self.monitor = next((m["name"] for m in mons if m.get("primary")), mons[0]["name"])
+        elif len(mons) == 1 and "monitors" in self.caps:
+            self.monitor = mons[0]["name"]
+        else:
+            self.monitor = "all"
+        self.crop = self._compute_crop(mons)
+
+    def _compute_crop(self, monitors):
+        """(x, y, w, h) for the selected monitor when it is a sub-rectangle of the X screen, else None."""
+        if not self.monitor or self.monitor == "all" or not monitors:
+            return None
+        m = next((m for m in monitors if m["name"] == self.monitor), None)
+        if not m:
+            return None
+        sw, sh = self.hub.x.size
+        w, h = m["w"] & ~1, m["h"] & ~1
+        if m["x"] == 0 and m["y"] == 0 and w == (sw & ~1) and h == (sh & ~1):
+            return None
+        if m["x"] < 0 or m["y"] < 0 or w < 2 or h < 2 or m["x"] + w > sw or m["y"] + h > sh:
+            return None
+        return (m["x"], m["y"], w, h)
+
+    def _screen_size(self):
+        if self.crop:
+            return self.crop[2], self.crop[3]
+        return self.hub.screen.scaled or self.hub.x.size
+
+    def _capture_size(self):
+        return None if self.crop else self.hub.screen.scaled
+
+    def _modes_msg(self):
+        hub = self.hub
+        if hub.outputs is not None:
+            out = None if self.monitor == "all" else self.monitor
+            m = hub.screen.modes_for(hub.outputs, hub.monitors, output=out)
+        elif hub.modes:
+            m = dict(hub.modes)
+        else:
+            return None
+        m["t"] = "modes"
+        m["monitor"] = self.monitor
+        return m
+
     def _welcome(self):
         hub = self.hub
         hub._refresh_url()
-        w, h = hub.screen.scaled or hub.x.size        # what the viewer sees: scaled, at 125-175 %
+        self._init_monitor()
+        w, h = self._screen_size()              # what the viewer sees: selected monitor, or scaled at 125-175 %
         self.ws.send_json({"t": "ok", "sid": self.sid, "screen": {"w": w, "h": h}, "codecs": ["h264"],
                            "caps": ["clip", "files", "text", "cursor", "res", "fs"] + (["audio"] if hub.audio_ok else []),
                            "url": hub.url,
                            "enc": "nvenc" if hub.encoder else "x264", "gpu": hub.encoder})
-        if hub.modes:
-            self.ws.send_json(dict(hub.modes, t="modes"))
+        modes = self._modes_msg()
+        if modes:
+            self.ws.send_json(modes)
         if hub.cursor_dirty:
             hub._update_cursor()
         self.send_cursor(hub.cursor_id)
@@ -428,17 +479,43 @@ class Session:
         fps = int(m.get("fps") or self.hub.cfg["fps"])
         self.params = {"fps": max(1, min(120, fps)), "bitrate": max(0, min(MAX_KBPS, int(m.get("bitrate") or 0))),
                        "gpu": m.get("gpu") == "full"}
-        if (self.cap and self.paused_at is not None and self.cap.fps_ == self.params["fps"] and
+        self._start_gen = getattr(self, "_start_gen", 0) + 1
+        gen = self._start_gen
+        warm = (self.cap and self.paused_at is not None and self.cap.fps_ == self.params["fps"] and
                 getattr(self.cap, "cuda", None) in (None, self._cuda()) and
-                getattr(self.cap, "c444", None) in (None, self._full_colour())):
+                getattr(self.cap, "c444", None) in (None, self._full_colour()) and
+                getattr(self.cap, "crop", None) == getattr(self, "crop", None))
+        restore_job = None
+        if not self.wants:
+            self.wants = True
+            restore_job = self.hub.started_watching(self)
+        if restore_job is not None and self.hub.needs_resolution_restore(self):
+            # Sequence remembered/pending resolution restore before the first capture starts, so
+            # returning from a paused Space doesn't flash Native -> Fit.
+            self._task(self._start_after_restore(restore_job, warm, gen))
+        elif warm:
             self._resume()
         else:
             self._task(self._start_capture())
-        if not self.wants:
-            self.wants = True
-            self.hub.started_watching(self)
+
+    async def _start_after_restore(self, restore_job, warm, gen):
+        try:
+            await asyncio.shield(restore_job)
+        except Exception:
+            pass
+        if self.gone or not self.wants or gen != self._start_gen:
+            return
+        if (warm and self.cap and self.paused_at is not None and self.cap.fps_ == self.params["fps"] and
+                getattr(self.cap, "cuda", None) in (None, self._cuda()) and
+                getattr(self.cap, "c444", None) in (None, self._full_colour()) and
+                getattr(self.cap, "size", None) == self._capture_size() and
+                getattr(self.cap, "crop", None) == self.crop):
+            self._resume()
+        else:
+            await self._start_capture()
 
     def on_stop(self, m):
+        self._start_gen = getattr(self, "_start_gen", 0) + 1
         if self.cap and self.paused_at is None:
             self._end_freeze("a pause")
             self.paused_at = time.monotonic()   # keep the encoder warm for a quick resume
@@ -557,7 +634,8 @@ class Session:
             return lambda *a: fn(*a) if mine and mine[0] is self.cap else None
 
         self.cap = cls(hub.display, fps, self.rc.kbps, self.window, on_start=current(self._cap_started),
-                       on_frame=current(self._cap_frame), on_exit=current(self._cap_exit), size=hub.screen.scaled, **kw)
+                       on_frame=current(self._cap_frame), on_exit=current(self._cap_exit),
+                       size=self._capture_size(), crop=self.crop, **kw)
         mine.append(self.cap)
         try:
             await self.cap.start()
@@ -763,12 +841,17 @@ class Session:
 
     # ------------------------------------------------------------------ input
     def _xy(self, m):
-        sw, sh = self.hub.x.size
+        crop = getattr(self, "crop", None)
+        if crop:
+            ox, oy, sw, sh = crop
+        else:
+            ox, oy = 0, 0
+            sw, sh = self.hub.x.size
         x, y = int(m["x"]), int(m["y"])
-        bw, bh = (self.w, self.h) if self.w else self.hub.screen.scaled or (sw, sh)   # (before the first stream:
-        if (bw, bh) != (sw, sh):                                                       # the size it was told)
+        bw, bh = (self.w, self.h) if self.w else ((sw, sh) if crop else (self.hub.screen.scaled or (sw, sh)))
+        if (bw, bh) != (sw, sh):
             x, y = x * sw // bw, y * sh // bh
-        return max(0, min(sw - 1, x)), max(0, min(sh - 1, y))
+        return ox + max(0, min(sw - 1, x)), oy + max(0, min(sh - 1, y))
 
     def on_mm(self, m):
         self.hub.x.motion(*self._xy(m))
@@ -859,12 +942,39 @@ class Session:
         else:
             self.ws.send_json({"t": "cur", "id": cid})
 
-    # ------------------------------------------------------------------ resolution
+    # ------------------------------------------------------------------ resolution & monitors
     def on_res(self, m):
         self.hub.job(self.hub.change_resolution(self, m))   # (not a session task: see Hub.job)
 
     def on_modes(self, m):
         self._task(self.hub.refresh_modes(send_to=self))
+
+    def on_monitor(self, m):
+        if self.hub.login_screen:
+            return
+        name = m.get("name")
+        if not isinstance(name, str):
+            return
+        mons = self.hub.monitors
+        if name != "all" and not any(o["name"] == name for o in mons):
+            self.ws.send_json({"t": "notice", "level": "error", "text": "unknown monitor: %s" % name})
+            return
+        old_mon, old_crop = self.monitor, self.crop
+        self.monitor = name
+        self.crop = self._compute_crop(mons)
+        if self.monitor == old_mon and self.crop == old_crop:
+            msg = self._modes_msg()
+            if msg:
+                self.ws.send_json(msg)
+            return
+        w, h = self._screen_size()
+        self.w, self.h = w, h
+        self.ws.send_json({"t": "screen", "w": w, "h": h})
+        msg = self._modes_msg()
+        if msg:
+            self.ws.send_json(msg)
+        if self.cap:
+            self._task(self._stop_capture() if self.paused_at is not None else self._start_capture(restart=True))
 
     # ------------------------------------------------------------------ sound
     def on_audio(self, m):
@@ -978,7 +1088,7 @@ class Session:
     HANDLERS = {
         "start": on_start, "stop": on_stop, "cfg": on_cfg, "kf": on_kf, "ack": on_ack,
         "mm": on_mm, "mb": on_mb, "wh": on_wh, "key": on_key, "rel": on_rel, "txt": on_txt,
-        "clip": on_clip, "ping": on_ping, "res": on_res, "modes": on_modes,
+        "clip": on_clip, "ping": on_ping, "res": on_res, "modes": on_modes, "monitor": on_monitor,
         "fput": on_fput, "fabort": on_fabort, "audio": on_audio, "fs": on_fs,
     }
 
@@ -1003,6 +1113,8 @@ class Hub:
         self.no_vulkan = False           # Vulkan Video broke once: encode through CUDA
         self.url = None
         self.modes = None
+        self.outputs = None
+        self.monitors = []
         self.clip = None
         self.clip_text = None
         self.cursor_id = None
@@ -1067,7 +1179,7 @@ class Hub:
         log.info("screen: %s%s", self.display, " (login screen)" if self.login_screen else "")
         if not self.login_screen:                  # the login screen keeps its own resolution
             await self.screen.restore()
-            self.loop.create_task(self.refresh_modes())
+            await self.refresh_modes()
         return True
 
     def info(self):
@@ -1235,7 +1347,15 @@ class Hub:
 
     def started_watching(self, session):
         """A viewer shows the picture (again): its resolution, if it's the only one watching."""
-        self.job(self.restore_resolution(session))
+        return self.job(self.restore_resolution(session))
+
+    def needs_resolution_restore(self, session):
+        """True when restore_resolution(session) may change the screen before the first capture should start."""
+        if self.login_screen or self.watchers() != {session}:
+            return False
+        if self._saved_resolutions().get(_kind(session)):
+            return True
+        return bool(self._restoring and not self._restoring.done() and os.path.exists(self.screen.state_file))
 
     def stopped_watching(self):
         """A viewer hid its window: once nobody watches for a while, the desktop goes back to its own resolution."""
@@ -1401,7 +1521,8 @@ class Hub:
     def _on_resize(self, w, h):
         w, h = self.screen.scaled or (w, h)
         for s in self.sessions:
-            s.ws.send_json({"t": "screen", "w": w, "h": h})
+            if not s.crop:
+                s.ws.send_json({"t": "screen", "w": w, "h": h})
             if s.cap and s.cap.encoder == "x264":      # ximagesrc keeps its old size: restart it
                 s._task(s._stop_capture() if s.paused_at is not None else s._start_capture(restart=True))
         self.loop.create_task(self.refresh_modes(broadcast=True))
@@ -1412,11 +1533,12 @@ class Hub:
         pointer image follows."""
         if self.screen.scaled != self._scaled_was:
             self._scaled_was = self.screen.scaled
-            w, h = self.screen.scaled or self.x.size
             for s in self.sessions:
+                w, h = s._screen_size()
                 s.ws.send_json({"t": "screen", "w": w, "h": h})
         for s in self.sessions:
-            if s.cap and s.cap.size != self.screen.scaled:
+            want = s._capture_size()
+            if s.cap and s.cap.size != want:
                 s._task(s._stop_capture() if s.paused_at is not None else s._start_capture(restart=True))
         self._on_cursor()
 
@@ -1424,13 +1546,34 @@ class Hub:
         if self.login_screen:
             return
         try:
-            self.modes = await self.screen.query()
+            outputs, monitors = await self.screen.snapshot()
+            self.outputs, self.monitors = outputs, monitors
+            self.modes = self.screen.modes_for(outputs, monitors)
         except Exception as e:
             log.info("xrandr unavailable: %s", e)
             return
+        names = {m["name"] for m in self.monitors}
+        for s in list(self.sessions):
+            old_crop = s.crop
+            if s.monitor != "all" and s.monitor not in names:
+                if len(self.monitors) > 1 and "monitors" in s.caps:
+                    s.monitor = next((m["name"] for m in self.monitors if m.get("primary")), self.monitors[0]["name"])
+                elif len(self.monitors) == 1 and "monitors" in s.caps:
+                    s.monitor = self.monitors[0]["name"]
+                else:
+                    s.monitor = "all"
+            s.crop = s._compute_crop(self.monitors)
+            if s.crop != old_crop:
+                w, h = s._screen_size()
+                s.w, s.h = w, h
+                s.ws.send_json({"t": "screen", "w": w, "h": h})
+                if s.cap:
+                    s._task(s._stop_capture() if s.paused_at is not None else s._start_capture(restart=True))
         targets = self.sessions if broadcast else ([send_to] if send_to else [])
         for s in targets:
-            s.ws.send_json(dict(self.modes, t="modes"))
+            msg = s._modes_msg()
+            if msg:
+                s.ws.send_json(msg)
 
     async def change_resolution(self, session, m):
         if self.login_screen:
@@ -1450,7 +1593,8 @@ class Hub:
                 elif m.get("fit"):
                     await self.screen.fit(*choice["fit"], choice["scale"])
                 else:
-                    await self.screen.set_mode(*choice)
+                    out = None if session.monitor in (None, "all") else session.monitor
+                    await self.screen.set_mode(*choice, output=out)
             saved = self._saved_resolutions()
             if m.get("native"):
                 saved.pop(_kind(session), None)
@@ -1492,7 +1636,8 @@ class Hub:
                 if isinstance(mode, dict):
                     await self.screen.fit(int(mode["fit"][0]), int(mode["fit"][1]), int(mode["scale"]))
                 else:
-                    await self.screen.set_mode(int(mode[0]), int(mode[1]))
+                    out = None if session.monitor in (None, "all") else session.monitor
+                    await self.screen.set_mode(int(mode[0]), int(mode[1]), output=out)
         except (ValueError, TypeError, IndexError, KeyError, RuntimeError) as e:   # e.g. another monitor now
             log.info("last resolution of %s not restored: %s", _kind(session), e)
             return

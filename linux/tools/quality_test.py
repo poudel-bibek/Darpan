@@ -195,5 +195,141 @@ for api, env, step, kbps, extra, (W, H), OUT in cases:     # (the screens are pa
     results.append(passed)
     print("  %s %-12s %d px scroll, %d kbit/s: scrolling %.2f dB (floor %.1f), settled %.2f dB (floor %.1f)" % (
         "PASS" if passed else "FAIL", api, step, kbps, scroll, floor_scroll, settled, floor_settled))
+
+
+def thin_line_uniformity(api, env, scale, src_size, out_size):
+    """1 px horizontal and vertical black lines on white across every phase at 125/150/175 %:
+    exact-weight GPU downscaling keeps every line's total darkness uniform (~scale/200) instead
+    of swinging wildly across phases like XRender's bilinear filter."""
+    sw, sh = src_size
+    ow, oh = out_size
+    img = Image.new("RGB", (sw, sh), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    # Stride coprime to 8 and 4 so 16 lines hit every phase cleanly, spaced wide enough not to overlap.
+    v_xs = [64 + 33 * i for i in range(16) if 64 + 33 * i < sw - 64]
+    h_ys = [sh // 2 + 24 + 25 * i for i in range(16) if sh // 2 + 24 + 25 * i < sh - 24]
+    for sx in v_xs:
+        d.line([(sx, 32), (sx, sh // 2 - 32)], fill=(0, 0, 0))
+    for sy in h_ys:
+        d.line([(32, sy), (sw - 32, sy)], fill=(0, 0, 0))
+
+    disp = next(":%d" % n for n in range(120, 160) if not os.path.exists("/tmp/.X11-unix/X%d" % n))
+    xvfb = subprocess.Popen(["Xvfb", disp, "-screen", "0", "%dx%dx24" % (sw, sh), "-nolisten", "tcp", "-noreset"],
+                            stderr=subprocess.DEVNULL)
+    cap = None
+    try:
+        for _ in range(100):
+            if os.path.exists("/tmp/.X11-unix/X" + disp[1:]):
+                break
+            time.sleep(0.05)
+        x = ctypes.CDLL("libX11.so.6")
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x.XDefaultVisual.restype = ctypes.c_void_p
+        x.XDefaultVisual.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XCreateGC.restype = ctypes.c_void_p
+        x.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        x.XCreateImage.restype = ctypes.c_void_p
+        x.XCreateImage.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+        x.XPutImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        xd = x.XOpenDisplay(disp.encode())
+        root, vis = x.XDefaultRootWindow(xd), x.XDefaultVisual(xd, 0)
+        gc = x.XCreateGC(xd, root, 0, None)
+        raw = img.convert("RGBX").tobytes("raw", "BGRX")
+        x.XPutImage(xd, root, gc, x.XCreateImage(xd, vis, 24, 2, 0, raw, sw, sh, 32, sw * 4), 0, 0, 0, 0, sw, sh)
+        x.XSync(xd, 0)
+
+        cap = subprocess.Popen([HELPER, "--display", disp, "--fps", "60", "--bitrate", "30000", "--credits", "0",
+                                "--chroma", "444", "--size", "%dx%d" % (ow, oh)],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env=dict(os.environ, **env))
+        aus, got = [], threading.Event()
+
+        def reader():
+            while True:
+                h = cap.stdout.read(24)
+                if len(h) < 24:
+                    return
+                n, flags = struct.unpack("<II", h[:8])
+                data = cap.stdout.read(n)
+                if not flags & 0x80000000:
+                    aus.append(data)
+                    got.set()
+        threading.Thread(target=reader, daemon=True).start()
+        time.sleep(0.3)
+        for _ in range(3):
+            got.clear()
+            cap.stdin.write(b"c 1\n")
+            cap.stdin.flush()
+            if not got.wait(5):
+                raise RuntimeError("no frame from darpan-capture")
+        cap.stdin.write(b"q\n")
+        cap.stdin.flush()
+        cap.wait(5)
+    finally:
+        if cap and cap.poll() is None:
+            cap.kill()
+        xvfb.terminate()
+        xvfb.wait(5)
+
+    import gi
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+    Gst.init(None)
+    p = Gst.parse_launch("appsrc name=src format=time caps=video/x-h264,stream-format=byte-stream,alignment=au "
+                         "! avdec_h264 ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink sync=false")
+    appsrc, sink = p.get_by_name("src"), p.get_by_name("sink")
+    p.set_state(Gst.State.PLAYING)
+    for i, au in enumerate(aus):
+        b = Gst.Buffer.new_wrapped(au)
+        b.pts = i * 16_666_667
+        appsrc.emit("push-buffer", b)
+    appsrc.emit("end-of-stream")
+    last = None
+    while (smp := sink.emit("try-pull-sample", 5 * Gst.SECOND)) is not None:
+        last = smp
+    ok, mi = last.get_buffer().map(Gst.MapFlags.READ)
+    dec = Image.frombytes("RGB", (ow, oh), bytes(mi.data)).convert("L")
+    last.get_buffer().unmap(mi)
+    p.set_state(Gst.State.NULL)
+
+    px = dec.load()
+    bg = px[10, 10]                                             # decoded white background (e.g. 253–255 after YUV round-trip)
+    # Measure integrated darkness relative to background across each line's 7-px neighborhood.
+    v_darks = []
+    vy0, vy1 = int(48 * oh / sh), int((sh // 2 - 48) * oh / sh)
+    for sx in v_xs:
+        cx = int((sx + 0.5) * ow / sw)
+        tot = sum((bg - px[x, y]) / float(bg) for y in range(vy0, vy1) for x in range(max(0, cx - 3), min(ow, cx + 4)))
+        v_darks.append(tot / (vy1 - vy0))
+    h_darks = []
+    hx0, hx1 = int(48 * ow / sw), int((sw - 48) * ow / sw)
+    for sy in h_ys:
+        cy = int((sy + 0.5) * oh / sh)
+        tot = sum((bg - px[x, y]) / float(bg) for x in range(hx0, hx1) for y in range(max(0, cy - 3), min(oh, cy + 4)))
+        h_darks.append(tot / (hx1 - hx0))
+
+    expected = scale / 200.0
+    v_spread = max(v_darks) - min(v_darks)
+    h_spread = max(h_darks) - min(h_darks)
+    lo, hi = min(v_darks + h_darks), max(v_darks + h_darks)
+    passed = v_spread <= 0.03 and h_spread <= 0.03 and abs(lo - expected) <= 0.03 and abs(hi - expected) <= 0.03
+    print("  %s %-12s %d%% thin lines (expect %.3f): V [%.3f..%.3f] Δ=%.3f, H [%.3f..%.3f] Δ=%.3f" % (
+        "PASS" if passed else "FAIL", api, scale, expected,
+        min(v_darks), max(v_darks), v_spread, min(h_darks), max(h_darks), h_spread))
+    return passed
+
+
+for scale, src_size, out_size in ((125, (1920, 1280), (1200, 800)),
+                                  (150, (1600, 960), (1200, 720)),
+                                  (175, (1280, 768), (1120, 672))):
+    for api, env in (("vulkan", {}), ("cuda", {"DARPAN_NVENC_CUDA": "1"})):
+        results.append(thin_line_uniformity(api, env, scale, src_size, out_size))
+
 print("\nRESULT:", "ALL PASS" if all(results) else "FAILURES")
 sys.exit(0 if all(results) else 1)

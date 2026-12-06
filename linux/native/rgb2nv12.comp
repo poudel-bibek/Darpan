@@ -9,11 +9,40 @@ layout(local_size_x = 16, local_size_y = 8) in;
 layout(std430, binding = 0) readonly buffer Src { uint px[]; };
 layout(std430, binding = 1) buffer Dst { uint nv12[]; };
 layout(std430, binding = 2) buffer Changed { uint changed; };           // set to 0 before each frame
-layout(push_constant) uniform P { uint w, h, pitch, cw, ch, m601, c444; };    // pitch in pixels
+layout(push_constant) uniform P { uint w, h, pitch, cw, ch, m601, c444, src_w, src_h; };    // pitch in pixels
 
 vec3 rgb(uint x, uint y) {
-    uint v = px[min(y, h - 1u) * pitch + min(x, w - 1u)];
-    return vec3((v >> 16) & 255u, (v >> 8) & 255u, v & 255u);
+    x = min(x, w - 1u);
+    y = min(y, h - 1u);
+    if (src_w == w && src_h == h) {
+        uint v = px[y * pitch + x];
+        return vec3((v >> 16) & 255u, (v >> 8) & 255u, v & 255u);
+    }
+    // Exact area-weighted box resampling: every source pixel gets identical total weight across output pixels.
+    float fx = float(src_w) / float(w), fy = float(src_h) / float(h);
+    float x0 = float(x) * fx, x1 = min(float(x + 1u) * fx, float(src_w));
+    float y0 = float(y) * fy, y1 = min(float(y + 1u) * fy, float(src_h));
+    uint sx0 = uint(floor(x0)), sx1 = min(uint(ceil(x1)), src_w);
+    uint sy0 = uint(floor(y0)), sy1 = min(uint(ceil(y1)), src_h);
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (uint sy = sy0; sy < sy1; sy++) {
+        float wy = min(y1, float(sy + 1u)) - max(y0, float(sy));
+        if (wy <= 0.0) continue;
+        uint row_off = sy * pitch;
+        vec3 row_acc = vec3(0.0);
+        float row_w = 0.0;
+        for (uint sx = sx0; sx < sx1; sx++) {
+            float wx = min(x1, float(sx + 1u)) - max(x0, float(sx));
+            if (wx <= 0.0) continue;
+            uint v = px[row_off + sx];
+            row_acc += vec3((v >> 16) & 255u, (v >> 8) & 255u, v & 255u) * wx;
+            row_w += wx;
+        }
+        acc += row_acc * wy;
+        wsum += row_w * wy;
+    }
+    return acc / max(wsum, 1e-6);
 }
 
 uint byte(float v) { return uint(clamp(v + 0.5, 0.0, 255.0)); }

@@ -45,7 +45,7 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xdamage.h>
-#include <X11/extensions/Xrender.h>
+#include <X11/extensions/Xfixes.h>
 
 #include "vkenc.h"
 #include "ffnvcodec/dynlink_cuda.h"
@@ -235,6 +235,8 @@ static const char *nv_status_name(NVENCSTATUS s) {
 
 // 16 bytes per thread: the new frame (cur) against a copy of the last (prev). A difference is
 // copied over and sets *flag. No stack, so the context's stays at zero (see encoder_open).
+// `scale` downscales BGRx (sw × sh -> dw × dh) with exact area/box weights (every source pixel
+// gets identical total weight across output pixels, matching rgb2nv12.comp).
 static const char cmp_ptx[] =
     ".version 6.0\n.target sm_52\n.address_size 64\n"
     ".visible .entry cmp(.param .u64 cur, .param .u64 prev, .param .u64 flag, .param .u32 n) {\n"
@@ -249,7 +251,62 @@ static const char cmp_ptx[] =
     "  setp.ne.u32 %p2, %r6, %r10;\n  setp.ne.or.u32 %p2, %r7, %r11, %p2;\n"
     "  setp.ne.or.u32 %p2, %r8, %r12, %p2;\n  setp.ne.or.u32 %p2, %r9, %r13, %p2;\n  @!%p2 bra DONE;\n"
     "  st.global.v4.u32 [%rd6], {%r6, %r7, %r8, %r9};\n  mov.u32 %r14, 1;\n  st.global.u32 [%rd3], %r14;\n"
-    "DONE:\n  ret;\n}\n";
+    "DONE:\n  ret;\n}\n"
+    ".visible .entry scale(.param .u64 src, .param .u32 spitch, .param .u32 sw, .param .u32 sh,\n"
+    "                      .param .u64 dst, .param .u32 dpitch, .param .u32 dw, .param .u32 dh) {\n"
+    "  .reg .pred %p<6>;\n  .reg .b32 %u<20>;\n  .reg .f32 %f<24>;\n  .reg .b64 %rd<8>;\n"
+    "  mov.u32 %u1, %ctaid.x; mov.u32 %u2, %ntid.x; mov.u32 %u3, %tid.x;\n"
+    "  mad.lo.u32 %u4, %u1, %u2, %u3;\n"
+    "  mov.u32 %u1, %ctaid.y; mov.u32 %u2, %ntid.y; mov.u32 %u3, %tid.y;\n"
+    "  mad.lo.u32 %u5, %u1, %u2, %u3;\n"
+    "  ld.param.u32 %u6, [dw]; ld.param.u32 %u7, [dh];\n"
+    "  setp.ge.u32 %p1, %u4, %u6; setp.ge.or.u32 %p1, %u5, %u7, %p1;\n  @%p1 bra SDONE;\n"
+    "  ld.param.u64 %rd1, [src]; cvta.to.global.u64 %rd1, %rd1;\n"
+    "  ld.param.u64 %rd2, [dst]; cvta.to.global.u64 %rd2, %rd2;\n"
+    "  ld.param.u32 %u8, [sw]; ld.param.u32 %u9, [sh];\n"
+    "  ld.param.u32 %u10, [spitch]; ld.param.u32 %u11, [dpitch];\n"
+    "  cvt.rn.f32.u32 %f1, %u8; cvt.rn.f32.u32 %f2, %u6; div.rn.f32 %f3, %f1, %f2;\n"
+    "  cvt.rn.f32.u32 %f4, %u9; cvt.rn.f32.u32 %f5, %u7; div.rn.f32 %f6, %f4, %f5;\n"
+    "  cvt.rn.f32.u32 %f7, %u4; mul.rn.f32 %f8, %f7, %f3;\n"
+    "  add.rn.f32 %f7, %f7, 0f3f800000; mul.rn.f32 %f9, %f7, %f3; min.f32 %f9, %f9, %f1;\n"
+    "  cvt.rn.f32.u32 %f7, %u5; mul.rn.f32 %f10, %f7, %f6;\n"
+    "  add.rn.f32 %f7, %f7, 0f3f800000; mul.rn.f32 %f11, %f7, %f6; min.f32 %f11, %f11, %f4;\n"
+    "  cvt.rmi.u32.f32 %u12, %f8; cvt.rpi.u32.f32 %u13, %f9; min.u32 %u13, %u13, %u8;\n"
+    "  cvt.rmi.u32.f32 %u14, %f10; cvt.rpi.u32.f32 %u15, %f11; min.u32 %u15, %u15, %u9;\n"
+    "  mov.f32 %f12, 0f00000000; mov.f32 %f13, 0f00000000;\n"
+    "  mov.f32 %f14, 0f00000000; mov.f32 %f15, 0f00000000;\n"
+    "  mov.u32 %u16, %u14;\n"
+    "YLOOP:\n  setp.ge.u32 %p2, %u16, %u15; @%p2 bra YDONE;\n"
+    "  cvt.rn.f32.u32 %f16, %u16; add.rn.f32 %f17, %f16, 0f3f800000;\n"
+    "  min.f32 %f17, %f11, %f17; max.f32 %f16, %f10, %f16; sub.rn.f32 %f18, %f17, %f16;\n"
+    "  setp.le.f32 %p3, %f18, 0f00000000; @%p3 bra YNEXT;\n"
+    "  mul.wide.u32 %rd3, %u16, %u10; add.s64 %rd4, %rd1, %rd3;\n"
+    "  mov.u32 %u17, %u12;\n"
+    "XLOOP:\n  setp.ge.u32 %p4, %u17, %u13; @%p4 bra YNEXT;\n"
+    "  cvt.rn.f32.u32 %f19, %u17; add.rn.f32 %f20, %f19, 0f3f800000;\n"
+    "  min.f32 %f20, %f9, %f20; max.f32 %f19, %f8, %f19; sub.rn.f32 %f21, %f20, %f19;\n"
+    "  setp.le.f32 %p5, %f21, 0f00000000; @%p5 bra XNEXT;\n"
+    "  mul.rn.f32 %f21, %f21, %f18;\n"
+    "  mul.wide.u32 %rd5, %u17, 4; add.s64 %rd6, %rd4, %rd5;\n"
+    "  ld.global.u32 %u18, [%rd6];\n"
+    "  and.b32 %u19, %u18, 255; cvt.rn.f32.u32 %f22, %u19; fma.rn.f32 %f12, %f22, %f21, %f12;\n"
+    "  bfe.u32 %u19, %u18, 8, 8; cvt.rn.f32.u32 %f22, %u19; fma.rn.f32 %f13, %f22, %f21, %f13;\n"
+    "  bfe.u32 %u19, %u18, 16, 8; cvt.rn.f32.u32 %f22, %u19; fma.rn.f32 %f14, %f22, %f21, %f14;\n"
+    "  add.rn.f32 %f15, %f15, %f21;\n"
+    "XNEXT:\n  add.u32 %u17, %u17, 1; bra XLOOP;\n"
+    "YNEXT:\n  add.u32 %u16, %u16, 1; bra YLOOP;\n"
+    "YDONE:\n  max.f32 %f15, %f15, 0f358637bd; rcp.rn.f32 %f15, %f15;\n"
+    "  fma.rn.f32 %f12, %f12, %f15, 0f3f000000; max.f32 %f12, %f12, 0f00000000; min.f32 %f12, %f12, 0f437f0000;\n"
+    "  cvt.rzi.u32.f32 %u1, %f12;\n"
+    "  fma.rn.f32 %f13, %f13, %f15, 0f3f000000; max.f32 %f13, %f13, 0f00000000; min.f32 %f13, %f13, 0f437f0000;\n"
+    "  cvt.rzi.u32.f32 %u2, %f13; shl.b32 %u2, %u2, 8; or.b32 %u1, %u1, %u2;\n"
+    "  fma.rn.f32 %f14, %f14, %f15, 0f3f000000; max.f32 %f14, %f14, 0f00000000; min.f32 %f14, %f14, 0f437f0000;\n"
+    "  cvt.rzi.u32.f32 %u2, %f14; shl.b32 %u2, %u2, 16; or.b32 %u1, %u1, %u2;\n"
+    "  or.b32 %u1, %u1, 0xff000000;\n"
+    "  mul.wide.u32 %rd3, %u5, %u11; mul.wide.u32 %rd5, %u4, 4;\n"
+    "  add.s64 %rd6, %rd2, %rd3; add.s64 %rd6, %rd6, %rd5;\n"
+    "  st.global.u32 [%rd6], %u1;\n"
+    "SDONE:\n  ret;\n}\n";
 
 typedef struct {
     VkEnc *vk;                 // Vulkan Video; otherwise NVENC through CUDA (the fields below)
@@ -258,16 +315,19 @@ typedef struct {
     CUcontext ctx;
     CUdeviceptr dptr;
     size_t pitch;
+    CUdeviceptr src_dptr;      // full-size source when downscaling on the CUDA path
+    size_t src_pitch;
     NV_ENC_REGISTERED_PTR reg;
     NV_ENC_OUTPUT_PTR bs;
     NV_ENC_INITIALIZE_PARAMS init;
     NV_ENC_CONFIG cfg;
-    uint32_t w, h, fps, kbps, vbv_frames;
+    uint32_t w, h, src_w, src_h, fps, kbps, vbv_frames;
     uint32_t frame_idx;
     uint32_t poc;              // display POC of the last picture
     CUdeviceptr prev, flag;    // the unchanged-frame compare: the last frame, and its result
     CUmodule mod;
     CUfunction cmp;            // NULL if the driver can't load it: then every frame counts as changed
+    CUfunction scale;          // exact-weight area downscale (loaded when src_w/src_h != w/h)
     char gpu[128];
 } Encoder;
 
@@ -276,6 +336,13 @@ typedef struct {
     return -1; } } while (0)
 #define CUCHECK(call) do { CUresult r_ = (call); if (r_ != CUDA_SUCCESS) { \
     logf_("%s failed: %s", #call, cu_err(r_)); return -1; } } while (0)
+
+static int cuda_scale(Encoder *e) {
+    uint32_t sp = (uint32_t)e->src_pitch, dp = (uint32_t)e->pitch;
+    void *args[] = {&e->src_dptr, &sp, &e->src_w, &e->src_h, &e->dptr, &dp, &e->w, &e->h};
+    CUCHECK(cu.LaunchKernel(e->scale, (e->w + 15) / 16, (e->h + 7) / 8, 1, 16, 8, 1, 0, NULL, args, NULL));
+    return 0;
+}
 
 // 1 if the frame just copied to e->dptr differs from the last one, 0 if not, -1 on failure.
 static int cuda_changed(Encoder *e) {
@@ -342,7 +409,9 @@ static int vk_failed;          // Vulkan Video broke after it started: exit 5, s
 
 // src: the frame buffer (page-aligned, src_size a multiple of the page size), read by the GPU.
 static int encoder_open(Encoder *e, int gpu, int preset, int matrix601, void *src, size_t src_size,
-                        uint32_t src_pitch) {
+                        uint32_t src_w, uint32_t src_h, uint32_t src_pitch) {
+    e->src_w = src_w ? src_w : e->w;
+    e->src_h = src_h ? src_h : e->h;
     // --gpu and CUDA_VISIBLE_DEVICES speak CUDA's numbering, and Vulkan counts devices its own way:
     // any GPU but the first is looked up by its UUID. That loads CUDA but creates no context.
     uint8_t uuid[16];
@@ -361,7 +430,7 @@ static int encoder_open(Encoder *e, int gpu, int preset, int matrix601, void *sr
     if (known && !getenv("DARPAN_NVENC_CUDA")) {
         memset(src, 0, src_size);      // the GPU can only import pages that exist
         VkEncParams vp = {which, e->w, e->h, e->fps, e->kbps, e->vbv_frames, MAX_KBPS, preset, matrix601,
-                          e->c444, src, src_size, src_pitch};
+                          e->c444, src, src_size, e->src_w, e->src_h, src_pitch};
         const uint8_t *ps;
         uint32_t ps_len;
         if (!(e->vk = vkenc_open(&vp, e->gpu, &ps, &ps_len)) && vp.chroma444) {
@@ -464,9 +533,20 @@ static int encoder_open(Encoder *e, int gpu, int preset, int matrix601, void *sr
     CUCHECK(cu.MemAllocPitch(&e->dptr, &e->pitch, (size_t)e->w * 4, e->h, 16));
     CUCHECK(cu.MemAlloc(&e->prev, e->pitch * e->h));
     CUCHECK(cu.MemAlloc(&e->flag, 4));
-    if (cu.ModuleLoadData(&e->mod, cmp_ptx) != CUDA_SUCCESS || cu.ModuleGetFunction(&e->cmp, e->mod, "cmp") != CUDA_SUCCESS) {
-        logf_("no frame compare on this GPU: unchanged frames will be sent too");
-        e->cmp = NULL;
+    int scaling = e->src_w != e->w || e->src_h != e->h;
+    if (scaling) {
+        CUCHECK(cu.MemAllocPitch(&e->src_dptr, &e->src_pitch, (size_t)e->src_w * 4, e->src_h, 16));
+        CUCHECK(cu.MemsetD32(e->dptr, 0, e->pitch * e->h / 4));
+        CUCHECK(cu.MemsetD32(e->prev, 0, e->pitch * e->h / 4));
+    }
+    if (cu.ModuleLoadData(&e->mod, cmp_ptx) == CUDA_SUCCESS) {
+        if (cu.ModuleGetFunction(&e->cmp, e->mod, "cmp") != CUDA_SUCCESS) e->cmp = NULL;
+        if (scaling && cu.ModuleGetFunction(&e->scale, e->mod, "scale") != CUDA_SUCCESS) e->scale = NULL;
+    }
+    if (!e->cmp) logf_("no frame compare on this GPU: unchanged frames will be sent too");
+    if (scaling && !e->scale) {
+        logf_("CUDA scale kernel unavailable");
+        return -1;
     }
     NV_ENC_REGISTER_RESOURCE rr = {0};
     rr.version = NV_ENC_REGISTER_RESOURCE_VER;
@@ -574,6 +654,7 @@ static void encoder_close(Encoder *e) {
         nv.nvEncDestroyEncoder(e->enc);
         e->enc = NULL;
     }
+    if (e->src_dptr) { cu.MemFree(e->src_dptr); e->src_dptr = 0; }
     if (e->dptr) { cu.MemFree(e->dptr); e->dptr = 0; }
     if (e->prev) { cu.MemFree(e->prev); e->prev = 0; }
     if (e->flag) { cu.MemFree(e->flag); e->flag = 0; }
@@ -604,20 +685,24 @@ static int on_x_gone(Display *d) {
 typedef struct {
     Display *dpy;
     Window root;
-    int w, h;                // what's captured: the screen, or --size
-    int sw, sh;              // the screen
-    Pixmap pix;              // --size: the screen scaled into this by the X server (on the GPU), then read back
-    Picture src, dst;
+    int w, h;                // output stream size: src_w/src_h, or --size
+    int src_w, src_h;        // captured area: the screen, or --crop
+    int cx, cy;              // crop origin (0, 0 when uncropped)
+    int cropped;             // 1 when capturing a sub-rectangle of root
+    int root_w, root_h;      // the whole X screen (even-aligned, for resize detection)
     XImage *img;
     XShmSegmentInfo shm;
     size_t shm_size;
     int shm_attached;
     int damage_event;
     Damage damage;
+    XserverRegion dmg_region;
+    int has_xfixes;
     int pinned;
 } Capture;
 
-static int capture_open(Capture *c, const char *display, int size_w, int size_h) {
+static int capture_open(Capture *c, const char *display, int size_w, int size_h,
+                        int crop_w, int crop_h, int crop_x, int crop_y) {
     XSetErrorHandler(on_x_error);
     XSetIOErrorHandler(on_x_gone);
     c->dpy = XOpenDisplay(display);
@@ -626,16 +711,35 @@ static int capture_open(Capture *c, const char *display, int size_w, int size_h)
     c->root = RootWindow(c->dpy, scr);
     XWindowAttributes wa;
     XGetWindowAttributes(c->dpy, c->root, &wa);
-    c->sw = wa.width & ~1;   // 4:2:0 needs even dimensions
-    c->sh = wa.height & ~1;
-    c->w = size_w > 0 ? size_w & ~1 : c->sw;
-    c->h = size_h > 0 ? size_h & ~1 : c->sh;
+    c->root_w = wa.width & ~1;   // 4:2:0 needs even dimensions
+    c->root_h = wa.height & ~1;
+    if (crop_w > 0 && crop_h > 0) {
+        int cw = crop_w & ~1, ch = crop_h & ~1;
+        if (crop_x < 0 || crop_y < 0 || cw < 2 || ch < 2 || crop_x + cw > wa.width || crop_y + ch > wa.height) {
+            logf_("invalid crop %dx%d+%d+%d for screen %dx%d", crop_w, crop_h, crop_x, crop_y, wa.width, wa.height);
+            return -1;
+        }
+        c->cx = crop_x;
+        c->cy = crop_y;
+        c->src_w = cw;
+        c->src_h = ch;
+        c->cropped = (c->cx != 0 || c->cy != 0 || c->src_w != c->root_w || c->src_h != c->root_h);
+    } else {
+        c->cx = c->cy = 0;
+        c->src_w = c->root_w;
+        c->src_h = c->root_h;
+        c->cropped = 0;
+    }
+    c->w = size_w > 0 ? size_w & ~1 : c->src_w;
+    c->h = size_h > 0 ? size_h & ~1 : c->src_h;
     int derr;
     if (!XDamageQueryExtension(c->dpy, &c->damage_event, &derr)) { logf_("X server lacks DAMAGE"); return -1; }
 
     Visual *vis = DefaultVisual(c->dpy, scr);
+    // Always grab full source resolution (src_w × src_h) into XShm; when --size differs, the GPU
+    // downscales with exact area weights (even thin lines, no XRender Pixmap).
     c->img = XShmCreateImage(c->dpy, vis, (unsigned)DefaultDepth(c->dpy, scr), ZPixmap, NULL, &c->shm,
-                             (unsigned)c->w, (unsigned)c->h);
+                             (unsigned)c->src_w, (unsigned)c->src_h);
     if (!c->img) { logf_("XShmCreateImage failed"); return -1; }
     if (c->img->bits_per_pixel != 32 || vis->red_mask != 0xff0000 || vis->green_mask != 0xff00 ||
         vis->blue_mask != 0xff) {
@@ -643,24 +747,8 @@ static int capture_open(Capture *c, const char *display, int size_w, int size_h)
               vis->red_mask, vis->green_mask, vis->blue_mask);
         return -1;
     }
-    if (c->w != c->sw || c->h != c->sh) {
-        // A desktop drawn bigger than the stream (a fit at 125-175 %, which GNOME draws at 2x): the X server
-        // scales it down to the stream's size, and only that is read back.
-        int rev, rerr;
-        XRenderPictFormat *fmt = XRenderQueryExtension(c->dpy, &rev, &rerr) ? XRenderFindVisualFormat(c->dpy, vis) : NULL;
-        if (!fmt) { logf_("X server lacks RENDER: can't scale to %dx%d", c->w, c->h); return -1; }
-        XRenderPictureAttributes pa = {.subwindow_mode = IncludeInferiors};
-        c->src = XRenderCreatePicture(c->dpy, c->root, fmt, CPSubwindowMode, &pa);
-        c->pix = XCreatePixmap(c->dpy, c->root, (unsigned)c->w, (unsigned)c->h, (unsigned)DefaultDepth(c->dpy, scr));
-        c->dst = XRenderCreatePicture(c->dpy, c->pix, fmt, 0, NULL);
-        XTransform t = {{{XDoubleToFixed((double)c->sw / c->w), 0, 0},
-                         {0, XDoubleToFixed((double)c->sh / c->h), 0},
-                         {0, 0, XDoubleToFixed(1)}}};
-        XRenderSetPictureTransform(c->dpy, c->src, &t);
-        XRenderSetPictureFilter(c->dpy, c->src, FilterBilinear, NULL, 0);   // measured: as sharp as Lanczos, nearly
-    }
     long page = sysconf(_SC_PAGESIZE);
-    c->shm_size = ((size_t)c->img->bytes_per_line * (size_t)c->h + (size_t)page - 1) & ~((size_t)page - 1);
+    c->shm_size = ((size_t)c->img->bytes_per_line * (size_t)c->src_h + (size_t)page - 1) & ~((size_t)page - 1);
     c->shm.shmid = shmget(IPC_PRIVATE, c->shm_size, IPC_CREAT | 0600);
     if (c->shm.shmid < 0) { logf_("shmget: %s", strerror(errno)); return -1; }
     c->shm.shmaddr = c->img->data = shmat(c->shm.shmid, NULL, 0);
@@ -677,26 +765,26 @@ static int capture_open(Capture *c, const char *display, int size_w, int size_h)
 
     // StructureNotify tells us when the root window (screen) changes size.
     XSelectInput(c->dpy, c->root, StructureNotifyMask);
-    c->damage = XDamageCreate(c->dpy, c->root, XDamageReportNonEmpty);
+    int fev, ferr;
+    if (c->cropped && XFixesQueryExtension(c->dpy, &fev, &ferr)) {
+        c->dmg_region = XFixesCreateRegion(c->dpy, NULL, 0);
+        c->has_xfixes = 1;
+    }
+    c->damage = XDamageCreate(c->dpy, c->root, c->cropped ? XDamageReportBoundingBox : XDamageReportNonEmpty);
     XSync(c->dpy, False);
     return 0;
 }
 
-// Grabs the whole screen (scaled, with --size) into the shm segment. Returns 0 on success.
+// Grabs the screen (or cropped monitor) at full source resolution into the shm segment. Returns 0 on success.
 static int capture_grab(Capture *c) {
     x_error_code = 0;
-    Drawable from = c->root;
-    if (c->pix) {
-        XRenderComposite(c->dpy, PictOpSrc, c->src, None, c->dst, 0, 0, 0, 0, 0, 0, (unsigned)c->w, (unsigned)c->h);
-        from = c->pix;
-    }
     if (c->shm_attached)
-        return !XShmGetImage(c->dpy, from, c->img, 0, 0, AllPlanes) || x_error_code ? -1 : 0;
-    XImage *t = XGetImage(c->dpy, from, 0, 0, (unsigned)c->w, (unsigned)c->h, AllPlanes, ZPixmap);
+        return !XShmGetImage(c->dpy, c->root, c->img, c->cx, c->cy, AllPlanes) || x_error_code ? -1 : 0;
+    XImage *t = XGetImage(c->dpy, c->root, c->cx, c->cy, (unsigned)c->src_w, (unsigned)c->src_h, AllPlanes, ZPixmap);
     if (!t || x_error_code) { if (t) XDestroyImage(t); return -1; }
-    for (int y = 0; y < c->h; y++)
+    for (int y = 0; y < c->src_h; y++)
         memcpy(c->img->data + (size_t)y * (size_t)c->img->bytes_per_line,
-               t->data + (size_t)y * (size_t)t->bytes_per_line, (size_t)c->w * 4);
+               t->data + (size_t)y * (size_t)t->bytes_per_line, (size_t)c->src_w * 4);
     XDestroyImage(t);
     return 0;
 }
@@ -704,9 +792,7 @@ static int capture_grab(Capture *c) {
 static void capture_close(Capture *c) {
     if (!c->dpy) return;
     if (c->damage) XDamageDestroy(c->dpy, c->damage);
-    if (c->src) XRenderFreePicture(c->dpy, c->src);
-    if (c->dst) XRenderFreePicture(c->dpy, c->dst);
-    if (c->pix) XFreePixmap(c->dpy, c->pix);
+    if (c->dmg_region) XFixesDestroyRegion(c->dpy, c->dmg_region);
     if (c->shm_attached) XShmDetach(c->dpy, &c->shm);
     if (c->img) XDestroyImage(c->img);   // data pointer is the shm segment; XDestroyImage frees the struct
     if (c->shm.shmaddr && c->shm.shmaddr != (void *)-1) shmdt(c->shm.shmaddr);
@@ -724,13 +810,14 @@ static void usage(void) {
     fprintf(stderr,
             "usage: darpan-capture [--display :1] [--fps 60] [--bitrate KBPS] [--credits N]\n"
             "                  [--preset 1-7] [--vbv-frames N] [--gpu N] [--matrix 709|601]\n"
-            "                  [--chroma 420|444] [--size WxH] [--probe] [--bench N]\n");
+            "                  [--chroma 420|444] [--size WxH] [--crop WxH+X+Y] [--probe] [--bench N]\n");
 }
 
 int main(int argc, char **argv) {
     const char *display = NULL;
     int fps = 60, kbps = 12000, credits = 4, preset = 3, gpu = 0, vbv_frames = 4, matrix601 = 0;
     int probe = 0, bench = 0, chroma444 = 0, size_w = 0, size_h = 0;
+    int crop_w = 0, crop_h = 0, crop_x = 0, crop_y = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -747,6 +834,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--chroma")) chroma444 = !strcmp(v, "444");
         else if (!strcmp(a, "--bench")) bench = atoi(v);
         else if (!strcmp(a, "--size")) { if (sscanf(v, "%dx%d", &size_w, &size_h) != 2) { usage(); return 2; } }
+        else if (!strcmp(a, "--crop")) { if (sscanf(v, "%dx%d+%d+%d", &crop_w, &crop_h, &crop_x, &crop_y) != 4) { usage(); return 2; } }
         else { usage(); return 2; }
         i++;
     }
@@ -769,7 +857,7 @@ int main(int argc, char **argv) {
         enc.w = 1280; enc.h = 720; enc.fps = 60; enc.kbps = 4000; enc.vbv_frames = 4;
         size_t size = (size_t)enc.w * enc.h * 4;       // a page multiple
         void *frame = aligned_alloc((size_t)sysconf(_SC_PAGESIZE), size);
-        if (frame && encoder_open(&enc, gpu, preset, 0, frame, size, enc.w * 4) == 0) {
+        if (frame && encoder_open(&enc, gpu, preset, 0, frame, size, enc.w, enc.h, enc.w * 4) == 0) {
             printf("{\"nvenc\":true,\"gpu\":\"%s\",\"api\":\"%s\"}\n", enc.gpu, enc.vk ? "vulkan" : "cuda");
             rc = 0;
         } else {
@@ -782,14 +870,18 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    if (capture_open(&cap, display, size_w, size_h)) { emit_info("{\"ev\":\"error\",\"msg\":\"x11 capture init failed\"}"); goto out; }
+    if (capture_open(&cap, display, size_w, size_h, crop_w, crop_h, crop_x, crop_y)) {
+        emit_info("{\"ev\":\"error\",\"msg\":\"x11 capture init failed\"}");
+        goto out;
+    }
     enc.w = (uint32_t)cap.w;
     enc.h = (uint32_t)cap.h;
     enc.fps = (uint32_t)fps;
     enc.kbps = (uint32_t)kbps;
     enc.vbv_frames = (uint32_t)vbv_frames;
     enc.c444 = chroma444;
-    if (encoder_open(&enc, gpu, preset, matrix601, cap.shm.shmaddr, cap.shm_size, (uint32_t)cap.img->bytes_per_line)) {
+    if (encoder_open(&enc, gpu, preset, matrix601, cap.shm.shmaddr, cap.shm_size,
+                     (uint32_t)cap.src_w, (uint32_t)cap.src_h, (uint32_t)cap.img->bytes_per_line)) {
         emit_info("{\"ev\":\"error\",\"msg\":\"nvenc init failed\"}");
         rc = 4;
         goto out;
@@ -811,10 +903,10 @@ int main(int argc, char **argv) {
     cp.srcHost = cap.shm.shmaddr;
     cp.srcPitch = (size_t)cap.img->bytes_per_line;
     cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.dstDevice = enc.dptr;
-    cp.dstPitch = enc.pitch;
-    cp.WidthInBytes = (size_t)cap.w * 4;
-    cp.Height = (size_t)cap.h;
+    cp.dstDevice = enc.src_dptr ? enc.src_dptr : enc.dptr;
+    cp.dstPitch = enc.src_dptr ? enc.src_pitch : enc.pitch;
+    cp.WidthInBytes = (size_t)cap.src_w * 4;
+    cp.Height = (size_t)cap.src_h;
 
     const int xfd = ConnectionNumber(cap.dpy);
     int dirty = 1, force = 1, want_idr = 1;
@@ -886,18 +978,49 @@ int main(int argc, char **argv) {
         }
 
         // ---- X events: damage (content changed) and root resize
+        int got_damage = 0;
         while (XPending(cap.dpy)) {
             XEvent ev;
             XNextEvent(cap.dpy, &ev);
             if (ev.type == cap.damage_event + XDamageNotify) {
-                dirty = 1;
+                if (!cap.cropped) {
+                    dirty = 1;
+                } else if (cap.has_xfixes) {
+                    got_damage = 1;
+                } else {
+                    XDamageNotifyEvent *de = (XDamageNotifyEvent *)&ev;
+                    if (de->area.x < cap.cx + cap.src_w && de->area.x + de->area.width > cap.cx &&
+                        de->area.y < cap.cy + cap.src_h && de->area.y + de->area.height > cap.cy)
+                        dirty = 1;
+                    else
+                        got_damage = 1;
+                }
             } else if (ev.type == ConfigureNotify && ev.xconfigure.window == cap.root) {
                 int nw = ev.xconfigure.width & ~1, nh = ev.xconfigure.height & ~1;
-                if (nw != cap.sw || nh != cap.sh) {
+                if (nw != cap.root_w || nh != cap.root_h) {
                     emit_info("{\"ev\":\"resize\",\"w\":%d,\"h\":%d}", nw, nh);
                     rc = 3;
                     goto out;
                 }
+            }
+        }
+        if (got_damage && !dirty) {
+            if (cap.has_xfixes) {
+                XDamageSubtract(cap.dpy, cap.damage, None, cap.dmg_region);
+                int nrects = 0;
+                XRectangle *rects = XFixesFetchRegion(cap.dpy, cap.dmg_region, &nrects);
+                for (int i = 0; i < nrects; i++) {
+                    int rx0 = rects[i].x, ry0 = rects[i].y;
+                    int rx1 = rx0 + rects[i].width, ry1 = ry0 + rects[i].height;
+                    if (rx0 < cap.cx + cap.src_w && rx1 > cap.cx &&
+                        ry0 < cap.cy + cap.src_h && ry1 > cap.cy) {
+                        dirty = 1;
+                        break;
+                    }
+                }
+                if (rects) XFree(rects);
+            } else {
+                XDamageSubtract(cap.dpy, cap.damage, None, None);
             }
         }
 
@@ -919,6 +1042,7 @@ int main(int argc, char **argv) {
             } else {
                 CUresult cr = cu.Memcpy2D(&cp);
                 if (cr != CUDA_SUCCESS) { logf_("cuMemcpy2D: %s", cu_err(cr)); rc = 2; goto out; }
+                if (enc.src_dptr && cuda_scale(&enc) < 0) { rc = 2; goto out; }
                 if ((changed = cuda_changed(&enc)) < 0) { rc = 2; goto out; }
             }
             uint64_t t1 = now_us();
@@ -939,8 +1063,15 @@ int main(int argc, char **argv) {
             if (!bench) credits--;
             dirty = force = want_idr = 0;
             next_allowed = t0 + min_interval;
-            refresh_step = 0;
-            refresh_at = now_us() + refresh_delay_ms[0] * 1000u;
+            // Skip settled refreshes on tiny sub-budget edits (cursor blink, single keystroke) when
+            // the screen was already settled: NVENC had no VBV pressure and encoded at minimum QP.
+            uint32_t frame_budget = (uint32_t)((uint64_t)enc.kbps * 125u / (enc.fps ? enc.fps : 60u));
+            uint32_t tiny = frame_budget / 8u;
+            if (tiny > 4096u) tiny = 4096u;
+            if (is_key || refresh_step >= 0 || bytes >= tiny) {
+                refresh_step = 0;
+                refresh_at = now_us() + refresh_delay_ms[0] * 1000u;
+            }
             if (bench) {
                 bench_bytes += bytes;
                 bench_cap += t1 - t0;

@@ -81,6 +81,7 @@ struct VkEnc {
     VkQueue cq, eq;
     uint32_t w, h, cw, ch;               // visible and coded (16-aligned) size
     uint32_t iw;                         // the pictures' width (see vkenc_open)
+    uint32_t src_w, src_h;               // source pixels in src (may exceed w, h when downscaling)
     uint32_t src_pitch_px, matrix601, c444;
     VkFormat fmt;                        // the pictures: NV12, or NV24 for 4:4:4
 
@@ -115,7 +116,8 @@ struct VkEnc {
     RateControl cur, next;
     VkVideoEncodeQualityLevelInfoKHR quality;
     int started, rc_pending;
-    uint64_t converted_n;                // the timeline value the last conversion signals
+    int pic_dirty, pic_copied;           // nv12 has a newer picture not yet copied into e->pic
+    uint64_t converted_n;                // the timeline value the last copy signals
 
     uint32_t ref_frame_num;              // frame_num of the last reference picture
     int32_t ref_poc;                     // its picture order count
@@ -264,6 +266,8 @@ VkEnc *vkenc_open(const VkEncParams *p, char gpu_name[128], const uint8_t **ps_o
     // 4:4:4 pictures are made a multiple of 64 wide (the coded size stays): at a width of 16 or 32 past
     // one, the copy and NVIDIA's encoder lay out the chroma rows differently and the colours shear.
     e->iw = p->chroma444 ? (e->cw + 63) & ~63u : e->cw;
+    e->src_w = p->src_w ? p->src_w : p->w;
+    e->src_h = p->src_h ? p->src_h : p->h;
     e->src_pitch_px = p->src_pitch / 4;
     e->matrix601 = p->matrix601 ? 1 : 0;
     e->c444 = p->chroma444 ? 1 : 0;
@@ -516,7 +520,7 @@ VkEnc *vkenc_open(const VkEncParams *p, char gpu_name[128], const uint8_t **ps_o
     };
     VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 3, b};
     VK(vkCreateDescriptorSetLayout(e->dev, &dslci, NULL, &e->dsl));
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 7 * sizeof(uint32_t)};
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 9 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &e->dsl, 1, &pcr};
     VK(vkCreatePipelineLayout(e->dev, &plci, NULL, &e->layout));
     VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
@@ -573,52 +577,32 @@ static const VkCommandBufferBeginInfo once = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_B
 int vkenc_convert(VkEnc *e) {
     *e->changed = 0;
     VK(vkBeginCommandBuffer(e->ccb, &once));
-    VkImageMemoryBarrier2 to_copy = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_NONE, 0,
-                                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, e->pic,
-                                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 0, NULL, 1, &to_copy};
-    vkCmdPipelineBarrier2(e->ccb, &dep);
     vkCmdBindPipeline(e->ccb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe);
     vkCmdBindDescriptorSets(e->ccb, VK_PIPELINE_BIND_POINT_COMPUTE, e->layout, 0, 1, &e->ds, 0, NULL);
-    uint32_t pc[7] = {e->w, e->h, e->src_pitch_px, e->cw, e->ch, e->matrix601, e->c444};
+    uint32_t pc[9] = {e->w, e->h, e->src_pitch_px, e->cw, e->ch, e->matrix601, e->c444, e->src_w, e->src_h};
     vkCmdPushConstants(e->ccb, e->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
     vkCmdDispatch(e->ccb, (e->cw / 4 + 15) / 16, (e->ch / 2 + 7) / 8, 1);
     VkBufferMemoryBarrier2 written[2] = {
         {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, e->nv12, 0, VK_WHOLE_SIZE},
         {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT,
          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, e->flag, 0, VK_WHOLE_SIZE},
     };
-    dep = (VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 2, written, 0, NULL};
-    vkCmdPipelineBarrier2(e->ccb, &dep);
-    VkBufferImageCopy planes[2] = {
-        {0, 0, 0, {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1}, {0, 0, 0}, {e->cw, e->ch, 1}},
-        {(VkDeviceSize)e->cw * e->ch, 0, 0, {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1}, {0, 0, 0},
-         {e->c444 ? e->cw : e->cw / 2, e->c444 ? e->ch : e->ch / 2, 1}},
-    };
-    vkCmdCopyBufferToImage(e->ccb, e->nv12, e->pic, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, planes);
-    // Hand the picture to the encode queue: the semaphore it waits on carries the dependency.
-    VkImageMemoryBarrier2 to_encode = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
-                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
-                                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, e->pic,
-                                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    dep = (VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 0, NULL, 1, &to_encode};
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 2, written, 0, NULL};
     vkCmdPipelineBarrier2(e->ccb, &dep);
     VK(vkEndCommandBuffer(e->ccb));
     VkCommandBufferSubmitInfo cbs = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, e->ccb, 0};
-    VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, e->converted, e->converted_n + 1,
-                                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, 0, NULL, 1, &cbs, 1, &sig};
+    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, 0, NULL, 1, &cbs, 0, NULL};
     VK(vkQueueSubmit2(e->cq, 1, &si, e->cdone));
-    e->converted_n++;
     VK(vkWaitForFences(e->dev, 1, &e->cdone, VK_TRUE, 1000000000ull));
     VK(vkResetFences(e->dev, 1, &e->cdone));
-    return *e->changed ? 1 : 0;
+    int diff = *e->changed ? 1 : 0;
+    if (diff || !e->pic_copied) e->pic_dirty = 1;
+    return diff;
 fail:
     return -1;
 }
@@ -626,6 +610,41 @@ fail:
 int vkenc_encode(VkEnc *e, int idr, const uint8_t **out, uint32_t *len) {
     if (getenv("DARPAN_TEST_VULKAN_FAIL")) { vlog("failing as the test asks"); return -1; }
     if (e->ref_slot < 0) idr = 1;
+    int copied = 0;
+    // Copy nv12 -> pic only when a converted picture differs (never on unchanged compositor frames
+    // or settled refresh re-encodes, which reuse e->pic in place).
+    if (e->pic_dirty) {
+        VK(vkBeginCommandBuffer(e->ccb, &once));
+        VkImageMemoryBarrier2 to_copy = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_NONE, 0,
+                                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, e->pic,
+                                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 0, NULL, 1, &to_copy};
+        vkCmdPipelineBarrier2(e->ccb, &dep);
+        VkBufferImageCopy planes[2] = {
+            {0, 0, 0, {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1}, {0, 0, 0}, {e->cw, e->ch, 1}},
+            {(VkDeviceSize)e->cw * e->ch, 0, 0, {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1}, {0, 0, 0},
+             {e->c444 ? e->cw : e->cw / 2, e->c444 ? e->ch : e->ch / 2, 1}},
+        };
+        vkCmdCopyBufferToImage(e->ccb, e->nv12, e->pic, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, planes);
+        // Hand the picture to the encode queue: the semaphore it waits on carries the dependency.
+        VkImageMemoryBarrier2 to_encode = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                           VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
+                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
+                                           VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, e->pic,
+                                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        dep = (VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 0, NULL, 1, &to_encode};
+        vkCmdPipelineBarrier2(e->ccb, &dep);
+        VK(vkEndCommandBuffer(e->ccb));
+        VkCommandBufferSubmitInfo cbs = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, e->ccb, 0};
+        VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, e->converted, e->converted_n + 1,
+                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+        VkSubmitInfo2 csi = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, 0, NULL, 1, &cbs, 1, &sig};
+        VK(vkQueueSubmit2(e->cq, 1, &csi, e->cdone));
+        e->converted_n++;
+        copied = 1;
+    }
     uint32_t frame_num = idr ? 0 : (e->ref_frame_num + 1) & 255;
     int32_t poc = idr ? 0 : e->ref_poc + 2;
     int setup = (e->ref_slot + 1) & 1;
@@ -706,10 +725,16 @@ int vkenc_encode(VkEnc *e, int idr, const uint8_t **out, uint32_t *len) {
     VkCommandBufferSubmitInfo cbs = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, e->ecb, 0};
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, e->converted, e->converted_n,
                                   VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, 0};
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, e->converted_n ? 1 : 0, &wait, 1, &cbs, 0, NULL};
+    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, copied ? 1 : 0, &wait, 1, &cbs, 0, NULL};
     VK(vkQueueSubmit2(e->eq, 1, &si, e->done));
     VK(vkWaitForFences(e->dev, 1, &e->done, VK_TRUE, 1000000000ull));   // a frame takes milliseconds
     VK(vkResetFences(e->dev, 1, &e->done));
+    if (copied) {
+        VK(vkWaitForFences(e->dev, 1, &e->cdone, VK_TRUE, 1000000000ull));
+        VK(vkResetFences(e->dev, 1, &e->cdone));
+        e->pic_dirty = 0;
+        e->pic_copied = 1;
+    }
     struct { uint32_t offset, bytes; int32_t status; } fbk = {0};
     VK(vkGetQueryPoolResults(e->dev, e->query, 0, 1, sizeof fbk, &fbk, sizeof fbk,
                              VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_STATUS_BIT_KHR));

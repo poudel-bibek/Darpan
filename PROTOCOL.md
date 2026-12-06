@@ -63,12 +63,16 @@ the host encodes fewer frames instead of buffering stale ones.
    ```
    and sends
    ```json
-   {"t":"auth","proof":"<base64 of proof>","client":"Darpan 1.4.2 on macOS","ver":"1.4.2","caps":["h264-444"]}
+   {"t":"auth","proof":"<base64 of proof>","client":"Darpan 1.4.2 on macOS","ver":"1.4.2","caps":["h264-444","monitors"]}
    ```
    `client` is a free-form human-readable description (shown in the host UI). `caps` (optional) lists
-   what the client can do beyond the basics: `"h264-444"`, it decodes H.264 High 4:4:4 Predictive
-   (chroma_format_idc 3, CAVLC, 8-bit), which the host then sends at the higher quality settings
-   (a bitrate ceiling of 25000 kbit/s or more), for full-resolution colour.
+   what the client can do beyond the basics:
+   * `"h264-444"`: it decodes H.264 High 4:4:4 Predictive (chroma_format_idc 3, CAVLC, 8-bit), which the
+     host then sends at the higher quality settings (a bitrate ceiling of 25000 kbit/s or more), for
+     full-resolution colour.
+   * `"monitors"`: it understands multi-monitor selection (`modes.monitors`, `modes.monitor`, and
+     `{"t":"monitor",...}` in §8). When the host has more than one active monitor, a client with
+     `"monitors"` starts on the primary monitor; a client without it receives the whole screen (`"all"`).
    All base64 in this protocol is standard base64 **with** padding.
 3. Host replies either
    ```json
@@ -281,16 +285,23 @@ overwrites anything: ` (1)` is added instead.
 
 ---
 
-## 8. Remote resolution
+## 8. Remote resolution and monitors
 
 Host → client after `ok` and whenever it changes:
 ```json
 {"t":"modes","output":"DP-0","current":[2560,1440],"native":[2560,1440],
- "modes":[[2560,1440],[1920,1080],[1280,720]],"changed":false,"fit_scales":[100,125,150,175,200]}
+ "modes":[[2560,1440],[1920,1080],[1280,720]],"changed":false,"fit_scales":[100,125,150,175,200],
+ "monitors":[{"name":"DP-0","x":0,"y":0,"w":2560,"h":1440,"primary":true}],"monitor":"DP-0"}
 ```
 `native` is the mode the monitor had before any client changed it; `changed` is true while a
-client-selected mode is active. Client → host:
+client-selected mode is active. `monitors` lists the host's active outputs with their position and
+size on the X screen (`primary` is `true` on the primary output), and `monitor` is what this session
+is currently viewing: an output's `name`, or `"all"` for the combined screen. Client → host:
 
+* `{"t":"monitor","name":"DP-0"}` (or `"all"`) — switch which monitor this session views. Restarts
+  only the capture stream (a new `stream` with a new `id`, same session), updates `screen` and `modes`,
+  and offsets input coordinates (§5) to that monitor's origin. Activity on unviewed monitors emits no
+  frames. Resolution changes below apply to the selected monitor.
 * `{"t":"res","w":1920,"h":1080}` — switch the host monitor to one of `modes`.
 * `{"t":"res","fit":[3024,1890],"scale":200}` — make the desktop as seen exactly this size, in device pixels
   (the viewer's view area), drawn at `scale` %, one of `fit_scales`. 100 and 200 are GNOME's own scales, one
