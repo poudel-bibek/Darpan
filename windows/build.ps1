@@ -293,16 +293,16 @@ if ($BuildHost) {
 Remove-Item -Recurse -Force $BinDir -ErrorAction SilentlyContinue
 
 # 7) Emit SHA256SUMS.txt over packaged Windows release artifacts in dist/
-$SumFiles = Get-ChildItem -Path $Dist -File | Where-Object {
+$SumFiles = @(Get-ChildItem -Path $Dist -File | Where-Object {
     $_.Name -match '^Darpan-(?:Host-)?(?:Setup|win)-(?:x64|arm64)\.(?:exe|zip)$'
-} | Sort-Object Name
+} | Sort-Object Name)
 
-if ($SumFiles) {
+if ($SumFiles.Count -gt 0) {
     $SumsPath = Join-Path $Dist 'SHA256SUMS.txt'
-    $Lines = foreach ($Item in $SumFiles) {
+    $Lines = @(foreach ($Item in $SumFiles) {
         $Hash = (Get-FileHash -Algorithm SHA256 $Item.FullName).Hash.ToLowerInvariant()
         "$Hash  $($Item.Name)"
-    }
+    })
     [System.IO.File]::WriteAllText($SumsPath, ($Lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
     Write-Host "==> $SumsPath ($($SumFiles.Count) artifacts)"
 }
