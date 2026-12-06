@@ -1,5 +1,6 @@
-//! Ed25519-signed Windows update manifest (`darpan-win.json` + `darpan-win.json.sig`),
-//! SHA-256 package verification, and update scheduling.
+//! Ed25519-signed Windows update manifests (`darpan-win-{x64,arm64}.json`,
+//! `darpan-host-win-{x64,arm64}.json`, and their `.sig` signatures), SHA-256 package
+//! verification, and update scheduling.
 //!
 //! Mirrors `mac/Sources/DarpanCore/Update.swift`: the Ed25519 signature over the exact raw
 //! manifest bytes is verified BEFORE any JSON is parsed.
@@ -15,6 +16,76 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
+
+/// Base64-encoded pinned Ed25519 release public key, matching `mac/Sources/Darpan/Updater.swift`.
+pub const RELEASE_PUBLIC_KEY_B64: &str = "25WwdShAmjlKpC4Y0JyLHxjEPnF5YsFf09FTXDg9G4w=";
+
+/// Raw 32-byte pinned Ed25519 release verifying key (the private half never leaves the release
+/// machine). Matches [`RELEASE_PUBLIC_KEY_B64`] and `mac/Sources/Darpan/Updater.swift`.
+pub const RELEASE_PUBLIC_KEY: [u8; 32] = [
+    0xdb, 0x95, 0xb0, 0x75, 0x28, 0x40, 0x9a, 0x39, 0x4a, 0xa4, 0x2e, 0x18, 0xd0, 0x9c, 0x8b, 0x1f,
+    0x18, 0xc4, 0x3e, 0x71, 0x79, 0x62, 0xc1, 0x5f, 0xd3, 0xd1, 0x53, 0x5c, 0x38, 0x3d, 0x1b, 0x8c,
+];
+
+/// Windows release edition (controls which signed update manifest and installer asset are checked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateEdition {
+    Full,
+    Host,
+}
+
+/// Windows CPU architecture for per-target release manifests and installers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateArch {
+    X64,
+    Arm64,
+}
+
+impl UpdateArch {
+    /// Returns the compile-time target architecture (`Arm64` on `aarch64`, otherwise `X64`).
+    pub const fn current() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Arm64
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::X64
+        }
+    }
+}
+
+/// Returns the per-target signed release manifest filename for `(edition, arch)`:
+/// `darpan-win-{x64,arm64}.json` or `darpan-host-win-{x64,arm64}.json`.
+pub const fn manifest_filename(edition: UpdateEdition, arch: UpdateArch) -> &'static str {
+    match (edition, arch) {
+        (UpdateEdition::Full, UpdateArch::X64) => "darpan-win-x64.json",
+        (UpdateEdition::Full, UpdateArch::Arm64) => "darpan-win-arm64.json",
+        (UpdateEdition::Host, UpdateArch::X64) => "darpan-host-win-x64.json",
+        (UpdateEdition::Host, UpdateArch::Arm64) => "darpan-host-win-arm64.json",
+    }
+}
+
+/// Returns the detached Ed25519 signature filename (`<manifest>.sig`) for `(edition, arch)`.
+pub const fn manifest_sig_filename(edition: UpdateEdition, arch: UpdateArch) -> &'static str {
+    match (edition, arch) {
+        (UpdateEdition::Full, UpdateArch::X64) => "darpan-win-x64.json.sig",
+        (UpdateEdition::Full, UpdateArch::Arm64) => "darpan-win-arm64.json.sig",
+        (UpdateEdition::Host, UpdateArch::X64) => "darpan-host-win-x64.json.sig",
+        (UpdateEdition::Host, UpdateArch::Arm64) => "darpan-host-win-arm64.json.sig",
+    }
+}
+
+/// Returns the expected Windows installer filename for `(edition, arch)` so Host-only installs
+/// stay Host-only and Full installs stay Full across self-updates.
+pub const fn installer_asset(edition: UpdateEdition, arch: UpdateArch) -> &'static str {
+    match (edition, arch) {
+        (UpdateEdition::Full, UpdateArch::X64) => "Darpan-Setup-x64.exe",
+        (UpdateEdition::Full, UpdateArch::Arm64) => "Darpan-Setup-arm64.exe",
+        (UpdateEdition::Host, UpdateArch::X64) => "Darpan-Host-Setup-x64.exe",
+        (UpdateEdition::Host, UpdateArch::Arm64) => "Darpan-Host-Setup-arm64.exe",
+    }
+}
 
 /// Verified update manifest for Darpan on Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +147,10 @@ impl UpdateManifest {
         "Darpan-Setup.exe",
         "Darpan-win-x64.zip",
         "Darpan-win-arm64.zip",
+        "Darpan-Host-Setup-x64.exe",
+        "Darpan-Host-Setup-arm64.exe",
+        "Darpan-Host-win-x64.zip",
+        "Darpan-Host-win-arm64.zip",
     ];
 
     /// Verifies `signature` (base64 text) against `json` using raw 32-byte Ed25519 `public_key`
@@ -471,5 +546,114 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn release_key_and_dual_edition_manifest_targets() {
+        // Pinned Ed25519 release public key matches mac/Sources/Darpan/Updater.swift byte-for-byte
+        // and parses as a valid Ed25519 verifying key.
+        assert_eq!(B64.encode(RELEASE_PUBLIC_KEY), RELEASE_PUBLIC_KEY_B64);
+        assert!(VerifyingKey::from_bytes(&RELEASE_PUBLIC_KEY).is_ok());
+
+        // Per-target manifest, signature, and installer asset filenames.
+        assert_eq!(
+            manifest_filename(UpdateEdition::Full, UpdateArch::X64),
+            "darpan-win-x64.json"
+        );
+        assert_eq!(
+            manifest_filename(UpdateEdition::Full, UpdateArch::Arm64),
+            "darpan-win-arm64.json"
+        );
+        assert_eq!(
+            manifest_filename(UpdateEdition::Host, UpdateArch::X64),
+            "darpan-host-win-x64.json"
+        );
+        assert_eq!(
+            manifest_filename(UpdateEdition::Host, UpdateArch::Arm64),
+            "darpan-host-win-arm64.json"
+        );
+        assert_eq!(
+            manifest_sig_filename(UpdateEdition::Full, UpdateArch::X64),
+            "darpan-win-x64.json.sig"
+        );
+        assert_eq!(
+            manifest_sig_filename(UpdateEdition::Full, UpdateArch::Arm64),
+            "darpan-win-arm64.json.sig"
+        );
+        assert_eq!(
+            manifest_sig_filename(UpdateEdition::Host, UpdateArch::X64),
+            "darpan-host-win-x64.json.sig"
+        );
+        assert_eq!(
+            manifest_sig_filename(UpdateEdition::Host, UpdateArch::Arm64),
+            "darpan-host-win-arm64.json.sig"
+        );
+        assert_eq!(
+            installer_asset(UpdateEdition::Full, UpdateArch::X64),
+            "Darpan-Setup-x64.exe"
+        );
+        assert_eq!(
+            installer_asset(UpdateEdition::Full, UpdateArch::Arm64),
+            "Darpan-Setup-arm64.exe"
+        );
+        assert_eq!(
+            installer_asset(UpdateEdition::Host, UpdateArch::X64),
+            "Darpan-Host-Setup-x64.exe"
+        );
+        assert_eq!(
+            installer_asset(UpdateEdition::Host, UpdateArch::Arm64),
+            "Darpan-Host-Setup-arm64.exe"
+        );
+
+        // Verify all 4 Host-Only assets are accepted by ALLOWED_ASSETS (expected_asset = None)
+        // and that expected_asset prevents cross-edition downgrade/swap.
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_bytes = key.verifying_key().to_bytes();
+        let repo = "someone/Darpan";
+        let sha = "cd".repeat(32);
+        let win10 = WindowsVersion::new(10, 0, 19045);
+
+        for host_asset in [
+            "Darpan-Host-Setup-x64.exe",
+            "Darpan-Host-Setup-arm64.exe",
+            "Darpan-Host-win-x64.zip",
+            "Darpan-Host-win-arm64.zip",
+        ] {
+            let json = format!(
+                r#"{{"version":"2.0.0","build":"1","url":"https://github.com/{repo}/releases/download/v2.0.0/{host_asset}","sha256":"{sha}","min_windows":"10.0.19041"}}"#
+            );
+            let sig = B64.encode(key.sign(json.as_bytes()).to_bytes());
+            let verified = UpdateManifest::verify(
+                json.as_bytes(),
+                sig.as_bytes(),
+                &pub_bytes,
+                repo,
+                None,
+                "1.5.0",
+                1,
+                win10,
+            )
+            .expect(host_asset);
+            assert_eq!(verified.version, "2.0.0");
+        }
+
+        // Cross-edition mismatch rejected when expected_asset pins Host-Only installer.
+        let full_json = format!(
+            r#"{{"version":"2.0.0","build":"1","url":"https://github.com/{repo}/releases/download/v2.0.0/Darpan-Setup-x64.exe","sha256":"{sha}","min_windows":"10.0.19041"}}"#
+        );
+        let full_sig = B64.encode(key.sign(full_json.as_bytes()).to_bytes());
+        assert_eq!(
+            UpdateManifest::verify(
+                full_json.as_bytes(),
+                full_sig.as_bytes(),
+                &pub_bytes,
+                repo,
+                Some(installer_asset(UpdateEdition::Host, UpdateArch::X64)),
+                "1.5.0",
+                1,
+                win10,
+            ),
+            Err(UpdateProblem::Url)
+        );
     }
 }
