@@ -13,6 +13,8 @@ mod debug_hooks;
 #[cfg(windows)]
 mod discovery;
 #[cfg(windows)]
+mod host_ctl;
+#[cfg(windows)]
 mod input_win;
 #[cfg(windows)]
 mod net;

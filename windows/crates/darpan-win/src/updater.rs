@@ -8,7 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use darpan_core::update::{UpdateManifest, UpdateProblem, UpdateSchedule};
+use darpan_core::update::{
+    installer_asset, manifest_filename, manifest_sig_filename, UpdateArch, UpdateEdition,
+    UpdateManifest, UpdateProblem, UpdateSchedule, RELEASE_PUBLIC_KEY,
+};
 
 use crate::net::HttpClient;
 use crate::settings::{windows_os_version, Settings};
@@ -26,21 +29,22 @@ pub fn current_version() -> &'static str {
 pub fn current_build() -> u64 {
     option_env!("DARPAN_BUILD")
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(1)
+        .unwrap_or(12)
 }
 
 pub fn expected_installer_asset() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "Darpan-Setup-arm64.exe"
-    } else {
-        "Darpan-Setup.exe"
-    }
+    installer_asset(UpdateEdition::Full, UpdateArch::current())
 }
 
-fn release_pubkey() -> Option<[u8; 32]> {
-    let b64 = option_env!("DARPAN_UPDATE_PUBKEY")?;
-    let bytes = B64.decode(b64.trim()).ok()?;
-    bytes.try_into().ok()
+fn release_pubkey() -> [u8; 32] {
+    if let Some(b64) = option_env!("DARPAN_UPDATE_PUBKEY") {
+        if let Ok(bytes) = B64.decode(b64.trim()) {
+            if let Ok(key) = <[u8; 32]>::try_from(bytes) {
+                return key;
+            }
+        }
+    }
+    RELEASE_PUBLIC_KEY
 }
 
 pub fn should_auto_check(settings: &Settings) -> bool {
@@ -63,13 +67,17 @@ pub enum UpdateCheckResult {
 }
 
 pub async fn check_for_update(client: &HttpClient) -> UpdateCheckResult {
-    let (Some(repo), Some(pubkey)) = (configured_repo(), release_pubkey()) else {
-        // Unsigned development build without baked repository or release public key.
+    let Some(repo) = configured_repo() else {
+        // Unsigned development build without baked repository.
         return UpdateCheckResult::UpToDate;
     };
+    let pubkey = release_pubkey();
+    let arch = UpdateArch::current();
+    let manifest_file = manifest_filename(UpdateEdition::Full, arch);
+    let sig_file = manifest_sig_filename(UpdateEdition::Full, arch);
 
-    let json_url = format!("https://github.com/{repo}/releases/latest/download/darpan-win.json");
-    let sig_url = format!("{json_url}.sig");
+    let json_url = format!("https://github.com/{repo}/releases/latest/download/{manifest_file}");
+    let sig_url = format!("https://github.com/{repo}/releases/latest/download/{sig_file}");
 
     let json_resp = match client
         .get_bytes(&json_url, None, None, Duration::from_secs(10))

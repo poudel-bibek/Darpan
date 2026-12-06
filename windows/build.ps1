@@ -184,19 +184,51 @@ if ($NeedHost) {
     $BuiltBins += $HostExe
 }
 
-# 4) Run self-tests on matching host architecture
+# 4) Run self-tests synchronously on matching host architecture.
+# Release Darpan.exe / darpan-host.exe use windows_subsystem = "windows", so invoking them
+# directly with `&` in PowerShell returns asynchronously without waiting or setting $LASTEXITCODE.
+# System.Diagnostics.Process with redirected stdio sets STARTF_USESTDHANDLES and waits for exit.
+function Invoke-SelfTest {
+    param(
+        [Parameter(Mandatory)][string]$ExePath,
+        [Parameter(Mandatory)][string]$Label
+    )
+    Write-Host "==> $Label --self-test"
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $ExePath
+    $psi.Arguments = '--self-test'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) {
+        throw "Failed to launch $Label --self-test ($ExePath)"
+    }
+    try {
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $outText = $stdoutTask.GetAwaiter().GetResult()
+        $errText = $stderrTask.GetAwaiter().GetResult()
+        if ($outText) { Write-Host $outText.TrimEnd([char[]]"`r`n") }
+        if ($errText) { [Console]::Error.WriteLine($errText.TrimEnd([char[]]"`r`n")) }
+        if ($proc.ExitCode -ne 0) {
+            throw "$Label --self-test failed with exit code $($proc.ExitCode)"
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 if (-not $SkipSelfTest) {
     $HostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
     if ($Arch -eq $HostArch) {
         if ($DarpanExe) {
-            Write-Host "==> Darpan.exe --self-test"
-            & $DarpanExe --self-test
-            if ($LASTEXITCODE -ne 0) { throw "Darpan.exe --self-test failed with exit code $LASTEXITCODE" }
+            Invoke-SelfTest -ExePath $DarpanExe -Label 'Darpan.exe'
         }
         if ($HostExe) {
-            Write-Host "==> darpan-host.exe --self-test"
-            & $HostExe --self-test
-            if ($LASTEXITCODE -ne 0) { throw "darpan-host.exe --self-test failed with exit code $LASTEXITCODE" }
+            Invoke-SelfTest -ExePath $HostExe -Label 'darpan-host.exe'
         }
     } else {
         Write-Host "==> skipping --self-test (cross-building $Arch on $HostArch host)"
