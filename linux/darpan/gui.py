@@ -1,5 +1,6 @@
 """Darpan status window (GTK 4 + libadwaita): address, password, network sign-in and
 connected devices. All slow calls run on a worker thread; the UI never blocks."""
+import importlib.util
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 from . import auth, config, control, login_screen, tailscale, update  # noqa: E402
 
 APP_ID = "dev.darpan.Darpan"
+HAS_VIEWER = importlib.util.find_spec("darpan.viewer") is not None
 
 
 def _bg(fn, done=None):
@@ -90,8 +92,14 @@ def _validate_password(a, b):
 
 
 class Window(Adw.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="Darpan", default_width=480, default_height=680)
+    def __init__(self, app, has_viewer=None):
+        self.has_viewer = HAS_VIEWER if has_viewer is None else bool(has_viewer)
+        super().__init__(
+            application=app,
+            title="Darpan" if self.has_viewer else "Darpan Host",
+            default_width=540 if self.has_viewer else 480,
+            default_height=680,
+        )
         self.cfg = config.load()
         self.reveal = False
         self.serve_url = None
@@ -125,7 +133,26 @@ class Window(Adw.ApplicationWindow):
         self.onboarding = None               # decided on the first refresh: already set up or not
         self.signing_in = False
         self.publish_at = 0.0
-        view.set_content(self.stack)
+
+        self.view_stack = None
+        self.view_switcher = None
+        self.connect_page = None
+        if self.has_viewer:
+            from . import viewer
+            self.view_stack = Adw.ViewStack()
+            self.connect_page = viewer.ConnectPage(self)
+            c_page = self.view_stack.add_titled(self.connect_page, "connect", "Connect")
+            c_page.set_icon_name("computer-symbolic")
+            s_page = self.view_stack.add_titled(self.stack, "share", "Share this PC")
+            s_page.set_icon_name("network-workgroup-symbolic")
+            self.view_switcher = Adw.ViewSwitcher(stack=self.view_stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+            header.set_title_widget(self.view_switcher)
+            self.view_stack.set_visible_child_name("connect")
+            self.view_stack.connect("notify::visible-child-name", self._on_tab_changed)
+            view.set_content(self.view_stack)
+        else:
+            view.set_content(self.stack)
+
         self.toasts.set_child(view)
         self.set_content(self.toasts)
 
@@ -205,8 +232,21 @@ class Window(Adw.ApplicationWindow):
         g.add(Adw.ActionRow(title="Version", subtitle=config.VERSION, subtitle_selectable=True))
         page.add(g)
 
-        self.refresh()
+        self.refresh(force=True)
+        if self.connect_page is not None:
+            self.connect_page.refresh_peers()
         GLib.timeout_add_seconds(2, self.refresh)
+
+    def _share_tab_visible(self):
+        return self.view_stack is None or self.view_stack.get_visible_child_name() == "share"
+
+    def _on_tab_changed(self, _stack, _pspec):
+        on_share = self._share_tab_visible()
+        self.skip.set_visible(bool(self.onboarding) and on_share)
+        if on_share:
+            self.refresh(force=True)
+        elif self.connect_page is not None:
+            self.connect_page.refresh_peers()
 
     # ---------------------------------------------------------------- onboarding
     def _step(self, name, icon, title, description, *children):
@@ -393,7 +433,10 @@ class Window(Adw.ApplicationWindow):
             self._toast("Copied")
 
     # ---------------------------------------------------------------- refresh
-    def refresh(self):
+    def refresh(self, force=False):
+        if not force and self.last is not None and not self._share_tab_visible():
+            return True
+
         def collect():
             try:
                 st = control.request("status")
@@ -414,7 +457,7 @@ class Window(Adw.ApplicationWindow):
             self.onboarding = self._first_run(ts, served)
             if self.onboarding is False:
                 self.stack.set_visible_child_name("main")
-            self.skip.set_visible(bool(self.onboarding))
+            self.skip.set_visible(bool(self.onboarding) and self._share_tab_visible())
         store = auth.AuthStore()
         visible = store.visible_password()
         self.pw.set_subtitle((visible if self.reveal else "•" * 12) if visible else
@@ -538,7 +581,8 @@ class Window(Adw.ApplicationWindow):
 
     def _update_found(self, version):
         if isinstance(version, str):
-            self.update.set_title("Darpan %s is available" % version)
+            name = "Darpan" if self.has_viewer else "Darpan Host"
+            self.update.set_title("%s %s is available" % (name, version))
         self.update.set_revealed(isinstance(version, str))
 
     def on_update(self, banner):
@@ -658,5 +702,5 @@ class App(Adw.Application):
 def main():
     config.ensure_dirs()
     GLib.set_prgname(APP_ID)          # WM_CLASS → matches dev.darpan.Darpan.desktop
-    GLib.set_application_name("Darpan")
+    GLib.set_application_name("Darpan" if HAS_VIEWER else "Darpan Host")
     return App().run([])
