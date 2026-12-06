@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Darpan</title>
+  <link rel="stylesheet" href="theme.css">
+  <style>
+    body {
+      display: flex;
+      justify-content: center;
+      overflow-y: auto;
+    }
+
+    .shell {
+      width: 100%;
+      max-width: 440px;
+      min-height: 100%;
+      padding: 20px 22px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Brand header */
+    .header {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 4px;
+      padding-top: 2px;
+    }
+
+    .brand-mark {
+      width: 56px;
+      height: 56px;
+      display: block;
+    }
+
+    .brand-title {
+      margin: 2px 0 0;
+      font-family: var(--font-display);
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      margin: 0;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    /* Onboarding steps */
+    .steps {
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .step {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--text-primary);
+    }
+
+    .step-num {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .signin-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .signin-note {
+      margin: 0;
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .signin-alt {
+      display: flex;
+      justify-content: center;
+    }
+
+    .starting-card {
+      padding: 22px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: var(--text-secondary);
+      font-size: 13px;
+    }
+
+    /* Computers list */
+    .list-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .account-pill {
+      font-size: 11px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 220px;
+    }
+
+    .empty-card {
+      padding: 20px 16px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .empty-card strong {
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .empty-card p {
+      margin: 0;
+      font-size: 12px;
+      color: var(--text-secondary);
+      max-width: 320px;
+    }
+
+    .comp-list {
+      overflow: hidden;
+    }
+
+    .comp-item + .comp-item {
+      border-top: 1px solid var(--stroke-divider);
+    }
+
+    .comp-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 6px 4px 4px;
+      transition: background var(--ease);
+    }
+
+    .comp-row:hover {
+      background: var(--card-hover);
+    }
+
+    .comp-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 8px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .comp-main:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--text-tertiary);
+    }
+
+    .status-dot.online {
+      background: var(--status-good);
+    }
+
+    .status-dot.connected {
+      background: var(--accent);
+    }
+
+    .comp-emoji {
+      font-size: 16px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+
+    .comp-meta {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .comp-name {
+      font-size: 13px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .comp-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .key-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      color: var(--text-secondary);
+    }
+
+    .comp-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .comp-chevron {
+      color: var(--text-tertiary);
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+    }
+
+    /* Inline password & rename drawers */
+    .drawer {
+      padding: 8px 12px 12px;
+      border-top: 1px solid var(--stroke-divider);
+      background: var(--layer-alt);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .drawer-hint {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .drawer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .rename-inputs {
+      display: flex;
+      gap: 8px;
+    }
+
+    .emoji-input {
+      width: 52px;
+      text-align: center;
+      font-size: 15px;
+      padding: 4px;
+    }
+
+    .emoji-picks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .emoji-chip {
+      width: 28px;
+      height: 28px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      font-size: 15px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background var(--ease), border-color var(--ease);
+    }
+
+    .emoji-chip:hover {
+      background: var(--control-hover);
+    }
+
+    .emoji-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+
+    /* Manual address entry */
+    .manual-form {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .field-hint {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .field-hint code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    /* Update banner */
+    .update-bar {
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .update-copy {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .update-copy strong {
+      font-size: 12.5px;
+    }
+
+    .update-copy span {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    /* Footer & flyout menu */
+    .spacer {
+      flex: 1;
+    }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--stroke-divider);
+      position: relative;
+    }
+
+    .footer-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      position: relative;
+    }
+
+    .version-tag {
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .menu-flyout {
+      position: absolute;
+      right: 0;
+      bottom: calc(100% + 6px);
+      width: 248px;
+      padding: 5px;
+      background: var(--flyout-bg);
+      border: 1px solid var(--stroke-flyout);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-flyout);
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .menu-label {
+      padding: 5px 9px 3px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .menu-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 9px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12.5px;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .menu-item:hover:not(:disabled) {
+      background: var(--control-hover);
+    }
+
+    .menu-item:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    .menu-check {
+      width: 14px;
+      text-align: center;
+      font-weight: 700;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .menu-sep {
+      height: 1px;
+      background: var(--stroke-divider);
+      margin: 4px 6px;
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <svg class="brand-mark" viewBox="0 0 128 128" role="img" aria-label="Darpan">
+        <defs>
+          <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#FAD57A"/><stop offset="1" stop-color="#C98A1E"/>
+          </linearGradient>
+          <radialGradient id="glass" cx="0.36" cy="0.3" r="0.85">
+            <stop offset="0" stop-color="#3E66CC"/><stop offset="1" stop-color="#0C1533"/>
+          </radialGradient>
+          <linearGradient id="outer" gradientUnits="userSpaceOnUse" x1="0" y1="-28" x2="4" y2="-64">
+            <stop offset="0" stop-color="#FFFFFF"/><stop offset=".45" stop-color="#FFF4F7"/><stop offset=".8" stop-color="#F9CFDC"/><stop offset="1" stop-color="#F2A7BF"/>
+          </linearGradient>
+          <linearGradient id="inner" gradientUnits="userSpaceOnUse" x1="0" y1="-28" x2="3" y2="-58">
+            <stop offset="0" stop-color="#FFFFFF"/><stop offset=".5" stop-color="#FDE7EE"/><stop offset="1" stop-color="#EE9DB8"/>
+          </linearGradient>
+          <g id="petal">
+            <path d="M0-29C8.5-32 14-41 13.2-49.5C12.6-56 8.8-60.8 3.4-64.8C0.6-60.4-4.8-57.2-9.4-52.6C-13.6-48.2-11.6-36.4 0-29Z"/>
+          </g>
+          <g id="bud">
+            <path d="M0-29C7.2-31.4 11.9-39.1 11.2-46.3C10.7-51.8 7.5-55.9 2.9-59.3C0.5-55.6-4.1-52.9-8-49C-11.6-45.3-9.9-35.3 0-29Z"/>
+          </g>
+        </defs>
+        <g transform="translate(64 64)" stroke-linejoin="round">
+          <g transform="scale(.975)">
+            <g fill="url(#outer)" stroke="#D98AA6" stroke-opacity=".35" stroke-width=".8">
+              <use href="#petal"/><use href="#petal" transform="rotate(45)"/><use href="#petal" transform="rotate(90)"/><use href="#petal" transform="rotate(135)"/>
+              <use href="#petal" transform="rotate(180)"/><use href="#petal" transform="rotate(225)"/><use href="#petal" transform="rotate(270)"/><use href="#petal" transform="rotate(315)"/>
+            </g>
+            <g fill="url(#inner)" stroke="#D98AA6" stroke-opacity=".35" stroke-width=".7">
+              <use href="#bud" transform="rotate(22.5)"/><use href="#bud" transform="rotate(67.5)"/><use href="#bud" transform="rotate(112.5)"/><use href="#bud" transform="rotate(157.5)"/>
+              <use href="#bud" transform="rotate(202.5)"/><use href="#bud" transform="rotate(247.5)"/><use href="#bud" transform="rotate(292.5)"/><use href="#bud" transform="rotate(337.5)"/>
+            </g>
+          </g>
+          <g stroke="#8E5B0E">
+            <circle r="38" fill="url(#gold)" stroke-width="1.5"/>
+            <circle r="34.5" fill="none" stroke="#B57B19" stroke-width="1"/>
+            <circle r="31" fill="url(#glass)" stroke="#7A4C0B" stroke-width="1.5"/>
+          </g>
+          <path d="M-23-6A23 23 0 0 1-6-23" fill="none" stroke="#fff" stroke-opacity=".3" stroke-width="3.5" stroke-linecap="round"/>
+          <path d="M-9-17V11L-2.5 4.5 2 14.5 6.5 12.5 2 2.5H11Z" fill="#fff" stroke="#0C1533" stroke-width="2.2"/>
+        </g>
+      </svg>
+      <h1 class="brand-title">Darpan</h1>
+      <p id="brandSub" class="brand-sub">Your Linux desktop, on this PC.</p>
+    </header>
+
+    <!-- View 1: Tailscale onboarding / sign-in -->
+    <section id="viewSignin" class="signin-stack" hidden>
+      <div id="signinSteps" class="surface steps">
+        <div class="step">
+          <span class="step-num tabular">1</span>
+          <span>On your Linux computer, open Darpan and click <strong>Get started</strong>.</span>
+        </div>
+        <div class="step">
+          <span class="step-num tabular">2</span>
+          <span>Sign in here with the same account: Google, Apple, GitHub or Microsoft.</span>
+        </div>
+        <div class="step">
+          <span class="step-num tabular">3</span>
+          <span>Click your computer. The first time, enter the password shown in Darpan there.</span>
+        </div>
+      </div>
+
+      <div id="signinStarting" class="surface starting-card" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <span>Joining your private network…</span>
+      </div>
+
+      <div id="signinError" class="infobar infobar-error" role="alert" hidden></div>
+
+      <button id="btnTailnetLogin" class="btn btn-accent btn-block" type="button">
+        Sign in with Tailscale
+      </button>
+
+      <p id="signinNote" class="signin-note">
+        The only setup is a free Tailscale account. There’s no account with us.
+      </p>
+
+      <div class="signin-alt">
+        <button id="btnUseSystemNet" class="btn-link" type="button">
+          Use this PC’s network instead
+        </button>
+      </div>
+    </section>
+
+    <!-- View 2: Discovered & remembered computers -->
+    <section id="viewComputers" hidden>
+      <div class="list-head">
+        <span class="section-label">Your computers</span>
+        <span id="accountLabel" class="account-pill" hidden></span>
+      </div>
+
+      <div id="computersEmpty" class="surface empty-card" hidden>
+        <strong>No computers with Darpan found yet</strong>
+        <p>Open Darpan on your Linux computer and sign in with the same account. It appears here automatically.</p>
+      </div>
+
+      <div id="computersList" class="surface comp-list" role="list" hidden></div>
+    </section>
+
+    <!-- View 3: Manual address & password -->
+    <section id="viewManual" hidden>
+      <form id="manualForm" class="manual-form" novalidate>
+        <div class="field">
+          <label for="manualAddress">Address</label>
+          <input id="manualAddress" class="input" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="machine.tailnet.ts.net">
+          <span class="field-hint">Shown in Darpan on your Linux computer, or run <code>darpan status</code> there.</span>
+        </div>
+        <div class="field">
+          <label for="manualPassword">Password</label>
+          <input id="manualPassword" class="input" type="password" autocomplete="current-password"
+                 placeholder="Enter password">
+          <span id="manualPwHint" class="field-hint">Shown in the Darpan window on the Linux computer.</span>
+        </div>
+        <div class="drawer-row">
+          <label class="check">
+            <input id="manualRemember" type="checkbox" checked>
+            <span>Remember on this PC</span>
+          </label>
+          <button id="btnManualForget" class="btn-link" type="button" hidden>Forget saved key</button>
+        </div>
+        <button id="btnManualConnect" class="btn btn-accent btn-block" type="submit">Connect</button>
+      </form>
+    </section>
+
+    <!-- Connection error & lockout countdown -->
+    <div id="errorBar" class="infobar infobar-error" role="alert" hidden>
+      <span id="errorText" class="tabular"></span>
+    </div>
+
+    <!-- Subtle update banner -->
+    <div id="updateBar" class="infobar infobar-accent update-bar" hidden>
+      <div class="update-copy">
+        <strong id="updateTitle">Update available</strong>
+        <span id="updateNotes" hidden></span>
+      </div>
+      <button id="btnInstallUpdate" class="btn btn-accent btn-sm" type="button">Install &amp; Relaunch</button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <!-- Footer -->
+    <footer class="footer">
+      <button id="btnToggleManual" class="btn-link" type="button">Other address…</button>
+      <div class="footer-right">
+        <span id="versionLabel" class="version-tag tabular"></span>
+        <button id="btnMenu" class="btn-icon" type="button" aria-label="Network and account"
+                aria-haspopup="menu" aria-expanded="false" title="Network and account">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2"/>
+            <path d="M6.7 2.2h2.6l.4 1.5c.4.1.8.3 1.1.5l1.4-.6 1.3 2.2-1.1 1c.1.4.1.8.1 1.2s0 .8-.1 1.2l1.1 1-1.3 2.2-1.4-.6c-.3.2-.7.4-1.1.5l-.4 1.5H6.7l-.4-1.5c-.4-.1-.8-.3-1.1-.5l-1.4.6-1.3-2.2 1.1-1c-.1-.4-.1-.8-.1-1.2s0-.8.1-1.2l-1.1-1 1.3-2.2 1.4.6c.3-.2.7-.4 1.1-.5z" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <div id="settingsMenu" class="menu-flyout" role="menu" hidden>
+          <div class="menu-label">Network</div>
+          <button id="menuNetTailnet" class="menu-item" type="button" role="menuitemradio" aria-checked="true">
+            <span class="menu-check" aria-hidden="true">✓</span>
+            <span>Built-in Tailscale</span>
+          </button>
+          <button id="menuNetSystem" class="menu-item" type="button" role="menuitemradio" aria-checked="false">
+            <span class="menu-check" aria-hidden="true"></span>
+            <span>This PC’s network</span>
+          </button>
+          <div id="menuAccountGroup" hidden>
+            <div class="menu-sep"></div>
+            <div id="menuAccountLabel" class="menu-label"></div>
+            <button id="menuLogout" class="menu-item" type="button" role="menuitem">
+              <span class="menu-check" aria-hidden="true"></span>
+              <span>Sign out of Tailscale</span>
+            </button>
+          </div>
+          <div class="menu-sep"></div>
+          <button id="menuCheckUpdate" class="menu-item" type="button" role="menuitem">
+            <span class="menu-check" aria-hidden="true"></span>
+            <span>Check for updates</span>
+          </button>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <script src="bridge.js"></script>
+  <script src="connect.js"></script>
+</body>
+</html>
