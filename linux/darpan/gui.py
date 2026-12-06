@@ -42,6 +42,53 @@ def _open(url):
         subprocess.Popen(["xdg-open", url])
 
 
+_TS_STATES = {
+    "Running": "Connected",
+    "stopped": "Not running",
+    "NoState": "Starting…",
+    "Starting": "Starting…",
+    "NeedsLogin": "Sign in required",
+    "NeedsMachineAuth": "Waiting for approval",
+    "Stopped": "Disconnected",
+    "InUseOtherUser": "In use by another user",
+}
+
+
+def _ts_state_label(ts):
+    state = (ts or {}).get("state")
+    if state == "Running":
+        return "Connected%s" % (" as " + ts["user"] if ts.get("user") else "")
+    return _TS_STATES.get(state, state or "Unknown")
+
+
+def _session_item(s):
+    since = time.strftime("%H:%M", time.localtime(s["since"]))
+    sub = "%s · since %s" % (s.get("user") or s["source"], since)
+    if s.get("streaming"):                     # what it's getting: size, colour, bitrate, and on what
+        sub += " · %d×%d" % (s["w"], s["h"])
+        if s.get("chroma") == 444:
+            sub += " · full colour"
+        if s.get("kbps"):
+            sub += " · %d Mbit/s" % round(s["kbps"] / 1000)
+        if s.get("api") == "software":
+            sub += " · encoded on the processor"
+    elif s.get("paused"):                      # (not just between encoders: its window is hidden)
+        sub += " · paused"
+    return (s["sid"], s["client"] or "Unknown device", sub)
+
+
+def _validate_password(a, b):
+    if not a and not b:
+        return False, ""
+    if len(a) < 8:
+        return False, "Use at least 8 characters (%d more)" % (8 - len(a))
+    if not b:
+        return False, "Repeat the password to confirm"
+    if a != b:
+        return False, "The passwords don’t match"
+    return True, "Passwords match"
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Darpan", default_width=480, default_height=680)
@@ -66,7 +113,13 @@ class Window(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
         # First run: a few friendly steps instead of the settings (which stay one "Done" away).
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
-        self.stack.add_named(Gtk.Box(), "blank")            # until the first refresh knows which
+        loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                          halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        loading.append(Gtk.Spinner(spinning=True, width_request=32, height_request=32))
+        loading_lbl = Gtk.Label(label="Starting Darpan…")
+        loading_lbl.add_css_class("dim-label")
+        loading.append(loading_lbl)
+        self.stack.add_named(loading, "blank")              # until the first refresh knows which
         self.stack.add_named(page, "main")
         self._build_onboarding()
         self.onboarding = None               # decided on the first refresh: already set up or not
@@ -92,12 +145,17 @@ class Window(Adw.ApplicationWindow):
         # --- how to connect
         g = Adw.PreferencesGroup(title="Connect from another computer")
         self.addr = Adw.ActionRow(title="Address", subtitle="—", subtitle_selectable=True)
-        self.addr.add_suffix(self._icon_button("edit-copy-symbolic", "Copy address", lambda *_: self._copy(self.serve_url)))
+        self.addr_copy = self._icon_button("edit-copy-symbolic", "Copy address", lambda *_: self._copy(self.serve_url))
+        self.addr_copy.set_visible(False)
+        self.addr.add_suffix(self.addr_copy)
         g.add(self.addr)
         self.pw = Adw.ActionRow(title="Password", subtitle="•" * 12)
         self.pw_eye = self._icon_button("view-reveal-symbolic", "Show password", self.on_reveal)
+        self.pw_eye.set_visible(False)
         self.pw.add_suffix(self.pw_eye)
-        self.pw.add_suffix(self._icon_button("edit-copy-symbolic", "Copy password", self.on_copy_password))
+        self.pw_copy = self._icon_button("edit-copy-symbolic", "Copy password", self.on_copy_password)
+        self.pw_copy.set_visible(False)
+        self.pw.add_suffix(self.pw_copy)
         change = Gtk.MenuButton(icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Change password")
         change.add_css_class("flat")
         menu = Gio.Menu()
@@ -137,6 +195,7 @@ class Window(Adw.ApplicationWindow):
         self.none_row.add_css_class("dim-label")
         self.sessions.add(self.none_row)
         self.session_rows = []
+        self.session_state = []
         page.add(self.sessions)
 
         # --- about
@@ -176,7 +235,7 @@ class Window(Adw.ApplicationWindow):
 
     def _build_onboarding(self):
         self._step("welcome", "darpan", "Welcome to Darpan",
-                   "Use this computer from your Mac or any browser.\nPrivate, and free.",
+                   "Use this computer from Mac, Windows or any browser.\nPrivate, and free.",
                    self._pill("Get started", self.on_get_started),
                    self._note("No account with us. You sign in with Google, Apple, GitHub or Microsoft through "
                               "Tailscale, which links your devices privately."))
@@ -198,31 +257,33 @@ class Window(Adw.ApplicationWindow):
         self.ready_pw.add_css_class("monospace")
         pw_row = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
         pw_row.append(self.ready_pw)
-        pw_row.append(self._icon_button("edit-copy-symbolic", "Copy password", self.on_copy_password))
-        self.ready_mac = self._note("")
+        self.ready_pw_copy = self._icon_button("edit-copy-symbolic", "Copy password", self.on_copy_password)
+        pw_row.append(self.ready_pw_copy)
+        self.ready_dl = self._note("")
         self.ready_addr = Gtk.Label(selectable=True, wrap=True, max_width_chars=46)
         self.ready_addr.add_css_class("dim-label")
         addr_row = Gtk.Box(spacing=4, halign=Gtk.Align.CENTER)
         addr_row.append(self.ready_addr)
-        addr_row.append(self._icon_button("edit-copy-symbolic", "Copy address", lambda *_: self._copy(self.serve_url)))
+        self.ready_addr_copy = self._icon_button("edit-copy-symbolic", "Copy address", lambda *_: self._copy(self.serve_url))
+        addr_row.append(self.ready_addr_copy)
         browser = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         browser.append(self._note("From a browser on another device:"))
         browser.append(addr_row)
         self._step("ready", "emblem-ok-symbolic", "You're set",
-                   "Open Darpan on your Mac and sign in with the same account. Then click this computer and "
+                   "Open Darpan on your other computer and sign in with the same account. Then click this computer and "
                    "enter this password:",
-                   pw_row, self.ready_mac, browser, self._pill("Done", self.on_onboarding_done))
+                   pw_row, self.ready_dl, browser, self._pill("Done", self.on_onboarding_done))
 
     @staticmethod
-    def _mac_download():
-        """The Mac app on the releases of the repository this package updates from (its APT source
+    def _releases_url():
+        """The latest releases page of the repository this package updates from (its APT source
         names it: the releases, or the repository's Pages site)."""
         try:
             for line in open("/etc/apt/sources.list.d/darpan.sources"):
                 m = (re.match(r"URIs:\s*https://github\.com/([^/\s]+)/([^/\s]+)/", line) or
                      re.match(r"URIs:\s*https://([^./\s]+)\.github\.io/([^/\s]+)/", line))
                 if m:
-                    return "https://github.com/%s/%s/releases/latest/download/Darpan.dmg" % m.groups()
+                    return "https://github.com/%s/%s/releases/latest" % m.groups()
         except OSError:
             pass
         return None
@@ -244,12 +305,15 @@ class Window(Adw.ApplicationWindow):
         state = ts.get("state")
         if state == "Running" and served:
             store = auth.AuthStore()
-            self.ready_pw.set_label(store.visible_password() or "your own password")
-            dmg = self._mac_download()
-            self.ready_mac.set_markup('No Darpan on the Mac yet? <a href="%s">Download it</a>.'
-                                      % GLib.markup_escape_text(dmg) if dmg else "")
-            self.ready_mac.set_visible(bool(dmg))
+            pw = store.visible_password()
+            self.ready_pw.set_label(pw or "your own password")
+            self.ready_pw_copy.set_visible(bool(pw))
+            dl = self._releases_url()
+            self.ready_dl.set_markup('Need the Darpan app for Mac or Windows? <a href="%s">Download it</a>.'
+                                     % GLib.markup_escape_text(dl) if dl else "")
+            self.ready_dl.set_visible(bool(dl))
             self.ready_addr.set_label(self.serve_url or "")
+            self.ready_addr_copy.set_visible(bool(self.serve_url))
             self.stack.set_visible_child_name("ready")
             self.skip.set_visible(False)                # "Done" is right there
         elif state == "Running":
@@ -356,15 +420,12 @@ class Window(Adw.ApplicationWindow):
         self.pw.set_subtitle((visible if self.reveal else "•" * 12) if visible else
                              ("Your own password" if store.configured else "Not set"))
         self.pw_eye.set_visible(bool(visible))
+        self.pw_copy.set_visible(bool(visible))
         state = ts.get("state")
         self.serve_url = ts.get("url") if served else None
         self.addr.set_subtitle(self.serve_url or "Available after the steps above")
-        if state == "Running":
-            self.net.set_subtitle("Connected%s" % (" as " + ts["user"] if ts.get("user") else ""))
-        elif state == "stopped":
-            self.net.set_subtitle("Not running")
-        else:
-            self.net.set_subtitle(state)
+        self.addr_copy.set_visible(bool(self.serve_url))
+        self.net.set_subtitle(_ts_state_label(ts))
 
         if st is None:
             self._status("dialog-warning-symbolic", "Remote access is off", "The host service is not running.", "Start")
@@ -386,6 +447,9 @@ class Window(Adw.ApplicationWindow):
             else:
                 self.enc.set_subtitle(("NVENC hardware · " + gpu) if gpu else "Software (x264)")
             self._sessions(st.get("sessions") or [])
+        else:
+            self.enc.set_subtitle("Not running")
+            self._sessions([])
         if self.onboarding:
             self._onboard(st, ts, served)
         return False
@@ -399,32 +463,32 @@ class Window(Adw.ApplicationWindow):
             self.status_btn.set_label(action)
 
     def _sessions(self, sessions):
+        items = [_session_item(s) for s in sessions]
+        if items == self.session_state:
+            return
+        if [x[0] for x in items] == [x[0] for x in self.session_state]:
+            for row, (_sid, title, sub), prev in zip(self.session_rows, items, self.session_state):
+                if title != prev[1]:
+                    row.set_title(title)
+                if sub != prev[2]:
+                    row.set_subtitle(sub)
+            self.session_state = items
+            return
         for r in self.session_rows:
             self.sessions.remove(r)
         self.session_rows = []
-        self.none_row.set_visible(not sessions)
-        for s in sessions:
-            since = time.strftime("%H:%M", time.localtime(s["since"]))
-            sub = "%s · since %s" % (s.get("user") or s["source"], since)
-            if s.get("streaming"):                     # what it's getting: size, colour, bitrate, and on what
-                sub += " · %d×%d" % (s["w"], s["h"])
-                if s.get("chroma") == 444:
-                    sub += " · full colour"
-                if s.get("kbps"):
-                    sub += " · %d Mbit/s" % round(s["kbps"] / 1000)
-                if s.get("api") == "software":
-                    sub += " · encoded on the processor"
-            elif s.get("paused"):                      # (not just between encoders: its window is hidden)
-                sub += " · paused"
-            row = Adw.ActionRow(title=s["client"] or "Unknown device", subtitle=sub)
+        self.none_row.set_visible(not items)
+        for sid, title, sub in items:
+            row = Adw.ActionRow(title=title, subtitle=sub)
             row.add_prefix(Gtk.Image.new_from_icon_name("computer-symbolic"))
             b = Gtk.Button(label="Disconnect", valign=Gtk.Align.CENTER)
             b.add_css_class("destructive-action")
-            b.connect("clicked", lambda _b, sid=s["sid"]: _bg(lambda: control.request("kick", sid=sid),
-                                                               lambda _r: self.refresh() and False))
+            b.connect("clicked", lambda _b, sid=sid: _bg(lambda: control.request("kick", sid=sid),
+                                                         lambda _r: self.refresh() and False))
             row.add_suffix(b)
             self.sessions.add(row)
             self.session_rows.append(row)
+        self.session_state = items
 
     # ---------------------------------------------------------------- actions
     def on_status_action(self, btn):
@@ -532,26 +596,47 @@ class Window(Adw.ApplicationWindow):
 
     def on_set_password(self, *_):
         d = Adw.AlertDialog(heading="Choose a password", body="At least 8 characters. Devices that remembered the old one will ask again.")
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         box.add_css_class("boxed-list")
         e1 = Adw.PasswordEntryRow(title="New password")
         e2 = Adw.PasswordEntryRow(title="Repeat")
         box.append(e1)
         box.append(e2)
-        d.set_extra_child(box)
+        hint = Gtk.Label(xalign=0, wrap=True, visible=False)
+        hint.add_css_class("caption")
+        hint.add_css_class("dim-label")
+        wrap.append(box)
+        wrap.append(hint)
+        d.set_extra_child(wrap)
         d.add_response("cancel", "Cancel")
         d.add_response("save", "Save")
         d.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
         d.set_default_response("save")
+        d.set_response_enabled("save", False)
+
+        def validate(*_):
+            valid, msg = _validate_password(e1.get_text(), e2.get_text())
+            d.set_response_enabled("save", valid)
+            hint.set_label(msg)
+            hint.set_visible(bool(msg))
+            if msg and not valid and e2.get_text():
+                hint.add_css_class("error")
+                hint.remove_css_class("dim-label")
+            else:
+                hint.remove_css_class("error")
+                hint.add_css_class("dim-label")
+
+        e1.connect("changed", validate)
+        e2.connect("changed", validate)
 
         def resp(dialog, r):
             if r != "save":
                 return
             a, b = e1.get_text(), e2.get_text()
-            if len(a) < 8:
-                self._toast("Too short — use at least 8 characters")
-            elif a != b:
-                self._toast("The passwords didn't match")
+            valid, msg = _validate_password(a, b)
+            if not valid:
+                self._toast(msg or "Use at least 8 characters")
             else:
                 auth.AuthStore().set_password(a)
                 self.reveal = False

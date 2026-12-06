@@ -13,8 +13,17 @@ class DarpanSound extends AudioWorkletProcessor {
     this.playing = false;
     this.starved = false;                               // ran dry: late packet or silence? the next packet says
     this.calm = 0;
+    this.statsOn = false;
+    this.lastPlaying = false;
+    this.lastTarget = this.target;
+    this.lastDepth = -1;
     this.port.onmessage = (e) => {
       const m = e.data;
+      if (m.stats !== undefined) {
+        this.statsOn = !!m.stats;
+        if (this.statsOn) this.postStats();
+        return;
+      }
       if (m.reset) {
         this.starved = false;
         if (this.n > 0 && m.gap) this.silence(m.gap); else this.playing = false;
@@ -28,6 +37,7 @@ class DarpanSound extends AudioWorkletProcessor {
         this.w = (this.w + 1) % this.cap;
       }
       this.n += k;
+      this.port.postMessage({ recycle: true, l: L, r: R }, [L.buffer, R.buffer]);
     };
   }
 
@@ -59,8 +69,19 @@ class DarpanSound extends AudioWorkletProcessor {
     return true;
   }
 
+  postStats() {
+    this.lastPlaying = this.playing;
+    this.lastTarget = this.target;
+    this.lastDepth = this.n;
+    this.port.postMessage({ depth: this.n, target: this.target });
+  }
+
   report() {
-    if ((currentFrame & 8191) < 128) this.port.postMessage({ depth: this.n, target: this.target });   // ~6/s
+    if (this.playing !== this.lastPlaying || this.target !== this.lastTarget) {
+      this.postStats();
+    } else if (this.statsOn && (currentFrame & 8191) < 128 && this.n !== this.lastDepth) {
+      this.postStats();
+    }
   }
 }
 registerProcessor('darpan-sound', DarpanSound);
