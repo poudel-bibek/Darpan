@@ -132,8 +132,25 @@ def test_postrm_purge_and_prerm(t):
        r.returncode == 0 and os.path.exists(mark_file) and "WaylandEnable=false" in open(gdm_file).read(),
        r.stderr.strip()[-80:])
 
-    # On 'purge', login-screen marks are deleted and GDM custom.conf is restored exactly.
-    r = run("sh", postrm, "purge", env=env)
+    # On 'purge' of the old edition while the companion edition is actively installed, preserve shared login-screen config!
+    adm_companion = os.path.join(t, "adm-purge-companion")
+    make_dpkg_status(adm_companion, [
+        ("darpan", "deinstall ok config-files", "2.1.0", "porthole, darpan-host"),
+        ("darpan-host", "install ok installed", "2.1.0", "porthole, darpan"),
+    ])
+    env_companion = dict(env, DPKG_MAINTSCRIPT_PACKAGE="darpan", DPKG_ADMINDIR=adm_companion)
+    r = run("sh", postrm, "purge", env=env_companion)
+    ok("postrm purge skips cleanup when companion edition installed",
+       r.returncode == 0 and os.path.exists(mark_file) and "WaylandEnable=false" in open(gdm_file).read(),
+       r.stderr.strip()[-80:])
+
+    # On 'purge' when neither edition remains installed, remove marks and restore GDM custom.conf exactly.
+    adm_none = os.path.join(t, "adm-purge-none")
+    make_dpkg_status(adm_none, [
+        ("darpan", "deinstall ok config-files", "2.1.0", "porthole, darpan-host"),
+    ])
+    env_none = dict(env, DPKG_MAINTSCRIPT_PACKAGE="darpan", DPKG_ADMINDIR=adm_none)
+    r = run("sh", postrm, "purge", env=env_none)
     restored = open(gdm_file).read() if os.path.exists(gdm_file) else ""
     ok("postrm purge removes marks & restores GDM config",
        r.returncode == 0 and not os.path.exists(mark_dir) and restored == orig_gdm,

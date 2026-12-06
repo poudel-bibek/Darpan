@@ -655,6 +655,31 @@ def safe_local_join(dest_dir, rel_name, deep=False):
     return cand
 
 
+def _place_download(part_path, target_path, exists):
+    """Atomically place part_path at target_path according to exists ('replace'|'fail'|'rename')."""
+    if exists == "replace":
+        os.replace(part_path, target_path)
+        return target_path
+    d, name = os.path.split(target_path)
+    base, ext = os.path.splitext(name)
+    cand, n = target_path, 0
+    while True:
+        try:
+            os.link(part_path, cand)  # never overwrites an existing file
+            os.unlink(part_path)
+            return cand
+        except FileExistsError:
+            pass
+        except OSError:
+            if not os.path.lexists(cand):
+                os.rename(part_path, cand)
+                return cand
+        if exists == "fail":
+            raise FsError(409, "exists", "local file already exists: %s" % name)
+        n += 1
+        cand = os.path.join(d, "%s (%d)%s" % (base, n, ext))
+
+
 class FsClient:
     """Async HTTP client for PROTOCOL.md §7.1 `/fs/` browsing and streaming transfers."""
 
@@ -743,8 +768,11 @@ class FsClient:
         cancel_ev=None,
         resume=True,
         dest_dir=None,
+        exists="replace",
     ):
         """Stream remote file to local_path with Range/If-Range resume and path containment checks."""
+        if exists not in ("replace", "fail", "rename"):
+            raise FsError(400, "invalid", "invalid exists mode: %r" % (exists,))
         abs_local = os.path.abspath(local_path)
         if dest_dir is not None:
             base_real = os.path.realpath(os.path.abspath(dest_dir))
@@ -754,6 +782,8 @@ class FsClient:
                     or target_real == base_real
                     or not target_real.startswith(base_real + os.sep)):
                 raise FsError(400, "invalid_path", "download path escapes destination directory")
+        if exists == "fail" and os.path.lexists(abs_local):
+            raise FsError(409, "exists", "local file already exists")
 
         part_path = abs_local + ".darpan-part"
         meta_path = abs_local + ".darpan-part.json"
@@ -864,12 +894,12 @@ class FsClient:
                 finally:
                     await asyncio.to_thread(f.close)
 
-                await asyncio.to_thread(os.replace, part_path, abs_local)
+                final_path = await asyncio.to_thread(_place_download, part_path, abs_local, exists)
                 try:
                     os.unlink(meta_path)
                 except FileNotFoundError:
                     pass
-                return {"path": abs_local, "bytes": received, "resumed": resumed, "etag": cur_etag}
+                return {"path": final_path, "bytes": received, "resumed": resumed, "etag": cur_etag}
             finally:
                 try:
                     writer.close()

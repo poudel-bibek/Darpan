@@ -654,14 +654,36 @@ class FilesDialog(Adw.Window):
         d.connect("response", on_resp)
         d.present(self)
 
-    def _start_download(self, remote_path, name):
+    def _prompt_download_conflict(self, remote_path, dest_dir, name):
+        d = Adw.AlertDialog(
+            heading="File already exists",
+            body="“%s” is already in %s." % (name, dest_dir),
+        )
+        d.add_response("cancel", "Cancel")
+        d.add_response("rename", "Keep both")
+        d.add_response("replace", "Replace")
+        d.set_response_appearance("replace", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
+        d.set_default_response("rename")
+
+        def on_resp(_dlg, resp):
+            if not self._closed and resp in ("rename", "replace"):
+                self._start_download(remote_path, name, dest_dir=dest_dir, exists=resp)
+
+        d.connect("response", on_resp)
+        d.present(self)
+
+    def _start_download(self, remote_path, name, dest_dir=None, exists="fail"):
         if self.fs_client is None or self._busy or self._closed:
             return
-        dest_dir = self.local_dir
+        dest_dir = dest_dir or self.local_dir
         try:
             local_path = viewer_net.safe_local_join(dest_dir, name, deep=False)
         except viewer_net.FsError as e:
             self._toast("Refused unsafe filename: %s" % e)
+            return
+        if exists == "fail" and os.path.lexists(local_path):
+            self._prompt_download_conflict(remote_path, dest_dir, name)
             return
         self._begin_xfer("Downloading %s…" % name)
         cancel_ev = self._cancel_ev
@@ -677,7 +699,8 @@ class FilesDialog(Adw.Window):
         def work():
             return self.session.call_coro(
                 self.fs_client.download_file(
-                    remote_path, local_path, progress_cb=progress, cancel_ev=cancel_ev, dest_dir=dest_dir,
+                    remote_path, local_path, progress_cb=progress, cancel_ev=cancel_ev,
+                    dest_dir=dest_dir, exists=exists,
                 )
             ).result()
 
@@ -685,13 +708,17 @@ class FilesDialog(Adw.Window):
             self._end_xfer()
             if self._closed:
                 return False
+            if isinstance(res, viewer_net.FsError) and res.status == 409 and res.code == "exists":
+                self._prompt_download_conflict(remote_path, dest_dir, name)
+                return False
             if isinstance(res, Exception):
                 if cancel_ev and cancel_ev.is_set():
                     self._toast("Download cancelled")
                 else:
                     self._toast("Download failed: %s" % res)
                 return False
-            self._toast("Downloaded %s" % name)
+            saved_name = os.path.basename(res.get("path") or name) if isinstance(res, dict) else name
+            self._toast("Downloaded %s" % saved_name)
             self._refresh_local()
             return False
 

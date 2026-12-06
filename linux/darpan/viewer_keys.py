@@ -183,7 +183,7 @@ class _Keyring:
                 if loop.is_running():
                     loop.quit()
 
-        def on_timeout():
+        def on_timeout(*_args):
             cancellable.cancel()
             if loop.is_running():
                 loop.quit()

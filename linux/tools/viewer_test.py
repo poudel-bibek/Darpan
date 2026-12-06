@@ -262,6 +262,28 @@ def test_keys_keymap_and_security(tmp_dir):
     ok("SavedHosts distinguishes keyring_error from mismatch",
        store.get_key_status(orig, "c2FsdA==", 200000) == (None, "keyring_error"))
 
+    # Verify _Keyring._run_async timeout callback accepts GLib user-data arg and cancels cleanly
+    from gi.repository import Gio, GLib
+    kr = viewer_keys._Keyring()
+    kr._ready = True
+    kr._gio = Gio
+    kr._glib = GLib
+    kr.available = lambda: True
+    orig_timeout = viewer_keys.KEYRING_TIMEOUT_MS
+    viewer_keys.KEYRING_TIMEOUT_MS = 80
+    cancelled_seen = [False]
+    t0 = time.monotonic()
+    try:
+        def stuck_start(cancellable, _cb):
+            cancellable.connect(lambda *_: cancelled_seen.__setitem__(0, True))
+        ok_kr, val_kr = kr._run_async(stuck_start, lambda r: r)
+    finally:
+        viewer_keys.KEYRING_TIMEOUT_MS = orig_timeout
+    dt_kr = time.monotonic() - t0
+    ok("_Keyring._run_async timeout cancels cleanly (no TypeError)",
+       (ok_kr is False) and val_kr is None and cancelled_seen[0] and 0.05 <= dt_kr < 1.0,
+       "cancelled=%s dt=%.2fs" % (cancelled_seen[0], dt_kr))
+
     # Corrupt JSON resilience
     corrupt_path = os.path.join(tmp_dir, "corrupt.json")
     with open(corrupt_path, "w") as f:
@@ -519,8 +541,19 @@ def test_fake_host_e2e(app, tmp_dir):
         ok("/fs/ list sees uploaded files", {"upload.bin", "upload (1).bin"}.issubset(names), str(sorted(names)))
 
         dl_file = os.path.join(tmp_dir, "downloaded.bin")
-        dl1 = win.session.call_coro(fs_client.download_file(remote_file, dl_file, resume=False, dest_dir=tmp_dir)).result(timeout=10.0)
+        dl1 = win.session.call_coro(fs_client.download_file(remote_file, dl_file, resume=False, dest_dir=tmp_dir, exists="fail")).result(timeout=10.0)
         ok("/fs/ GET download byte-exact", open(dl_file, "rb").read() == payload and dl1["bytes"] == len(payload))
+
+        dl_conflict = False
+        try:
+            win.session.call_coro(fs_client.download_file(remote_file, dl_file, resume=False, dest_dir=tmp_dir, exists="fail")).result(timeout=10.0)
+        except viewer_net.FsError as e:
+            dl_conflict = (e.status == 409 and e.code == "exists")
+        ok("/fs/ GET exists=fail preserves existing local file", dl_conflict and open(dl_file, "rb").read() == payload)
+
+        dl_ren = win.session.call_coro(fs_client.download_file(remote_file, dl_file, resume=False, dest_dir=tmp_dir, exists="rename")).result(timeout=10.0)
+        ok("/fs/ GET exists=rename keeps both local files",
+           dl_ren["path"].endswith("downloaded (1).bin") and open(dl_ren["path"], "rb").read() == payload)
 
         dl_res_file = os.path.join(tmp_dir, "resumed.bin")
         half = len(payload) // 2

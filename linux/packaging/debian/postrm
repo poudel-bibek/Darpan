@@ -38,11 +38,30 @@ cleanup_login_screen() {
     fi
 }
 
+other_edition_installed() {
+    other=""
+    case "${DPKG_MAINTSCRIPT_PACKAGE:-}" in
+        darpan) other="darpan-host" ;;
+        darpan-host) other="darpan" ;;
+        *) return 1 ;;
+    esac
+    if [ -n "${DPKG_ADMINDIR:-}" ]; then
+        st=$(dpkg-query --admindir="$DPKG_ADMINDIR" -W -f='${db:Status-Status}\n' "$other" 2>/dev/null || true)
+    elif [ -n "${DPKG_ROOT:-}" ]; then
+        st=$(dpkg-query --admindir="$DPKG_ROOT/var/lib/dpkg" -W -f='${db:Status-Status}\n' "$other" 2>/dev/null || true)
+    else
+        st=$(dpkg-query -W -f='${db:Status-Status}\n' "$other" 2>/dev/null || true)
+    fi
+    [ "$st" = "installed" ]
+}
+
 case "$1" in
 purge)
-    # Login-screen config is torn down only on purge (never on remove), so switching between
-    # darpan and darpan-host preserves lingering and GDM Xorg setup.
-    cleanup_login_screen || true
+    # Login-screen config is torn down only on purge (never on remove), and skipped if the
+    # companion edition (darpan <-> darpan-host) is still actively installed.
+    if ! other_edition_installed; then
+        cleanup_login_screen || true
+    fi
     ;;
 esac
 
