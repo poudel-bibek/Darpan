@@ -114,7 +114,7 @@ pub async fn download_and_install(
         std::process::id()
     ));
     let (res, _) = client
-        .download_to_file(&manifest.url, None, None, None, &dest, |_, _| {})
+        .download_to_file(&manifest.url, None, None, None, &dest, None, |_, _| {})
         .await;
     res.map_err(|e| e.message())?;
 

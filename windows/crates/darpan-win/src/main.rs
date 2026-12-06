@@ -40,7 +40,11 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    use std::io::Write;
+
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -51,15 +55,22 @@ fn main() {
         .iter()
         .any(|a| matches!(a.as_str(), "--self-test" | "--doctor" | "--version" | "-V" | "--help" | "-h"));
 
-    // In release `windows_subsystem = "windows"` builds, attach to parent console for CLI output.
+    // In release `windows_subsystem = "windows"` builds, only attach to a parent console when
+    // stdout is not already redirected (preserving pipes/files used by CI and scripts).
     if is_cli {
         unsafe {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            let has_stdout = GetStdHandle(STD_OUTPUT_HANDLE)
+                .ok()
+                .is_some_and(|h| !h.is_invalid() && !h.0.is_null());
+            if !has_stdout {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
         }
     }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("Darpan {}", updater::current_version());
+        let _ = std::io::stdout().flush();
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -68,6 +79,7 @@ fn main() {
              Usage:\n  Darpan.exe              Launch Darpan\n  Darpan.exe --self-test  Run offline video/audio/D2D self-tests\n  Darpan.exe --doctor     Print GPU, decoder, audio, WebView2, and tailnet status",
             updater::current_version()
         );
+        let _ = std::io::stdout().flush();
         return;
     }
 
@@ -124,6 +136,8 @@ fn main() {
     if ole_ok {
         unsafe { OleUninitialize() };
     }
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

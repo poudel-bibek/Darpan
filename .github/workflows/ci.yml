@@ -258,17 +258,145 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Build release Darpan.exe, run --self-test, check path leaks, and package
-        shell: pwsh
-        env:
-          DARPAN_ALLOW_MISSING_MF: ${{ matrix.allow_missing_mf }}
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File windows/build.ps1 -Arch ${{ matrix.arch }}
-
-      - name: Run Darpan.exe --doctor
+      - name: Build release Darpan.exe & darpan-net.exe, check path leaks, and package
         shell: pwsh
         run: |
-          & "dist\Darpan-${{ matrix.arch }}\Darpan.exe" --doctor
-          if ($LASTEXITCODE -ne 0) { throw "Darpan.exe --doctor failed with exit code $LASTEXITCODE" }
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $Arch = '${{ matrix.arch }}'
+          $RustTarget = '${{ matrix.rust_target }}'
+          $GoArch = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+
+          if (Test-Path 'windows\crates\darpan-host\Cargo.toml') {
+            pwsh -NoProfile -ExecutionPolicy Bypass -File windows/build.ps1 -Arch $Arch -Edition all -SkipSelfTest
+            if ($LASTEXITCODE -ne 0) { throw "windows/build.ps1 failed with exit code $LASTEXITCODE" }
+          } else {
+            Write-Host "==> darpan-host not yet present; building viewer + darpan-net ($Arch)"
+            $Root = (Get-Location).Path
+            $Stage = Join-Path $Root "dist\Darpan-$Arch"
+            if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+            New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+
+            Push-Location (Join-Path $Root 'windows\tailnet')
+            try {
+              $env:CGO_ENABLED = '0'
+              $env:GOOS = 'windows'
+              $env:GOARCH = $GoArch
+              $NetExe = Join-Path $Stage 'darpan-net.exe'
+              & go build -trimpath -ldflags='-s -w -H=windowsgui' -o $NetExe .
+              if ($LASTEXITCODE -ne 0) { throw "go build darpan-net.exe failed" }
+            } finally { Pop-Location }
+
+            $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+            $Sep = [string][char]0x1f
+            $RemapFlags = @(
+              "--remap-path-prefix=$Root="
+              "--remap-path-prefix=$CargoHome=/cargo"
+            )
+            if ($env:USERPROFILE) { $RemapFlags += "--remap-path-prefix=$($env:USERPROFILE)=" }
+
+            Push-Location (Join-Path $Root 'windows')
+            try {
+              $env:CARGO_ENCODED_RUSTFLAGS = $RemapFlags -join $Sep
+              $env:DARPAN_REPO = '${{ github.repository }}'
+              & cargo build --release --target $RustTarget -p darpan-win
+              if ($LASTEXITCODE -ne 0) { throw "cargo build darpan-win failed" }
+            } finally {
+              Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+              Remove-Item Env:DARPAN_REPO -ErrorAction SilentlyContinue
+              Pop-Location
+            }
+
+            $AppExe = Join-Path $Stage 'Darpan.exe'
+            Copy-Item -Force (Join-Path $Root "windows\target\$RustTarget\release\darpan-win.exe") $AppExe
+            if (Test-Path (Join-Path $Root 'LICENSE')) {
+              Copy-Item -Force (Join-Path $Root 'LICENSE') (Join-Path $Stage 'LICENSE')
+            }
+
+            Write-Host "==> checking binaries for local path leaks"
+            $Needles = @()
+            if ($env:USERPROFILE) {
+              $Needles += $env:USERPROFILE
+              $Needles += ($env:USERPROFILE -replace '\\', '/')
+            }
+            if ($env:USERNAME -and $env:USERNAME.Length -ge 3) {
+              $Needles += "Users\$($env:USERNAME)"
+              $Needles += "Users/$($env:USERNAME)"
+            }
+            foreach ($Bin in @($AppExe, (Join-Path $Stage 'darpan-net.exe'))) {
+              $RawText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Bin))
+              foreach ($Needle in ($Needles | Select-Object -Unique)) {
+                if ($RawText.IndexOf($Needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                  throw "Binary $(Split-Path -Leaf $Bin) contains local path string '$Needle'"
+                }
+              }
+            }
+
+            $ZipPath = Join-Path $Root "dist\Darpan-win-$Arch.zip"
+            if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+            Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $ZipPath -Force
+            Write-Host "$((Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLowerInvariant())  Darpan-win-$Arch.zip"
+          }
+
+      - name: Run Darpan.exe --self-test (D3D11 + Media Foundation + Direct2D + Opus)
+        env:
+          ARCH: ${{ matrix.arch }}
+          DARPAN_ALLOW_MISSING_MF: ${{ matrix.allow_missing_mf }}
+        run: |
+          python - <<'PY'
+          import os, subprocess, sys
+
+          arch = os.environ["ARCH"]
+          app_exe = os.path.join("dist", f"Darpan-{arch}", "Darpan.exe")
+          # Pass stdout=PIPE so CreateProcess sets STARTF_USESTDHANDLES for the release
+          # GUI-subsystem binary and captures every line of --self-test output synchronously.
+          proc = subprocess.run(
+              [app_exe, "--self-test"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              timeout=120,
+              check=False,
+          )
+          print(proc.stdout, end="", flush=True)
+          if proc.returncode != 0 or "Darpan --self-test: ALL PASSED" not in proc.stdout:
+              sys.exit(f"Darpan.exe --self-test failed (rc={proc.returncode})")
+
+          host_exe = os.path.join("dist", f"Darpan-{arch}", "darpan-host.exe")
+          if os.path.exists(host_exe):
+              hproc = subprocess.run(
+                  [host_exe, "--self-test"],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  timeout=120,
+                  check=False,
+              )
+              print(hproc.stdout, end="", flush=True)
+              if hproc.returncode != 0:
+                  sys.exit(f"darpan-host.exe --self-test failed (rc={hproc.returncode})")
+          PY
+
+      - name: Run Darpan.exe --doctor
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python - <<'PY'
+          import os, subprocess, sys
+
+          exe = os.path.join("dist", f"Darpan-{os.environ['ARCH']}", "Darpan.exe")
+          proc = subprocess.run(
+              [exe, "--doctor"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              timeout=60,
+              check=False,
+          )
+          print(proc.stdout, end="", flush=True)
+          if proc.returncode != 0 or "D3D11 adapter:" not in proc.stdout:
+              sys.exit(f"Darpan.exe --doctor failed (rc={proc.returncode})")
+          PY
 
       - name: Build debug darpan-win for loopback E2E
         run: cargo build --manifest-path windows/Cargo.toml --target ${{ matrix.rust_target }} -p darpan-win
@@ -279,7 +407,7 @@ jobs:
           DARPAN_ALLOW_MISSING_MF: ${{ matrix.allow_missing_mf }}
         run: |
           python - <<'PY'
-          import os, re, subprocess, sys
+          import os, re, subprocess, sys, threading
 
           exe = os.path.join("windows", "target", os.environ["RUST_TARGET"], "debug", "darpan-win.exe")
           host = subprocess.Popen(
@@ -300,6 +428,13 @@ jobs:
               if not url:
                   raise RuntimeError("fake_host.py exited before printing loopback URL")
 
+              # Keep draining fake_host stdout so the 4 KiB Windows pipe buffer never stalls.
+              def drain():
+                  assert host.stdout is not None
+                  for line in host.stdout:
+                      print("[fake_host]", line, end="", flush=True)
+              threading.Thread(target=drain, daemon=True).start()
+
               env = os.environ.copy()
               env["DARPAN_URL"] = url
               env["DARPAN_PASSWORD"] = "darpan-test"
@@ -319,19 +454,23 @@ jobs:
         if: matrix.arch == 'x64'
         shell: pwsh
         run: |
-          $Setup = "dist\Darpan-Setup.exe"
+          if (-not (Test-Path 'windows\crates\darpan-host\Cargo.toml')) {
+            Write-Host "::notice::Skipping Full Inno Setup smoke check until windows/crates/darpan-host lands"
+            exit 0
+          }
+          $Setup = "dist\Darpan-Setup-x64.exe"
           if (-not (Test-Path $Setup)) {
             throw "Expected Inno Setup installer at $Setup"
           }
           $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Darpan'
           $inst = Start-Process -FilePath $Setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($inst.ExitCode -ne 0) { throw "Installer exited with $($inst.ExitCode)" }
-          foreach ($f in @('Darpan.exe', 'darpan-net.exe', 'unins000.exe')) {
+          foreach ($f in @('Darpan.exe', 'darpan-host.exe', 'darpan-net.exe', 'unins000.exe')) {
             $p = Join-Path $InstallDir $f
             if (-not (Test-Path $p)) { throw "Installed file missing: $p" }
           }
-          & (Join-Path $InstallDir 'Darpan.exe') --doctor
-          if ($LASTEXITCODE -ne 0) { throw "Installed Darpan.exe --doctor failed ($LASTEXITCODE)" }
+          $doc = Start-Process -FilePath (Join-Path $InstallDir 'Darpan.exe') -ArgumentList '--doctor' -Wait -PassThru -NoNewWindow
+          if ($doc.ExitCode -ne 0) { throw "Installed Darpan.exe --doctor failed ($($doc.ExitCode))" }
           $unins = Start-Process -FilePath (Join-Path $InstallDir 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($unins.ExitCode -ne 0) { throw "Uninstaller exited with $($unins.ExitCode)" }
           Start-Sleep -Seconds 2

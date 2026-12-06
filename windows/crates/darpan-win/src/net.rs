@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -341,7 +342,8 @@ impl HttpClient {
         .map_err(|_| "HTTP request timed out".to_string())?
     }
 
-    /// Downloads a URL to `dest_file` with optional `Range`/`If-Range` resume and redirects.
+    /// Downloads a URL to `dest_file` with optional `Range`/`If-Range` resume, redirects, and cancellation.
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_to_file(
         &self,
         url_str: &str,
@@ -349,11 +351,19 @@ impl HttpClient {
         socks: Option<&Socks5Config>,
         resume_etag: Option<&str>,
         dest_path: &Path,
+        cancel: Option<&AtomicBool>,
         mut on_progress: impl FnMut(u64, u64),
     ) -> (Result<PathBuf, FSError>, Option<String>) {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        if cancelled() {
+            return (Err(FSError::Cancelled), None);
+        }
         let Ok(_permit) = self.slots.acquire().await else {
             return (Err(FSError::Cancelled), None);
         };
+        if cancelled() {
+            return (Err(FSError::Cancelled), None);
+        }
         let part_path = FileNames::partial_file(dest_path);
         let partial_size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let plan = ResumeHeaders::plan(resume_etag, partial_size);
@@ -442,6 +452,9 @@ impl HttpClient {
 
         let write_res: Result<(), FSError> = if is_chunked {
             loop {
+                if cancelled() {
+                    break Err(FSError::Cancelled);
+                }
                 let mut sz_line = String::new();
                 match reader.read_line(&mut sz_line).await {
                     Ok(0) => break Ok(()),
@@ -456,6 +469,9 @@ impl HttpClient {
                         let mut chunk = vec![0u8; chunk_len];
                         if reader.read_exact(&mut chunk).await.is_err() {
                             break Err(FSError::Network);
+                        }
+                        if cancelled() {
+                            break Err(FSError::Cancelled);
                         }
                         if let Err(e) = file.write_all(&chunk) {
                             break Err(FSError::Local(e.to_string()));
@@ -472,6 +488,9 @@ impl HttpClient {
             let mut rem = content_len;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
+                if cancelled() {
+                    break Err(FSError::Cancelled);
+                }
                 if content_len > 0 && rem == 0 {
                     break Ok(());
                 }
@@ -488,6 +507,9 @@ impl HttpClient {
                         break Ok(());
                     }
                     Ok(n) => {
+                        if cancelled() {
+                            break Err(FSError::Cancelled);
+                        }
                         if let Err(e) = file.write_all(&buf[..n]) {
                             break Err(FSError::Local(e.to_string()));
                         }
@@ -502,10 +524,17 @@ impl HttpClient {
             }
         };
 
+        drop(file);
         if let Err(e) = write_res {
+            if matches!(e, FSError::Cancelled) {
+                let _ = fs::remove_file(&part_path);
+            }
             return (Err(e), etag);
         }
-        drop(file);
+        if cancelled() {
+            let _ = fs::remove_file(&part_path);
+            return (Err(FSError::Cancelled), etag);
+        }
 
         let _ = fs::remove_file(dest_path);
         if let Err(e) = fs::rename(&part_path, dest_path) {
@@ -520,13 +549,21 @@ impl HttpClient {
         bearer: Option<&str>,
         socks: Option<&Socks5Config>,
         local_file: &Path,
+        cancel: Option<&AtomicBool>,
         mut on_progress: impl FnMut(u64),
     ) -> Result<HttpResponse, FSError> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        if cancelled() {
+            return Err(FSError::Cancelled);
+        }
         let _permit = self
             .slots
             .acquire()
             .await
             .map_err(|_| FSError::Cancelled)?;
+        if cancelled() {
+            return Err(FSError::Cancelled);
+        }
         let mut f = File::open(local_file).map_err(|e| FSError::Local(e.to_string()))?;
         let total = f.metadata().map(|m| m.len()).unwrap_or(0);
 
@@ -536,6 +573,9 @@ impl HttpClient {
         let mut stream = connect_stream(&host, port, secure, socks)
             .await
             .map_err(|_| FSError::Network)?;
+        if cancelled() {
+            return Err(FSError::Cancelled);
+        }
 
         let mut head = format!(
             "PUT {path_and_q} HTTP/1.1\r\nHost: {host_header}\r\nContent-Length: {total}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n"
@@ -553,6 +593,9 @@ impl HttpClient {
         let mut sent = 0u64;
         let mut write_failed = false;
         loop {
+            if cancelled() {
+                return Err(FSError::Cancelled);
+            }
             let n = f.read(&mut buf).map_err(|e| FSError::Local(e.to_string()))?;
             if n == 0 {
                 break;
@@ -567,6 +610,9 @@ impl HttpClient {
         }
         if !write_failed {
             let _ = stream.flush().await;
+        }
+        if cancelled() {
+            return Err(FSError::Cancelled);
         }
 
         let mut reader = BufReader::new(stream);
@@ -767,10 +813,22 @@ pub struct HttpRemoteFs {
     pub socks: Option<Socks5Config>,
     pub client: HttpClient,
     pub rt: tokio::runtime::Handle,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl HttpRemoteFs {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
 }
 
 impl RemoteFs for HttpRemoteFs {
     fn list(&mut self, path: &str, deep: bool) -> Result<Listing, FSError> {
+        if self.is_cancelled() {
+            return Err(FSError::Cancelled);
+        }
         let mut params = vec![("path", path)];
         if deep {
             params.push(("deep", "1"));
@@ -795,6 +853,9 @@ impl RemoteFs for HttpRemoteFs {
     }
 
     fn mkdir(&mut self, path: &str) -> Result<String, FSError> {
+        if self.is_cancelled() {
+            return Err(FSError::Cancelled);
+        }
         let url = fs_url(&self.origin, "mkdir", &[("path", path)]);
         let resp = self
             .rt
@@ -822,6 +883,9 @@ impl RemoteFs for HttpRemoteFs {
         exists: &str,
         on_progress: &mut dyn FnMut(u64),
     ) -> Result<String, FSError> {
+        if self.is_cancelled() {
+            return Err(FSError::Cancelled);
+        }
         let url = fs_url(
             &self.origin,
             "file",
@@ -832,6 +896,7 @@ impl RemoteFs for HttpRemoteFs {
             Some(&self.token),
             self.socks.as_ref(),
             local_file,
+            self.cancel.as_deref(),
             |n| on_progress(n),
         ))?;
         if resp.status == 200 || resp.status == 201 {
@@ -855,6 +920,12 @@ impl RemoteFs for HttpRemoteFs {
         resume_etag: Option<&str>,
         on_progress: &mut dyn FnMut(u64, u64),
     ) -> DownloadOutcome {
+        if self.is_cancelled() {
+            return DownloadOutcome {
+                result: Err(FSError::Cancelled),
+                etag: None,
+            };
+        }
         let url = fs_url(&self.origin, "file", &[("path", remote_path)]);
         let (result, etag) = self.rt.block_on(self.client.download_to_file(
             &url,
@@ -862,6 +933,7 @@ impl RemoteFs for HttpRemoteFs {
             self.socks.as_ref(),
             resume_etag,
             local_dest,
+            self.cancel.as_deref(),
             |done, total| on_progress(done, total),
         ));
         DownloadOutcome { result, etag }

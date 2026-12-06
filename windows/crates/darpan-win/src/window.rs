@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -91,7 +92,11 @@ enum AppWakeMsg {
 }
 
 enum SessionCmd {
-    Connect { password: Option<String>, saved_key: Option<SavedKey> },
+    Connect {
+        password: Option<String>,
+        saved_key: Option<SavedKey>,
+        socks: Option<Socks5Config>,
+    },
     Disconnect,
     SendText(String),
     SetVideoActive(bool),
@@ -729,6 +734,7 @@ struct ViewerController {
     hwnd: HWND,
     origin: String,
     host_short_name: String,
+    session_state: State,
     remember_key: bool,
     stream_w: u32,
     stream_h: u32,
@@ -762,19 +768,45 @@ fn open_viewer_window(
     saved_key: Option<SavedKey>,
     remember_key: bool,
 ) -> Result<(), String> {
-    // If already open for this origin, bring existing viewer window to front.
-    {
+    // If already open for this origin, bring existing viewer window to front; if its
+    // session failed or is idle, reconnect it with the newly supplied credentials.
+    let existing = {
         let a = app.borrow();
-        for v in a.viewers.values() {
-            if v.borrow().origin == addr.origin {
-                let h = v.borrow().hwnd;
-                unsafe {
-                    let _ = ShowWindow(h, SW_SHOW);
-                    let _ = SetForegroundWindow(h);
-                }
-                return Ok(());
+        let socks = if a.settings.network == NetworkMode::Tailnet {
+            a.tailnet.socks_config()
+        } else {
+            None
+        };
+        a.viewers
+            .values()
+            .find(|v| v.borrow().origin == addr.origin)
+            .cloned()
+            .map(|v| (v, socks))
+    };
+    if let Some((v, fresh_socks)) = existing {
+        let h = {
+            let mut vb = v.borrow_mut();
+            if matches!(vb.session_state, State::Failed(_) | State::Idle) {
+                vb.remember_key = remember_key;
+                vb.session_state = State::Connecting;
+                vb.overlay_state.toast = None;
+                vb.overlay_state.reconnecting_label = Some("Connecting…".to_string());
+                let _ = vb
+                    .render_tx
+                    .send(RenderCmd::UpdateOverlay(vb.overlay_state.clone()));
+                let _ = vb.session_tx.send(SessionCmd::Connect {
+                    password,
+                    saved_key,
+                    socks: fresh_socks,
+                });
             }
+            vb.hwnd
+        };
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = SetForegroundWindow(h);
         }
+        return Ok(());
     }
 
     let (hinstance, prefs, title, socks, rt_handle) = {
@@ -868,6 +900,7 @@ fn open_viewer_window(
     let origin_clone = addr.origin.clone();
     let rt_for_audio = rt_handle.clone();
     let prefs_for_session = prefs.clone();
+    let socks_for_cmd = socks.clone();
     rt_handle.spawn(async move {
         run_session_task(
             addr,
@@ -886,6 +919,7 @@ fn open_viewer_window(
     let _ = session_tx.send(SessionCmd::Connect {
         password,
         saved_key,
+        socks: socks_for_cmd,
     });
 
     let wheel = WheelAccumulator::new(prefs.scroll_speed, prefs.invert_scroll);
@@ -893,6 +927,7 @@ fn open_viewer_window(
         hwnd,
         origin: origin_clone,
         host_short_name: overlay_state.title.clone(),
+        session_state: State::Connecting,
         remember_key,
         stream_w: 1280,
         stream_h: 720,
@@ -1157,7 +1192,7 @@ fn run_render_thread(
 #[allow(clippy::too_many_arguments)]
 async fn run_session_task(
     addr: HostAddress,
-    socks: Option<Socks5Config>,
+    mut socks: Option<Socks5Config>,
     prefs: ViewerPrefs,
     epoch: Instant,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<SessionCmd>,
@@ -1178,7 +1213,7 @@ async fn run_session_task(
     let mut ws_opt: Option<tokio_tungstenite::WebSocketStream<crate::net::TransportStream>> = None;
     let mut audio_sess: Option<AudioSession> = None;
     let mut reconnect_at: Option<tokio::time::Instant> = None;
-    let mut tick_interval = tokio::time::interval(Duration::from_secs(1));
+    let mut next_tick: Option<tokio::time::Instant> = None;
     let mut stream_dims = (1280u32, 720u32);
 
     let wake_ui = || unsafe {
@@ -1191,8 +1226,22 @@ async fn run_session_task(
     };
 
     loop {
+        // Zero-idle invariant: only arm the 1 s session ticker while authenticated on a live socket.
+        if engine.is_authenticated() && ws_opt.is_some() {
+            if next_tick.is_none() {
+                next_tick = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+            }
+        } else {
+            next_tick = None;
+        }
         let reconn_sleep = async {
             match reconnect_at {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let tick_sleep = async {
+            match next_tick {
                 Some(t) => tokio::time::sleep_until(t).await,
                 None => std::future::pending::<()>().await,
             }
@@ -1202,7 +1251,8 @@ async fn run_session_task(
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
                 match cmd {
-                    SessionCmd::Connect { password, saved_key } => {
+                    SessionCmd::Connect { password, saved_key, socks: new_socks } => {
+                        socks = new_socks;
                         Some(engine.connect(password, saved_key))
                     }
                     SessionCmd::Disconnect => {
@@ -1261,7 +1311,8 @@ async fn run_session_task(
                 reconnect_at = None;
                 Some(engine.on_reconnect_timer())
             }
-            _ = tick_interval.tick() => {
+            _ = tick_sleep => {
+                next_tick = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                 let t = now_ms();
                 let acts = engine.tick(t);
                 if engine.is_authenticated() {
@@ -1523,6 +1574,7 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
         for ev in events {
             match ev {
                 ViewerUiEvent::StateChanged(st) => {
+                    v.session_state = st.clone();
                     match &st {
                         State::Connected => {
                             v.overlay_state.connected = true;
@@ -1699,6 +1751,7 @@ fn spawn_drop_upload(
             socks,
             client,
             rt,
+            cancel: None,
         };
         let mut xfers = Transfers::new();
         xfers.enqueue_send(&batch, &access.inbox);
@@ -2366,6 +2419,7 @@ struct FilesController {
     worker_tx: mpsc::Sender<FilesWorkerEvent>,
     worker_rx: mpsc::Receiver<FilesWorkerEvent>,
     pending_conflict: Option<(u64, mpsc::Sender<Conflict>)>,
+    cancel_flags: HashMap<u64, Arc<AtomicBool>>,
     next_transfer_id: u64,
 }
 
@@ -2442,6 +2496,7 @@ fn open_files_window(
         worker_tx,
         worker_rx,
         pending_conflict: None,
+        cancel_flags: HashMap::new(),
         next_transfer_id: 1,
     }));
 
@@ -2576,6 +2631,7 @@ fn refresh_remote_files(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
             socks,
             client,
             rt,
+            cancel: None,
         };
         if let Ok(listing) = rfs.list(&path, false) {
             let _ = worker_tx.send(FilesWorkerEvent::RemoteListed(listing));
@@ -2623,7 +2679,16 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
             }
             FilesWorkerEvent::Snapshot(items) => {
                 let mut c = ctrl_rc.borrow_mut();
-                for it in items {
+                for mut it in items {
+                    if it.state.is_finished() {
+                        c.cancel_flags.remove(&it.id);
+                    } else if c
+                        .cancel_flags
+                        .get(&it.id)
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
+                        it.state = TransferState::Cancelled;
+                    }
                     if let Some(existing) = c.transfer_items.iter_mut().find(|x| x.id == it.id) {
                         *existing = it;
                     } else {
@@ -2732,6 +2797,7 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                             socks,
                             client,
                             rt,
+                            cancel: None,
                         };
                         let _ = rfs.mkdir(&mkdir_path);
                         if let Ok(listing) = rfs.list(&list_path, false) {
@@ -2784,7 +2850,22 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                     _ => None,
                 };
 
-                let (origin, token, socks, client, rt, entries_snap, remote_folder, worker_tx, id_offset) = {
+                enum QueuedJob {
+                    Upload {
+                        id: u64,
+                        path: PathBuf,
+                        name: String,
+                        is_folder: bool,
+                        cancel: Arc<AtomicBool>,
+                    },
+                    Download {
+                        id: u64,
+                        entry: FileEntry,
+                        cancel: Arc<AtomicBool>,
+                    },
+                }
+
+                let (origin, token, socks, client, rt, remote_folder, worker_tx, jobs) = {
                     let mut c = ctrl_rc.borrow_mut();
                     let a = app.borrow();
                     let socks = if a.settings.network == NetworkMode::Tailnet {
@@ -2792,20 +2873,88 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                     } else {
                         None
                     };
-                    let off = c.next_transfer_id;
-                    c.next_transfer_id += (items.len() as u64).max(1);
+                    let mut jobs = Vec::new();
+                    if dir == "upload" {
+                        for raw_path in &items {
+                            let path = PathBuf::from(raw_path);
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            let is_folder = std::fs::metadata(&path)
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false);
+                            let tid = c.next_transfer_id;
+                            c.next_transfer_id += 1;
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            c.cancel_flags.insert(tid, Arc::clone(&cancel));
+                            c.transfer_items.push(darpan_core::files::TransferItem {
+                                id: tid,
+                                name: name.clone(),
+                                direction: Direction::Send,
+                                state: TransferState::Waiting,
+                                total: 0,
+                                sent: 0,
+                                is_folder,
+                                destination: None,
+                            });
+                            jobs.push(QueuedJob::Upload {
+                                id: tid,
+                                path,
+                                name,
+                                is_folder,
+                                cancel,
+                            });
+                        }
+                    } else {
+                        for full in &items {
+                            let fname = full.rsplit('/').next().unwrap_or(full);
+                            let Some(entry) = c.remote_entries.iter().find(|e| e.name == fname).cloned() else {
+                                continue;
+                            };
+                            if entry.kind == FileKind::Other
+                                || !darpan_core::files::FileNames::is_safe_relative(&entry.name, false)
+                            {
+                                continue;
+                            }
+                            let tid = c.next_transfer_id;
+                            c.next_transfer_id += 1;
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            c.cancel_flags.insert(tid, Arc::clone(&cancel));
+                            c.transfer_items.push(darpan_core::files::TransferItem {
+                                id: tid,
+                                name: entry.name.clone(),
+                                direction: Direction::Receive,
+                                state: TransferState::Waiting,
+                                total: 0,
+                                sent: 0,
+                                is_folder: entry.is_directory(),
+                                destination: None,
+                            });
+                            jobs.push(QueuedJob::Download {
+                                id: tid,
+                                entry,
+                                cancel,
+                            });
+                        }
+                    }
+                    push_files_state(&c);
                     (
                         c.origin.clone(),
                         c.access.token.clone(),
                         socks,
                         a.http.clone(),
                         a.rt.handle().clone(),
-                        c.remote_entries.clone(),
                         c.remote_path.clone(),
                         c.worker_tx.clone(),
-                        off,
+                        jobs,
                     )
                 };
+
+                if jobs.is_empty() {
+                    continue;
+                }
 
                 let hwnd_raw = hwnd.0 as isize;
                 std::thread::spawn(move || {
@@ -2823,82 +2972,106 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                         socks,
                         client,
                         rt,
+                        cancel: None,
                     };
-                    let mut q = Transfers::new();
-                    if dir == "upload" {
-                        let paths: Vec<PathBuf> = items.iter().map(PathBuf::from).collect();
-                        q.enqueue_send(&paths, &dest_dir);
-                    } else {
-                        let selected: Vec<FileEntry> = items
-                            .iter()
-                            .filter_map(|full| {
-                                let fname = full.rsplit('/').next().unwrap_or(full);
-                                entries_snap.iter().find(|e| e.name == fname).cloned()
-                            })
-                            .collect();
-                        q.enqueue_receive(&selected, &remote_folder, Path::new(&dest_dir));
-                    }
-                    let remap = |items: &[darpan_core::files::TransferItem]| {
-                        items
-                            .iter()
-                            .map(|it| {
-                                let mut c = it.clone();
-                                c.id += id_offset;
-                                c
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    let remapped_items = remap(q.items());
-                    // Capture exact (name, remapped_id) pairs in FIFO run_all order so AskConflict
-                    // always reports the exact transferId of the conflicting item.
-                    let item_ids: Vec<(String, u64)> = remapped_items
-                        .iter()
-                        .map(|it| (it.name.clone(), it.id))
-                        .collect();
-                    let _ = worker_tx.send(FilesWorkerEvent::Snapshot(remapped_items));
-                    wake();
-
                     let dest_base = dest_dir.clone();
-                    let mut scan_pos = 0usize;
-                    q.run_all(&mut rfs, |name, _is_folder| {
-                        if let Some(preset) = default_conflict {
-                            return (preset, false);
-                        }
-                        let matched_id = item_ids[scan_pos..]
-                            .iter()
-                            .position(|(n, _)| n == name)
-                            .map(|rel| {
-                                let idx = scan_pos + rel;
-                                scan_pos = idx + 1;
-                                item_ids[idx].1
-                            })
-                            .or_else(|| {
-                                item_ids
-                                    .iter()
-                                    .find(|(n, _)| n == name)
-                                    .map(|(_, id)| *id)
-                            })
-                            .unwrap_or(id_offset + 1);
-                        let (tx, rx) = mpsc::channel();
-                        let dest_path = if dest_base.ends_with('/') || dest_base.ends_with('\\') {
-                            format!("{dest_base}{name}")
-                        } else if dir == "upload" {
-                            format!("{dest_base}/{name}")
-                        } else {
-                            format!("{dest_base}\\{name}")
+                    for job in jobs {
+                        let (tid, name, direction, is_folder, cancel) = match &job {
+                            QueuedJob::Upload {
+                                id,
+                                name,
+                                is_folder,
+                                cancel,
+                                ..
+                            } => (*id, name.clone(), Direction::Send, *is_folder, Arc::clone(cancel)),
+                            QueuedJob::Download { id, entry, cancel } => (
+                                *id,
+                                entry.name.clone(),
+                                Direction::Receive,
+                                entry.is_directory(),
+                                Arc::clone(cancel),
+                            ),
                         };
-                        let _ = worker_tx.send(FilesWorkerEvent::AskConflict {
-                            transfer_id: matched_id,
-                            name: name.to_string(),
-                            dest_path,
-                            reply: tx,
-                        });
-                        wake();
-                        let ans = rx.recv().unwrap_or(Conflict::Skip);
-                        (ans, false)
-                    });
 
-                    let _ = worker_tx.send(FilesWorkerEvent::Snapshot(remap(q.items())));
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = worker_tx.send(FilesWorkerEvent::Snapshot(vec![
+                                darpan_core::files::TransferItem {
+                                    id: tid,
+                                    name,
+                                    direction,
+                                    state: TransferState::Cancelled,
+                                    total: 0,
+                                    sent: 0,
+                                    is_folder,
+                                    destination: None,
+                                },
+                            ]));
+                            wake();
+                            continue;
+                        }
+
+                        rfs.cancel = Some(Arc::clone(&cancel));
+                        let _ = worker_tx.send(FilesWorkerEvent::Snapshot(vec![
+                            darpan_core::files::TransferItem {
+                                id: tid,
+                                name: name.clone(),
+                                direction,
+                                state: TransferState::Running,
+                                total: 0,
+                                sent: 0,
+                                is_folder,
+                                destination: None,
+                            },
+                        ]));
+                        wake();
+
+                        let mut q = Transfers::new();
+                        match job {
+                            QueuedJob::Upload { path, .. } => {
+                                q.enqueue_send(&[path], &dest_dir);
+                            }
+                            QueuedJob::Download { entry, .. } => {
+                                q.enqueue_receive(&[entry], &remote_folder, Path::new(&dest_dir));
+                            }
+                        }
+
+                        let cancel_in_ask = Arc::clone(&cancel);
+                        q.run_all(&mut rfs, |conflict_name, _is_folder| {
+                            if cancel_in_ask.load(Ordering::Relaxed) {
+                                return (Conflict::Skip, false);
+                            }
+                            if let Some(preset) = default_conflict {
+                                return (preset, false);
+                            }
+                            let (tx, rx) = mpsc::channel();
+                            let dest_path = if dest_base.ends_with('/') || dest_base.ends_with('\\') {
+                                format!("{dest_base}{conflict_name}")
+                            } else if dir == "upload" {
+                                format!("{dest_base}/{conflict_name}")
+                            } else {
+                                format!("{dest_base}\\{conflict_name}")
+                            };
+                            let _ = worker_tx.send(FilesWorkerEvent::AskConflict {
+                                transfer_id: tid,
+                                name: conflict_name.to_string(),
+                                dest_path,
+                                reply: tx,
+                            });
+                            wake();
+                            let ans = rx.recv().unwrap_or(Conflict::Skip);
+                            (ans, false)
+                        });
+
+                        if let Some(mut it) = q.items().first().cloned() {
+                            it.id = tid;
+                            if cancel.load(Ordering::Relaxed) && it.state != TransferState::Done {
+                                it.state = TransferState::Cancelled;
+                            }
+                            let _ = worker_tx.send(FilesWorkerEvent::Snapshot(vec![it]));
+                            wake();
+                        }
+                    }
+
                     let _ = worker_tx.send(FilesWorkerEvent::Done);
                     wake();
                 });
@@ -2906,6 +3079,14 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
             "cancel_transfer" => {
                 if let Some(id) = v.get("id").and_then(Value::as_u64) {
                     let mut c = ctrl_rc.borrow_mut();
+                    if let Some(flag) = c.cancel_flags.get(&id) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    if c.pending_conflict.as_ref().is_some_and(|(cid, _)| *cid == id) {
+                        if let Some((_, tx)) = c.pending_conflict.take() {
+                            let _ = tx.send(Conflict::Skip);
+                        }
+                    }
                     if let Some(it) = c.transfer_items.iter_mut().find(|i| i.id == id) {
                         if !it.state.is_finished() {
                             it.state = TransferState::Cancelled;
@@ -2974,7 +3155,15 @@ unsafe extern "system" fn files_wnd_proc(
                 if let Some(app) = cell.borrow().as_ref() {
                     let mut a = app.borrow_mut();
                     if let Some(ctrl) = a.files_windows.remove(&(hwnd.0 as isize)) {
-                        if let Some(wv) = ctrl.borrow_mut().wv.take() {
+                        let mut c = ctrl.borrow_mut();
+                        for flag in c.cancel_flags.values() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        c.cancel_flags.clear();
+                        if let Some((_, tx)) = c.pending_conflict.take() {
+                            let _ = tx.send(Conflict::Skip);
+                        }
+                        if let Some(wv) = c.wv.take() {
                             wv.close();
                         }
                     }

@@ -456,6 +456,7 @@ fn run_files_roundtrip(
         socks: None,
         client: HttpClient::new(),
         rt,
+        cancel: None,
     };
     let listing = rfs.list(&access.home, false).map_err(|e| e.message())?;
     let remote_dir = format!("{}/e2e-{}", listing.path.trim_end_matches('/'), std::process::id());

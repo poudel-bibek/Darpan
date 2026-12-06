@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-    RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
+    RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT, RIM_TYPEKEYBOARD,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -80,14 +80,19 @@ pub fn handle_raw_input(
             hdr_size,
         )
     };
-    if read == u32::MAX || (read as usize) < std::mem::size_of::<RAWINPUT>() {
+    if read == u32::MAX || (read as usize) < std::mem::size_of::<RAWINPUTHEADER>() {
         return Vec::new();
     }
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-    if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+    let header = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<RAWINPUTHEADER>()) };
+    if header.dwType != RIM_TYPEKEYBOARD.0 {
         return Vec::new();
     }
-    let kb = unsafe { raw.data.keyboard };
+    let kb_offset = std::mem::offset_of!(RAWINPUT, data);
+    let kb_end = kb_offset + std::mem::size_of::<RAWKEYBOARD>();
+    if (read as usize) < kb_end {
+        return Vec::new();
+    }
+    let kb = unsafe { ptr::read_unaligned(buf.as_ptr().add(kb_offset).cast::<RAWKEYBOARD>()) };
     let flags = kb.Flags as u32;
     let input = RawKeyInput {
         scancode: kb.MakeCode,
