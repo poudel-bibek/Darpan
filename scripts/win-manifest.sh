@@ -9,8 +9,8 @@
 # Usage:
 #   scripts/win-manifest.sh <installer> <version> <build> <out-dir> [edition] [arch] [min-windows]
 # Examples:
-#   scripts/win-manifest.sh dist/Darpan-Setup-x64.exe 2.0.0 12 dist full x64
-#   scripts/win-manifest.sh dist/Darpan-Host-Setup-arm64.exe 2.0.0 12 dist host arm64
+#   scripts/win-manifest.sh dist/Darpan-Windows-Full-x64.exe 2.1.0 13 dist
+#   scripts/win-manifest.sh dist/Darpan-Windows-Host-arm64.exe 2.1.0 13 dist host arm64
 set -euo pipefail
 if [[ $# -lt 4 || $# -gt 7 ]]; then
     echo "usage: $0 <installer> <version> <build> <out-dir> [edition:full|host] [arch:x64|arm64] [min-windows]" >&2
@@ -39,9 +39,16 @@ if [[ -n $arg5 ]]; then
     fi
 fi
 
-# Infer edition/arch from standard asset filename when omitted
+# Infer edition/arch from standard asset filename when omitted (supports intuitive v2.1+ and legacy v2.0 names)
 if [[ -z $edition ]]; then
-    if [[ $filename == Darpan-Host-* ]]; then edition="host"; else edition="full"; fi
+    if [[ $filename == Darpan-Windows-Host-* || $filename == Darpan-Host-* ]]; then
+        edition="host"
+    elif [[ $filename == Darpan-Windows-Full-* || $filename == Darpan-Setup-* || $filename == Darpan-win-* ]]; then
+        edition="full"
+    else
+        echo "can't infer edition from '$filename' (pass full or host)" >&2
+        exit 1
+    fi
 fi
 if [[ -z $arch ]]; then
     case "$filename" in
@@ -53,15 +60,15 @@ fi
 
 [[ $edition == "full" || $edition == "host" ]] || { echo "edition must be 'full' or 'host'" >&2; exit 1; }
 [[ $arch == "x64" || $arch == "arm64" ]] || { echo "arch must be 'x64' or 'arm64'" >&2; exit 1; }
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $build =~ ^[0-9]+$ ]] || { echo "version like 2.0.0, build a number" >&2; exit 1; }
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $build =~ ^[0-9]+$ ]] || { echo "version like 2.1.0, build a number" >&2; exit 1; }
 [[ $min_windows =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "min_windows like 10.0.19041" >&2; exit 1; }
 
 # Cross-check that filename matches edition and arch (prevents mis-publishing cross-edition/arch manifests)
 if [[ $edition == "host" ]]; then
-    expected_re="^Darpan-Host-(Setup|win)-${arch}\\.(exe|zip)$"
+    expected_re="^Darpan-(Windows-Host|Host-(Setup|win))-${arch}\\.(exe|zip)$"
     manifest_name="darpan-host-win-${arch}.json"
 else
-    expected_re="^Darpan-(Setup|win)-${arch}\\.(exe|zip)$"
+    expected_re="^Darpan-(Windows-Full|Setup|win)-${arch}\\.(exe|zip)$"
     manifest_name="darpan-win-${arch}.json"
 fi
 if [[ ! $filename =~ $expected_re ]]; then

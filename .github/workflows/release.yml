@@ -1,10 +1,10 @@
-# Release build pipeline for Darpan: builds Linux, macOS, and split Windows (Full App + Host Only)
-# artifacts on real runners and uploads them into a DRAFT GitHub Release.
+# Release build pipeline for Darpan: builds Full App & Host Only artifacts for macOS, Windows
+# (x64 & arm64), and Linux (amd64) on real runners and uploads them into a DRAFT GitHub Release.
 #
 # Draft-first continuity guarantee:
 #   This workflow NEVER publishes directly (draft: true), so releases/latest/download/ does not
 #   move until scripts/sign-release.sh attaches the GPG-signed Linux APT index (Packages, InRelease)
-#   and Ed25519-signed Mac/Windows update manifests and flips draft=false atomically.
+#   and Ed25519-signed macOS/Windows update manifests and flips draft=false atomically.
 name: Release (Draft)
 
 on:
@@ -14,14 +14,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and draft (e.g. v2.0.0)'
+        description: 'Release tag to build and draft (e.g. v2.1.0)'
         required: true
-        default: 'v2.0.0'
+        default: 'v2.1.0'
         type: string
       build_number:
         description: 'Monotonic integer build number for update manifests'
         required: false
-        default: '12'
+        default: '13'
         type: string
       allow_version_mismatch:
         description: 'Allow dry-run dispatch when source versions differ from tag (never used for tag pushes)'
@@ -70,7 +70,7 @@ jobs:
             ALLOW_MISMATCH="false"
           fi
           if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::Release tag must look like v2.0.0 (got: $TAG)"
+            echo "::error::Release tag must look like v2.1.0 (got: $TAG)"
             exit 1
           fi
           VERSION="${BASH_REMATCH[1]}"
@@ -110,19 +110,24 @@ jobs:
           fi
           if [ -z "$BUILD" ]; then
             BUILD=$(sed -n 's/^BUILD=\([0-9][0-9]*\)$/\1/p' mac/build.sh | head -1)
-            BUILD="${BUILD:-12}"
+            BUILD="${BUILD:-13}"
           fi
           if [[ ! "$BUILD" =~ ^[0-9]+$ ]]; then
             echo "::error::build_number must be an integer (got: $BUILD)"
             exit 1
           fi
 
-          # Guard against shipping a DMG/deb whose embedded version/build lags the signed update manifest.
+          # Guard against shipping binaries whose embedded version/build lags the signed update manifests.
           MAC_VER=$(sed -n 's/.*static let string = "\(.*\)"/\1/p' mac/Sources/DarpanCore/Auth.swift | head -1)
           MAC_BUILD=$(sed -n 's/^BUILD=\([0-9][0-9]*\)$/\1/p' mac/build.sh | head -1)
           LINUX_VER=$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' linux/darpan/config.py | head -1)
-          if [ "$MAC_VER" != "$VERSION" ] || [ "$MAC_BUILD" != "$BUILD" ] || [ "$LINUX_VER" != "$VERSION" ]; then
-            msg="Embedded source metadata (mac=${MAC_VER:-?}/${MAC_BUILD:-?}, linux=${LINUX_VER:-?}) does not match release ${VERSION}/${BUILD}"
+          WIN_VER=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' windows/Cargo.toml | head -1)
+          WIN_HOST_VER=$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' windows/crates/darpan-host/Cargo.toml | head -1)
+          WIN_BUILD=$(sed -n '/pub fn current_build/,/}/s/.*\.unwrap_or(\([0-9][0-9]*\))/\1/p' windows/crates/darpan-win/src/updater.rs | head -1)
+          if [ "$MAC_VER" != "$VERSION" ] || [ "$MAC_BUILD" != "$BUILD" ] || \
+             [ "$LINUX_VER" != "$VERSION" ] || [ "$WIN_VER" != "$VERSION" ] || \
+             [ "$WIN_HOST_VER" != "$VERSION" ] || [ "$WIN_BUILD" != "$BUILD" ]; then
+            msg="Embedded source metadata (mac=${MAC_VER:-?}/${MAC_BUILD:-?}, linux=${LINUX_VER:-?}, win=${WIN_VER:-?}/${WIN_HOST_VER:-?}/${WIN_BUILD:-?}) does not match release ${VERSION}/${BUILD}"
             if [ "$ALLOW_MISMATCH" = "true" ]; then
               echo "::warning::$msg (continuing because allow_version_mismatch=true)"
             else
@@ -138,7 +143,7 @@ jobs:
         run: bash scripts/check-private-data.sh
 
   linux-release:
-    name: Linux host (.deb)
+    name: Linux Full + Host (.deb)
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -154,44 +159,74 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             make gcc curl ca-certificates dpkg-dev \
-            libx11-6 libxext6 libxdamage1 libxfixes3
+            libx11-6 libxext6 libxdamage1 libxfixes3 \
+            gstreamer1.0-libav
 
-      - name: Build Debian package
+      - name: Build Full App and Host Only Debian packages
         env:
           DARPAN_REPO: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          ALLOW_MISMATCH: ${{ needs.prepare.outputs.allow_version_mismatch }}
         run: |
-          bash linux/packaging/build-deb.sh
+          bash linux/packaging/build-deb.sh --edition all
           mkdir -p dist/linux-release
-          shopt -s nullglob
-          built=(dist/darpan_*_amd64.deb)
-          if [ ${#built[@]} -ne 1 ] || [ ! -f "${built[0]}" ]; then
-            echo "::error::Expected exactly one dist/darpan_*_amd64.deb (found ${#built[@]})"
+
+          full_apt="dist/darpan_amd64.deb"
+          host_apt="dist/darpan-host_amd64.deb"
+          [ -f "$full_apt" ] || [ ! -f "dist/darpan_${RELEASE_VERSION}_amd64.deb" ] || cp "dist/darpan_${RELEASE_VERSION}_amd64.deb" "$full_apt"
+          [ -f "$host_apt" ] || [ ! -f "dist/darpan-host_${RELEASE_VERSION}_amd64.deb" ] || cp "dist/darpan-host_${RELEASE_VERSION}_amd64.deb" "$host_apt"
+
+          for f in "$full_apt" "$host_apt"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing expected Debian package: $f"
+              exit 1
+            fi
+          done
+
+          full_pkg=$(dpkg-deb -f "$full_apt" Package)
+          host_pkg=$(dpkg-deb -f "$host_apt" Package)
+          full_ver=$(dpkg-deb -f "$full_apt" Version)
+          host_ver=$(dpkg-deb -f "$host_apt" Version)
+          if [ "$full_pkg" != "darpan" ] || [ "$host_pkg" != "darpan-host" ]; then
+            echo "::error::Unexpected package names: full=$full_pkg host=$host_pkg"
             exit 1
           fi
-          deb_ver=$(dpkg-deb -f "${built[0]}" Version)
-          if [ "$deb_ver" != "$RELEASE_VERSION" ]; then
-            echo "::warning::Package version ($deb_ver) differs from release version ($RELEASE_VERSION)"
+          if [ "$ALLOW_MISMATCH" != "true" ] && { [ "$full_ver" != "$RELEASE_VERSION" ] || [ "$host_ver" != "$RELEASE_VERSION" ]; }; then
+            echo "::error::Debian package versions (darpan=$full_ver, darpan-host=$host_ver) do not match release $RELEASE_VERSION"
+            exit 1
           fi
-          cp "${built[0]}" dist/linux-release/darpan_amd64.deb
-          cp "${built[0]}" "dist/linux-release/darpan_${RELEASE_VERSION}_amd64.deb"
+
+          cp "$full_apt" dist/linux-release/darpan_amd64.deb
+          cp "$host_apt" dist/linux-release/darpan-host_amd64.deb
+          if [ -f dist/Darpan-Linux-Full-amd64.deb ]; then
+            cp dist/Darpan-Linux-Full-amd64.deb dist/linux-release/Darpan-Linux-Full-amd64.deb
+          else
+            cp "$full_apt" dist/linux-release/Darpan-Linux-Full-amd64.deb
+          fi
+          if [ -f dist/Darpan-Linux-Host-amd64.deb ]; then
+            cp dist/Darpan-Linux-Host-amd64.deb dist/linux-release/Darpan-Linux-Host-amd64.deb
+          else
+            cp "$host_apt" dist/linux-release/Darpan-Linux-Host-amd64.deb
+          fi
           ls -lh dist/linux-release/
 
-      - name: Upload Linux release artifact
+      - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-release
           path: |
+            dist/linux-release/Darpan-Linux-Full-amd64.deb
+            dist/linux-release/Darpan-Linux-Host-amd64.deb
             dist/linux-release/darpan_amd64.deb
-            dist/linux-release/darpan_${{ needs.prepare.outputs.version }}_amd64.deb
+            dist/linux-release/darpan-host_amd64.deb
           if-no-files-found: error
           retention-days: 14
 
   mac-release:
-    name: macOS universal app (.dmg)
+    name: macOS Full + Host (.dmg)
     needs: prepare
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -209,7 +244,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: mac/.build/libtailscale
-          key: libtailscale-${{ runner.os }}-${{ hashFiles('mac/tailscale/build-libtailscale.sh') }}
+          key: libtailscale-${{ runner.os }}-${{ hashFiles('mac/tailscale/build-libtailscale.sh', 'mac/tailscale/*.go') }}
 
       - name: Import optional macOS signing certificate into temporary keychain
         env:
@@ -217,7 +252,7 @@ jobs:
           P12_PASS: ${{ secrets.MAC_SIGNING_CERT_PASSWORD }}
         run: |
           if [ -z "$P12_B64" ]; then
-            echo "::notice::MAC_SIGNING_CERT_P12 secret not set; mac/build.sh will sign ad hoc. Verify Updater.signatureMatches() compatibility before publishing."
+            echo "::notice::MAC_SIGNING_CERT_P12 secret not set; mac/build.sh will sign ad hoc."
             exit 0
           fi
           if [ -z "$P12_PASS" ]; then
@@ -243,7 +278,7 @@ jobs:
           security list-keychains -d user -s "${keychains[@]}"
           security find-identity -v -p codesigning "$KC"
 
-      - name: Build universal Darpan.dmg
+      - name: Build universal Full App and Host Only macOS disk images
         env:
           DARPAN_REPO: ${{ github.repository }}
           DARPAN_SIGN_ID: ${{ secrets.MAC_SIGNING_IDENTITY }}
@@ -251,16 +286,29 @@ jobs:
           RELEASE_BUILD: ${{ needs.prepare.outputs.build_number }}
           ALLOW_MISMATCH: ${{ needs.prepare.outputs.allow_version_mismatch }}
         run: |
-          bash mac/build.sh
-          test -f dist/Darpan.dmg
-          plist_ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Darpan.app/Contents/Info.plist)
-          plist_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Darpan.app/Contents/Info.plist)
-          echo "Built Darpan.app CFBundleShortVersionString=$plist_ver CFBundleVersion=$plist_build"
-          if [ "$ALLOW_MISMATCH" != "true" ] && { [ "$plist_ver" != "$RELEASE_VERSION" ] || [ "$plist_build" != "$RELEASE_BUILD" ]; }; then
-            echo "::error::Darpan.app Info.plist ($plist_ver / $plist_build) does not match release ($RELEASE_VERSION / $RELEASE_BUILD)"
-            exit 1
+          bash mac/build.sh --edition all
+          test -f dist/Darpan-macOS-Full.dmg
+          test -f dist/Darpan-macOS-Host.dmg
+          # Retain Darpan.dmg compatibility copy for 1.4.x–2.0.0 updaters.
+          if [ ! -f dist/Darpan.dmg ]; then
+            cp dist/Darpan-macOS-Full.dmg dist/Darpan.dmg
           fi
-          ls -lh dist/Darpan.dmg
+
+          for app in "dist/Darpan.app" "dist/Darpan Host.app"; do
+            plist="$app/Contents/Info.plist"
+            if [ ! -f "$plist" ]; then
+              echo "::error::Missing Info.plist: $plist"
+              exit 1
+            fi
+            plist_ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+            plist_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")
+            echo "Built $(basename "$app") CFBundleShortVersionString=$plist_ver CFBundleVersion=$plist_build"
+            if [ "$ALLOW_MISMATCH" != "true" ] && { [ "$plist_ver" != "$RELEASE_VERSION" ] || [ "$plist_build" != "$RELEASE_BUILD" ]; }; then
+              echo "::error::$(basename "$app") Info.plist ($plist_ver / $plist_build) does not match release ($RELEASE_VERSION / $RELEASE_BUILD)"
+              exit 1
+            fi
+          done
+          ls -lh dist/Darpan-macOS-Full.dmg dist/Darpan-macOS-Host.dmg dist/Darpan.dmg
 
       - name: Clean up temporary macOS signing keychain
         if: always()
@@ -271,11 +319,14 @@ jobs:
           fi
           rm -f "$RUNNER_TEMP/darpan-signing.p12"
 
-      - name: Upload macOS release artifact
+      - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: mac-release
-          path: dist/Darpan.dmg
+          path: |
+            dist/Darpan-macOS-Full.dmg
+            dist/Darpan-macOS-Host.dmg
+            dist/Darpan.dmg
           if-no-files-found: error
           retention-days: 14
 
@@ -382,10 +433,10 @@ jobs:
         run: |
           pwsh -NoProfile -File windows/build.ps1 -Edition all -Arch $env:BUILD_ARCH -Version $env:BUILD_VERSION
           $Expected = @(
-            "dist/Darpan-Setup-$($env:BUILD_ARCH).exe",
-            "dist/Darpan-win-$($env:BUILD_ARCH).zip",
-            "dist/Darpan-Host-Setup-$($env:BUILD_ARCH).exe",
-            "dist/Darpan-Host-win-$($env:BUILD_ARCH).zip"
+            "dist/Darpan-Windows-Full-$($env:BUILD_ARCH).exe",
+            "dist/Darpan-Windows-Full-$($env:BUILD_ARCH).zip",
+            "dist/Darpan-Windows-Host-$($env:BUILD_ARCH).exe",
+            "dist/Darpan-Windows-Host-$($env:BUILD_ARCH).zip"
           )
           foreach ($Path in $Expected) {
             if (-not (Test-Path $Path)) { throw "Missing expected Windows release artifact: $Path" }
@@ -397,10 +448,10 @@ jobs:
         with:
           name: windows-release-${{ matrix.arch }}
           path: |
-            dist/Darpan-Setup-${{ matrix.arch }}.exe
-            dist/Darpan-win-${{ matrix.arch }}.zip
-            dist/Darpan-Host-Setup-${{ matrix.arch }}.exe
-            dist/Darpan-Host-win-${{ matrix.arch }}.zip
+            dist/Darpan-Windows-Full-${{ matrix.arch }}.exe
+            dist/Darpan-Windows-Full-${{ matrix.arch }}.zip
+            dist/Darpan-Windows-Host-${{ matrix.arch }}.exe
+            dist/Darpan-Windows-Host-${{ matrix.arch }}.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -438,23 +489,20 @@ jobs:
           cat > release-notes.md <<EOF
           ## Darpan ${VERSION}
 
-          ### Linux Host
-          - \`darpan_amd64.deb\` / \`darpan_${VERSION}_amd64.deb\` — Debian/Ubuntu x86_64 host daemon, CLI, GTK 4 settings window, and built-in Tailscale.
-          - Signed APT index files (\`Packages\`, \`InRelease\`) allow installed hosts to upgrade through \`apt update\`.
+          ### macOS (Apple Silicon & Intel, macOS 14+)
+          - **Full App (Connect & Share):** \`Darpan-macOS-Full.dmg\` *(universal \`Darpan.app\`; \`Darpan.dmg\` also attached for 1.4.x–2.0.0 auto-updaters)*
+          - **Host Only (Share this Mac):** \`Darpan-macOS-Host.dmg\` *(lightweight menu-bar-only \`Darpan Host.app\`)*
+          - Signed update manifests: \`darpan-mac.json{,.sig}\`, \`darpan-mac-host.json{,.sig}\`.
 
-          ### macOS App
-          - \`Darpan.dmg\` — Universal macOS app (Apple Silicon + Intel, macOS 14+).
-          - Signed update manifest: \`darpan-mac.json\` + \`darpan-mac.json.sig\`.
+          ### Windows (Windows 10/11, x64 & ARM64)
+          - **Full App (Connect & Share):** \`Darpan-Windows-Full-x64.exe\`, \`Darpan-Windows-Full-arm64.exe\` *(per-user Inno Setup installers, no UAC prompt)* and portable archives \`Darpan-Windows-Full-x64.zip\`, \`Darpan-Windows-Full-arm64.zip\`.
+          - **Host Only (Share this PC):** \`Darpan-Windows-Host-x64.exe\`, \`Darpan-Windows-Host-arm64.exe\` *(lightweight tray daemon, no WebView2 dependency)* and portable archives \`Darpan-Windows-Host-x64.zip\`, \`Darpan-Windows-Host-arm64.zip\`.
+          - Signed update manifests: \`darpan-win-x64.json{,.sig}\`, \`darpan-win-arm64.json{,.sig}\`, \`darpan-host-win-x64.json{,.sig}\`, \`darpan-host-win-arm64.json{,.sig}\`.
 
-          ### Windows — Full App (Connect & Share)
-          - \`Darpan-Setup-x64.exe\` / \`Darpan-Setup-arm64.exe\` — Per-user Inno Setup installer (no UAC prompt) with Full App, Viewer Only, and Host Only component choices.
-          - \`Darpan-win-x64.zip\` / \`Darpan-win-arm64.zip\` — Portable archives containing \`Darpan.exe\`, \`darpan-host.exe\`, and \`darpan-net.exe\`.
-          - Signed update manifests: \`darpan-win-x64.json{,.sig}\`, \`darpan-win-arm64.json{,.sig}\`.
-
-          ### Windows — Host Only (Share this PC)
-          - \`Darpan-Host-Setup-x64.exe\` / \`Darpan-Host-Setup-arm64.exe\` — Lightweight per-user host installer (no WebView2 dependency; tray daemon starts at sign-in).
-          - \`Darpan-Host-win-x64.zip\` / \`Darpan-Host-win-arm64.zip\` — Portable host archives containing \`darpan-host.exe\` and \`darpan-net.exe\`.
-          - Signed update manifests: \`darpan-host-win-x64.json{,.sig}\`, \`darpan-host-win-arm64.json{,.sig}\`.
+          ### Linux (Ubuntu / Debian, x86_64)
+          - **Full App (Connect & Share):** \`Darpan-Linux-Full-amd64.deb\` *(APT package: \`darpan_amd64.deb\`)* — native GTK 4 viewer + host daemon, CLI, and built-in Tailscale.
+          - **Host Only (Share this PC):** \`Darpan-Linux-Host-amd64.deb\` *(APT package: \`darpan-host_amd64.deb\`)* — lightweight host daemon without viewer dependencies.
+          - Signed APT index files (\`Packages\`, \`InRelease\`) index both \`darpan\` and \`darpan-host\` for \`apt update\`.
 
           ### Verification
           - \`SHA256SUMS.txt\` — SHA-256 digests for all release binaries.

@@ -7,8 +7,8 @@ and SHA256SUMS.txt).
 
 .EXAMPLE
 pwsh windows/build.ps1
-pwsh windows/build.ps1 -Arch arm64 -Edition all -Version 2.0.0
-pwsh windows/build.ps1 -Arch x64 -Edition host -Version 2.0.0
+pwsh windows/build.ps1 -Arch arm64 -Edition all -Version 2.1.0
+pwsh windows/build.ps1 -Arch x64 -Edition host -Version 2.1.0
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +16,7 @@ param(
     [string]$Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }),
     [ValidateSet('all', 'full', 'host')]
     [string]$Edition = 'all',
-    [string]$Version = '2.0.0',
+    [string]$Version = '2.1.0',
     [switch]$SkipSelfTest,
     [switch]$SkipInstaller
 )
@@ -49,7 +49,7 @@ if ($Repo -and $Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
     throw "Can't parse GitHub repository '$Repo' (set DARPAN_REPO=owner/name)"
 }
 
-# Resolve app version (defaults to 2.0.0; pass -Version '' to auto-read windows/Cargo.toml).
+# Resolve app version (defaults to 2.1.0; pass -Version '' to auto-read windows/Cargo.toml).
 if (-not $Version) {
     $CargoToml = Join-Path $WinDir 'Cargo.toml'
     if (Test-Path $CargoToml) {
@@ -57,9 +57,9 @@ if (-not $Version) {
         if ($m.Success) { $Version = $m.Groups[1].Value }
     }
 }
-if (-not $Version) { $Version = '2.0.0' }
+if (-not $Version) { $Version = '2.1.0' }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    throw "Version must look like 2.0.0 (got '$Version')"
+    throw "Version must look like 2.1.0 (got '$Version')"
 }
 
 Write-Host "==> Darpan for Windows v$Version ($Arch / edition=$Edition / $RustTarget)"
@@ -316,17 +316,17 @@ function Package-Edition {
 
 # 6) Package cleanly separated release artifacts
 if ($BuildFull) {
-    Package-Edition -Ed 'full' -StageName "Darpan-$Arch" -ZipName "Darpan-win-$Arch.zip" -SetupBase "Darpan-Setup-$Arch" -Files @($DarpanExe, $HostExe, $NetExe)
+    Package-Edition -Ed 'full' -StageName "Darpan-$Arch" -ZipName "Darpan-Windows-Full-$Arch.zip" -SetupBase "Darpan-Windows-Full-$Arch" -Files @($DarpanExe, $HostExe, $NetExe)
 }
 if ($BuildHost) {
-    Package-Edition -Ed 'host' -StageName "Darpan-Host-$Arch" -ZipName "Darpan-Host-win-$Arch.zip" -SetupBase "Darpan-Host-Setup-$Arch" -Files @($HostExe, $NetExe)
+    Package-Edition -Ed 'host' -StageName "Darpan-Host-$Arch" -ZipName "Darpan-Windows-Host-$Arch.zip" -SetupBase "Darpan-Windows-Host-$Arch" -Files @($HostExe, $NetExe)
 }
 
 Remove-Item -Recurse -Force $BinDir -ErrorAction SilentlyContinue
 
 # 7) Emit SHA256SUMS.txt over packaged Windows release artifacts in dist/
 $SumFiles = @(Get-ChildItem -Path $Dist -File | Where-Object {
-    $_.Name -match '^Darpan-(?:Host-)?(?:Setup|win)-(?:x64|arm64)\.(?:exe|zip)$'
+    $_.Name -match '^Darpan-Windows-(?:Full|Host)-(?:x64|arm64)\.(?:exe|zip)$'
 } | Sort-Object Name)
 
 if ($SumFiles.Count -gt 0) {

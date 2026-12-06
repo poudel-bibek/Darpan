@@ -80,10 +80,10 @@ pub const fn manifest_sig_filename(edition: UpdateEdition, arch: UpdateArch) -> 
 /// stay Host-only and Full installs stay Full across self-updates.
 pub const fn installer_asset(edition: UpdateEdition, arch: UpdateArch) -> &'static str {
     match (edition, arch) {
-        (UpdateEdition::Full, UpdateArch::X64) => "Darpan-Setup-x64.exe",
-        (UpdateEdition::Full, UpdateArch::Arm64) => "Darpan-Setup-arm64.exe",
-        (UpdateEdition::Host, UpdateArch::X64) => "Darpan-Host-Setup-x64.exe",
-        (UpdateEdition::Host, UpdateArch::Arm64) => "Darpan-Host-Setup-arm64.exe",
+        (UpdateEdition::Full, UpdateArch::X64) => "Darpan-Windows-Full-x64.exe",
+        (UpdateEdition::Full, UpdateArch::Arm64) => "Darpan-Windows-Full-arm64.exe",
+        (UpdateEdition::Host, UpdateArch::X64) => "Darpan-Windows-Host-x64.exe",
+        (UpdateEdition::Host, UpdateArch::Arm64) => "Darpan-Windows-Host-arm64.exe",
     }
 }
 
@@ -142,6 +142,16 @@ impl WindowsVersion {
 impl UpdateManifest {
     /// Allowed Windows release asset filenames under `https://github.com/<repo>/releases/download/.../`.
     pub const ALLOWED_ASSETS: &'static [&'static str] = &[
+        // Intuitive v2.1+ release filenames
+        "Darpan-Windows-Full-x64.exe",
+        "Darpan-Windows-Full-arm64.exe",
+        "Darpan-Windows-Full-x64.zip",
+        "Darpan-Windows-Full-arm64.zip",
+        "Darpan-Windows-Host-x64.exe",
+        "Darpan-Windows-Host-arm64.exe",
+        "Darpan-Windows-Host-x64.zip",
+        "Darpan-Windows-Host-arm64.zip",
+        // Legacy v2.0.0 filenames (retained for backward compatibility)
         "Darpan-Setup-x64.exe",
         "Darpan-Setup-arm64.exe",
         "Darpan-Setup.exe",
@@ -590,37 +600,47 @@ mod tests {
         );
         assert_eq!(
             installer_asset(UpdateEdition::Full, UpdateArch::X64),
-            "Darpan-Setup-x64.exe"
+            "Darpan-Windows-Full-x64.exe"
         );
         assert_eq!(
             installer_asset(UpdateEdition::Full, UpdateArch::Arm64),
-            "Darpan-Setup-arm64.exe"
+            "Darpan-Windows-Full-arm64.exe"
         );
         assert_eq!(
             installer_asset(UpdateEdition::Host, UpdateArch::X64),
-            "Darpan-Host-Setup-x64.exe"
+            "Darpan-Windows-Host-x64.exe"
         );
         assert_eq!(
             installer_asset(UpdateEdition::Host, UpdateArch::Arm64),
-            "Darpan-Host-Setup-arm64.exe"
+            "Darpan-Windows-Host-arm64.exe"
         );
 
-        // Verify all 4 Host-Only assets are accepted by ALLOWED_ASSETS (expected_asset = None)
-        // and that expected_asset prevents cross-edition downgrade/swap.
+        // Verify all 8 intuitive v2.1+ Windows assets AND legacy v2.0.0 assets are accepted by
+        // ALLOWED_ASSETS (expected_asset = None), and expected_asset prevents cross-edition swaps.
         let key = SigningKey::from_bytes(&[11u8; 32]);
         let pub_bytes = key.verifying_key().to_bytes();
         let repo = "someone/Darpan";
         let sha = "cd".repeat(32);
         let win10 = WindowsVersion::new(10, 0, 19045);
 
-        for host_asset in [
+        for allowed_asset in [
+            "Darpan-Windows-Full-x64.exe",
+            "Darpan-Windows-Full-arm64.exe",
+            "Darpan-Windows-Full-x64.zip",
+            "Darpan-Windows-Full-arm64.zip",
+            "Darpan-Windows-Host-x64.exe",
+            "Darpan-Windows-Host-arm64.exe",
+            "Darpan-Windows-Host-x64.zip",
+            "Darpan-Windows-Host-arm64.zip",
+            "Darpan-Setup-x64.exe",
+            "Darpan-Setup-arm64.exe",
             "Darpan-Host-Setup-x64.exe",
             "Darpan-Host-Setup-arm64.exe",
             "Darpan-Host-win-x64.zip",
             "Darpan-Host-win-arm64.zip",
         ] {
             let json = format!(
-                r#"{{"version":"2.0.0","build":"1","url":"https://github.com/{repo}/releases/download/v2.0.0/{host_asset}","sha256":"{sha}","min_windows":"10.0.19041"}}"#
+                r#"{{"version":"2.1.0","build":"13","url":"https://github.com/{repo}/releases/download/v2.1.0/{allowed_asset}","sha256":"{sha}","min_windows":"10.0.19041"}}"#
             );
             let sig = B64.encode(key.sign(json.as_bytes()).to_bytes());
             let verified = UpdateManifest::verify(
@@ -629,17 +649,18 @@ mod tests {
                 &pub_bytes,
                 repo,
                 None,
-                "1.5.0",
-                1,
+                "2.0.0",
+                12,
                 win10,
             )
-            .expect(host_asset);
-            assert_eq!(verified.version, "2.0.0");
+            .expect(allowed_asset);
+            assert_eq!(verified.version, "2.1.0");
+            assert_eq!(verified.build, 13);
         }
 
         // Cross-edition mismatch rejected when expected_asset pins Host-Only installer.
         let full_json = format!(
-            r#"{{"version":"2.0.0","build":"1","url":"https://github.com/{repo}/releases/download/v2.0.0/Darpan-Setup-x64.exe","sha256":"{sha}","min_windows":"10.0.19041"}}"#
+            r#"{{"version":"2.1.0","build":"13","url":"https://github.com/{repo}/releases/download/v2.1.0/Darpan-Windows-Full-x64.exe","sha256":"{sha}","min_windows":"10.0.19041"}}"#
         );
         let full_sig = B64.encode(key.sign(full_json.as_bytes()).to_bytes());
         assert_eq!(
@@ -649,8 +670,8 @@ mod tests {
                 &pub_bytes,
                 repo,
                 Some(installer_asset(UpdateEdition::Host, UpdateArch::X64)),
-                "1.5.0",
-                1,
+                "2.0.0",
+                12,
                 win10,
             ),
             Err(UpdateProblem::Url)
