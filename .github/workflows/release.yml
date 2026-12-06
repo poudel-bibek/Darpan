@@ -1,0 +1,438 @@
+# Release build pipeline for Darpan: builds Linux, macOS, and split Windows (Full App + Host Only)
+# artifacts on real runners and uploads them into a DRAFT GitHub Release.
+#
+# Draft-first continuity guarantee:
+#   This workflow NEVER publishes directly (draft: true), so releases/latest/download/ does not
+#   move until scripts/sign-release.sh attaches the GPG-signed Linux APT index (Packages, InRelease)
+#   and Ed25519-signed Mac/Windows update manifests and flips draft=false atomically.
+name: Release (Draft)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and draft (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
+        type: string
+      build_number:
+        description: 'Monotonic integer build number for update manifests'
+        required: false
+        default: '12'
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate release metadata & privacy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Privacy check
+        run: bash scripts/check-private-data.sh
+
+      - name: Resolve and validate release tag, version, and build number
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_BUILD: ${{ github.event.inputs.build_number }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            BUILD="$INPUT_BUILD"
+          else
+            TAG="$REF_NAME"
+            BUILD=""
+          fi
+          if [ -z "$BUILD" ]; then
+            BUILD=$(sed -n 's/^BUILD=\([0-9][0-9]*\)$/\1/p' mac/build.sh | head -1)
+            BUILD="${BUILD:-12}"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Release tag must look like v2.0.0 (got: $TAG)"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          if [[ ! "$BUILD" =~ ^[0-9]+$ ]]; then
+            echo "::error::build_number must be an integer (got: $BUILD)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=$TAG version=$VERSION build=$BUILD"
+
+  linux-release:
+    name: Linux host (.deb)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            make gcc curl ca-certificates dpkg-dev \
+            libx11-6 libxext6 libxdamage1 libxfixes3
+
+      - name: Build Debian package
+        env:
+          DARPAN_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          bash linux/packaging/build-deb.sh
+          mkdir -p dist/linux-release
+          shopt -s nullglob
+          built=(dist/darpan_*_amd64.deb)
+          if [ ${#built[@]} -ne 1 ] || [ ! -f "${built[0]}" ]; then
+            echo "::error::Expected exactly one dist/darpan_*_amd64.deb (found ${#built[@]})"
+            exit 1
+          fi
+          deb_ver=$(dpkg-deb -f "${built[0]}" Version)
+          if [ "$deb_ver" != "$RELEASE_VERSION" ]; then
+            echo "::warning::Package version ($deb_ver) differs from release version ($RELEASE_VERSION)"
+          fi
+          cp "${built[0]}" dist/linux-release/darpan_amd64.deb
+          cp "${built[0]}" "dist/linux-release/darpan_${RELEASE_VERSION}_amd64.deb"
+          ls -lh dist/linux-release/
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            dist/linux-release/darpan_amd64.deb
+            dist/linux-release/darpan_${{ needs.prepare.outputs.version }}_amd64.deb
+          if-no-files-found: error
+          retention-days: 14
+
+  mac-release:
+    name: macOS universal app (.dmg)
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # mac/tailscale/build-libtailscale.sh pins tailscale.com v1.94.1 (Go 1.25).
+      - name: Set up Go for libtailscale
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Cache libtailscale archive
+        uses: actions/cache@v4
+        with:
+          path: mac/.build/libtailscale
+          key: libtailscale-${{ runner.os }}-${{ hashFiles('mac/tailscale/build-libtailscale.sh') }}
+
+      - name: Import optional macOS signing certificate into temporary keychain
+        env:
+          P12_B64: ${{ secrets.MAC_SIGNING_CERT_P12 }}
+          P12_PASS: ${{ secrets.MAC_SIGNING_CERT_PASSWORD }}
+        run: |
+          if [ -z "$P12_B64" ]; then
+            echo "::notice::MAC_SIGNING_CERT_P12 secret not set; mac/build.sh will sign ad hoc. Verify Updater.signatureMatches() compatibility before publishing."
+            exit 0
+          fi
+          if [ -z "$P12_PASS" ]; then
+            echo "::error::MAC_SIGNING_CERT_P12 is set without MAC_SIGNING_CERT_PASSWORD"
+            exit 1
+          fi
+          KC="$RUNNER_TEMP/darpan-signing.keychain-db"
+          KC_PASS="$(openssl rand -hex 24)"
+          P12_FILE="$RUNNER_TEMP/darpan-signing.p12"
+          trap 'rm -f "$P12_FILE"' EXIT
+          umask 077
+          printf '%s' "$P12_B64" | base64 --decode > "$P12_FILE"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$P12_FILE" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC" >/dev/null
+          keychains=("$KC")
+          while IFS= read -r kc_line; do
+            kc_path=$(printf '%s' "$kc_line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')
+            [ -n "$kc_path" ] && keychains+=("$kc_path")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
+          security find-identity -v -p codesigning "$KC"
+
+      - name: Build universal Darpan.dmg
+        env:
+          DARPAN_REPO: ${{ github.repository }}
+          DARPAN_SIGN_ID: ${{ secrets.MAC_SIGNING_IDENTITY }}
+        run: |
+          bash mac/build.sh
+          test -f dist/Darpan.dmg
+          ls -lh dist/Darpan.dmg
+
+      - name: Clean up temporary macOS signing keychain
+        if: always()
+        run: |
+          KC="$RUNNER_TEMP/darpan-signing.keychain-db"
+          if [ -f "$KC" ]; then
+            security delete-keychain "$KC" || true
+          fi
+          rm -f "$RUNNER_TEMP/darpan-signing.p12"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-release
+          path: dist/Darpan.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-release:
+    name: Windows Full + Host (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            rust_target: x86_64-pc-windows-msvc
+            allow_missing_mf: '1'
+          - os: windows-11-arm
+            arch: arm64
+            rust_target: aarch64-pc-windows-msvc
+            allow_missing_mf: '0'
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            windows/target/
+          key: release-cargo-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('windows/Cargo.lock') }}
+          restore-keys: |
+            release-cargo-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: windows/tailnet/go.mod
+          cache-dependency-path: windows/tailnet/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ensure Inno Setup 6 (iscc) is available
+        shell: pwsh
+        run: |
+          $Iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+          if (-not $Iscc) {
+            foreach ($Candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $Candidate) { $Iscc = $Candidate; break }
+            }
+          }
+          if (-not $Iscc) {
+            Write-Host "==> Installing Inno Setup 6..."
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install innosetup -y --no-progress
+            }
+            foreach ($Candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $Candidate) { $Iscc = $Candidate; break }
+            }
+            if (-not $Iscc -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+              winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements
+              foreach ($Candidate in @(
+                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+              )) {
+                if (Test-Path $Candidate) { $Iscc = $Candidate; break }
+              }
+            }
+          }
+          if (-not $Iscc) { throw "ISCC.exe not found after installation" }
+          $IsccDir = Split-Path -Parent $Iscc
+          Add-Content -Path $env:GITHUB_PATH -Value $IsccDir
+          Write-Host "Using ISCC: $Iscc"
+
+      - name: Build Full App and Host Only Windows artifacts
+        shell: pwsh
+        env:
+          DARPAN_REPO: ${{ github.repository }}
+          DARPAN_ALLOW_MISSING_MF: ${{ matrix.allow_missing_mf }}
+          BUILD_ARCH: ${{ matrix.arch }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          pwsh -NoProfile -File windows/build.ps1 -Edition all -Arch $env:BUILD_ARCH -Version $env:BUILD_VERSION
+          $Expected = @(
+            "dist/Darpan-Setup-$($env:BUILD_ARCH).exe",
+            "dist/Darpan-win-$($env:BUILD_ARCH).zip",
+            "dist/Darpan-Host-Setup-$($env:BUILD_ARCH).exe",
+            "dist/Darpan-Host-win-$($env:BUILD_ARCH).zip"
+          )
+          foreach ($Path in $Expected) {
+            if (-not (Test-Path $Path)) { throw "Missing expected Windows release artifact: $Path" }
+          }
+          Get-Item $Expected | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-${{ matrix.arch }}
+          path: |
+            dist/Darpan-Setup-${{ matrix.arch }}.exe
+            dist/Darpan-win-${{ matrix.arch }}.zip
+            dist/Darpan-Host-Setup-${{ matrix.arch }}.exe
+            dist/Darpan-Host-win-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    name: Create or update Draft GitHub Release
+    needs: [prepare, linux-release, mac-release, windows-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt and draft release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build_number }}
+        run: |
+          cd release-assets
+          shopt -s nullglob
+          bins=(*.deb *.dmg *.exe *.zip)
+          if [ ${#bins[@]} -eq 0 ]; then
+            echo "::error::No release binaries downloaded"
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${bins[@]}" | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+
+          cat > release-notes.md <<EOF
+          ## Darpan ${VERSION}
+
+          ### Linux Host
+          - \`darpan_amd64.deb\` / \`darpan_${VERSION}_amd64.deb\` — Debian/Ubuntu x86_64 host daemon, CLI, GTK 4 settings window, and built-in Tailscale.
+          - Signed APT index files (\`Packages\`, \`InRelease\`) allow installed hosts to upgrade through \`apt update\`.
+
+          ### macOS App
+          - \`Darpan.dmg\` — Universal macOS app (Apple Silicon + Intel, macOS 14+).
+          - Signed update manifest: \`darpan-mac.json\` + \`darpan-mac.json.sig\`.
+
+          ### Windows — Full App (Connect & Share)
+          - \`Darpan-Setup-x64.exe\` / \`Darpan-Setup-arm64.exe\` — Per-user Inno Setup installer (no UAC prompt) with Full App, Viewer Only, and Host Only component choices.
+          - \`Darpan-win-x64.zip\` / \`Darpan-win-arm64.zip\` — Portable archives containing \`Darpan.exe\`, \`darpan-host.exe\`, and \`darpan-net.exe\`.
+          - Signed update manifests: \`darpan-win-x64.json{,.sig}\`, \`darpan-win-arm64.json{,.sig}\`.
+
+          ### Windows — Host Only (Share this PC)
+          - \`Darpan-Host-Setup-x64.exe\` / \`Darpan-Host-Setup-arm64.exe\` — Lightweight per-user host installer (no WebView2 dependency; tray daemon starts at sign-in).
+          - \`Darpan-Host-win-x64.zip\` / \`Darpan-Host-win-arm64.zip\` — Portable host archives containing \`darpan-host.exe\` and \`darpan-net.exe\`.
+          - Signed update manifests: \`darpan-host-win-x64.json{,.sig}\`, \`darpan-host-win-arm64.json{,.sig}\`.
+
+          ### Verification
+          - \`SHA256SUMS.txt\` — SHA-256 digests for all release binaries.
+          EOF
+
+          {
+            echo "### Draft Release Ready (${TAG})"
+            echo ""
+            echo "This release is kept in **draft** so \`releases/latest/download/\` does not move before signing."
+            echo "Attach GPG-signed APT metadata and Ed25519 update manifests from the release machine:"
+            echo ""
+            echo '```bash'
+            echo "bash scripts/sign-release.sh ${TAG} --build ${BUILD} --publish"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          shopt -s nullglob
+          assets=(release-assets/*)
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "::error::No release assets found in release-assets/"
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft -q .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::Release $TAG is already published; refusing to overwrite a published release."
+              exit 1
+            fi
+            gh release edit "$TAG" --repo "$GH_REPO" --draft --title "Darpan ${VERSION}" --notes-file release-notes.md
+            gh release upload "$TAG" --repo "$GH_REPO" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --repo "$GH_REPO" \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "Darpan ${VERSION}" \
+              --notes-file release-notes.md
+          fi
