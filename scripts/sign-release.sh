@@ -139,6 +139,7 @@ sign_and_verify() {
         darpan_amd64.deb
         darpan-host_amd64.deb
         Darpan-macOS-Full.dmg
+        Darpan.dmg
         Darpan-macOS-Host.dmg
         Darpan-Windows-Full-x64.exe
         Darpan-Windows-Full-arm64.exe
@@ -148,6 +149,8 @@ sign_and_verify() {
     for f in "${required[@]}"; do
         [[ -f "$dl/$f" ]] || { echo "missing required release binary: $f" >&2; exit 1; }
     done
+    cmp -s "$dl/Darpan.dmg" "$dl/Darpan-macOS-Full.dmg" \
+        || { echo "Darpan.dmg does not match Darpan-macOS-Full.dmg" >&2; exit 1; }
 
     echo "==> signing Linux APT index (Packages + InRelease for darpan & darpan-host)"
     build_dual_apt_index "$dl/darpan_amd64.deb" "$dl/darpan-host_amd64.deb" "$apt_out" "$gnupg_dir"
@@ -160,8 +163,8 @@ sign_and_verify() {
         || { echo "InRelease GPG verification failed against keyring" >&2; exit 1; }
     echo "  verified dual-package InRelease with gpgv"
 
-    echo "==> signing macOS update manifests (darpan-mac.json + darpan-mac-host.json)"
-    sign_mac_manifest full "$dl/Darpan-macOS-Full.dmg" "$version" "$build" "$man_out" "$mac_key" "$repo"
+    echo "==> signing macOS update manifests (darpan-mac.json -> Darpan.dmg, darpan-mac-host.json -> Darpan-macOS-Host.dmg)"
+    sign_mac_manifest full "$dl/Darpan.dmg" "$version" "$build" "$man_out" "$mac_key" "$repo"
     sign_mac_manifest host "$dl/Darpan-macOS-Host.dmg" "$version" "$build" "$man_out" "$mac_key" "$repo"
 
     echo "==> signing Windows update manifests (full + host, x64 + arm64)"
@@ -238,15 +241,16 @@ EOF
     dpkg-deb --root-owner-group --build "$pkg_host" "$dl/darpan-host_amd64.deb" >/dev/null
     cp "$dl/darpan-host_amd64.deb" "$dl/Darpan-Linux-Host-amd64.deb"
 
-    # Stub macOS & Windows 2.1.0 intuitive binaries (plus Darpan.dmg compatibility copy)
+    # Stub macOS & Windows 2.1.0 intuitive binaries (plus byte-identical Darpan.dmg compatibility copy)
     for f in \
-        Darpan-macOS-Full.dmg Darpan-macOS-Host.dmg Darpan.dmg \
+        Darpan-macOS-Full.dmg Darpan-macOS-Host.dmg \
         Darpan-Windows-Full-x64.exe Darpan-Windows-Full-arm64.exe \
         Darpan-Windows-Full-x64.zip Darpan-Windows-Full-arm64.zip \
         Darpan-Windows-Host-x64.exe Darpan-Windows-Host-arm64.exe \
         Darpan-Windows-Host-x64.zip Darpan-Windows-Host-arm64.zip; do
         printf 'darpan-self-test-stub-%s\n' "$f" > "$dl/$f"
     done
+    cp "$dl/Darpan-macOS-Full.dmg" "$dl/Darpan.dmg"
 
     # Ephemeral GPG keypair + exported public keyring (never touches real keys)
     GNUPGHOME="$gnupg_dir" gpg --batch --gen-key >/dev/null 2>&1 <<'EOF'
@@ -292,12 +296,13 @@ EOF
         [[ -s "$f" ]] || { echo "self-test missing output: $(basename "$f")" >&2; exit 1; }
     done
 
-    # Confirm Packages indexes BOTH darpan and darpan-host, and every manifest points to v2.1.0 intuitive assets
+    # Confirm Packages indexes BOTH darpan and darpan-host, darpan-mac.json points to Darpan.dmg
+    # (for 1.3.x-2.1.0+ updater compatibility), and all other manifests point to v2.1.0 intuitive assets.
     grep -q '^Package: darpan$' "$out/apt/Packages"
     grep -q '^Package: darpan-host$' "$out/apt/Packages"
     grep -q '^Filename: \./darpan_amd64\.deb$' "$out/apt/Packages"
     grep -q '^Filename: \./darpan-host_amd64\.deb$' "$out/apt/Packages"
-    grep -q 'releases/download/v2\.1\.0/Darpan-macOS-Full\.dmg' "$out/manifests/darpan-mac.json"
+    grep -q 'releases/download/v2\.1\.0/Darpan\.dmg' "$out/manifests/darpan-mac.json"
     grep -q 'releases/download/v2\.1\.0/Darpan-macOS-Host\.dmg' "$out/manifests/darpan-mac-host.json"
     grep -q 'releases/download/v2\.1\.0/Darpan-Windows-Full-x64\.exe' "$out/manifests/darpan-win-x64.json"
     grep -q 'releases/download/v2\.1\.0/Darpan-Windows-Full-arm64\.exe' "$out/manifests/darpan-win-arm64.json"
@@ -305,7 +310,15 @@ EOF
     grep -q 'releases/download/v2\.1\.0/Darpan-Windows-Host-arm64\.exe' "$out/manifests/darpan-host-win-arm64.json"
     [[ $(wc -l < "$out/SHA256SUMS.txt") -eq 15 ]] || { echo "self-test expected 15 binaries in SHA256SUMS.txt" >&2; exit 1; }
 
-    echo "SELF-TEST PASS: signed & verified dual-deb APT index, 6 Ed25519 manifests, and SHA256SUMS.txt (15 outputs)"
+    # Confirm Darpan.dmg vs Darpan-macOS-Full.dmg mismatch is rejected
+    printf 'tampered-compat-copy\n' > "$dl/Darpan.dmg"
+    if ( sign_and_verify "$dl" "$WORK/out-bad" "2.1.0" "13" "$repo" \
+        "$gnupg_dir" "$WORK/test-keyring.gpg" "$WORK/test-ed25519.pem" "$WORK/test-ed25519.pem" ) >/dev/null 2>&1; then
+        echo "self-test failed: expected Darpan.dmg mismatch to be rejected" >&2
+        exit 1
+    fi
+
+    echo "SELF-TEST PASS: signed & verified dual-deb APT index, 6 Ed25519 manifests, Darpan.dmg parity guard, and SHA256SUMS.txt (15 outputs)"
 }
 
 # Parse CLI flags
