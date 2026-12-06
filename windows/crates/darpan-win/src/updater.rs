@@ -29,7 +29,7 @@ pub fn current_version() -> &'static str {
 pub fn current_build() -> u64 {
     option_env!("DARPAN_BUILD")
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(12)
+        .unwrap_or(13)
 }
 
 pub fn expected_installer_asset() -> &'static str {
@@ -117,7 +117,7 @@ pub async fn download_and_install(
     manifest: &UpdateManifest,
 ) -> Result<(), String> {
     let dest = std::env::temp_dir().join(format!(
-        "Darpan-Setup-{}-{}.exe",
+        "Darpan-Windows-Full-{}-{}.exe",
         manifest.version,
         std::process::id()
     ));

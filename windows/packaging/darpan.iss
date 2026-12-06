@@ -2,16 +2,16 @@
 ; Parameterized for both release editions sharing a single AppId so Host-Only upgrades
 ; seamlessly in-place to the Full App while preserving Tailscale sign-in, password, and autostart:
 ;
-;   Full App  (/DMyEdition=full): Darpan-Setup-{x64,arm64}.exe
-;   Host Only (/DMyEdition=host): Darpan-Host-Setup-{x64,arm64}.exe
+;   Full App  (/DMyEdition=full): Darpan-Windows-Full-{x64,arm64}.exe
+;   Host Only (/DMyEdition=host): Darpan-Windows-Host-{x64,arm64}.exe
 ;
 ; Installs to %LOCALAPPDATA%\Programs\Darpan and supports silent in-place updates:
-;   Darpan-Setup-x64.exe /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
-;   Darpan-Host-Setup-x64.exe /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+;   Darpan-Windows-Full-x64.exe /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+;   Darpan-Windows-Host-x64.exe /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
 ;
 ; Build via windows/build.ps1 or directly:
-;   iscc /DMyEdition=full /DMyAppVersion=2.0.0 /DMyArch=x64 /DStageDir=..\..\dist\Darpan-x64 /DOutDir=..\..\dist windows\packaging\darpan.iss
-;   iscc /DMyEdition=host /DMyAppVersion=2.0.0 /DMyArch=x64 /DStageDir=..\..\dist\Darpan-Host-x64 /DOutDir=..\..\dist windows\packaging\darpan.iss
+;   iscc /DMyEdition=full /DMyAppVersion=2.1.0 /DMyArch=x64 /DStageDir=..\..\dist\Darpan-x64 /DOutDir=..\..\dist windows\packaging\darpan.iss
+;   iscc /DMyEdition=host /DMyAppVersion=2.1.0 /DMyArch=x64 /DStageDir=..\..\dist\Darpan-Host-x64 /DOutDir=..\..\dist windows\packaging\darpan.iss
 
 #ifndef MyEdition
   #define MyEdition "full"
@@ -20,7 +20,7 @@
   #error "MyEdition must be 'full' or 'host'"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0"
+  #define MyAppVersion "2.1.0"
 #endif
 #ifndef MyArch
   #define MyArch "x64"
@@ -40,9 +40,9 @@
 #endif
 #ifndef OutBaseName
   #if MyEdition == "host"
-    #define OutBaseName "Darpan-Host-Setup-" + MyArch
+    #define OutBaseName "Darpan-Windows-Host-" + MyArch
   #else
-    #define OutBaseName "Darpan-Setup-" + MyArch
+    #define OutBaseName "Darpan-Windows-Full-" + MyArch
   #endif
 #endif
 
