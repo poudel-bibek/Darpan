@@ -38,7 +38,7 @@ ROOT="$(dirname "$MAC")"
 DIST="$ROOT/dist"
 WEB_SRC="$ROOT/linux/web"
 VERSION=$(sed -n 's/.*static let string = "\(.*\)"/\1/p' "$MAC/Sources/DarpanCore/Auth.swift")   # DarpanVersion
-BUILD=13
+BUILD=14
 # The GitHub repository ("owner/name") whose releases the app updates from.
 REPO=${DARPAN_REPO:-$(git -C "$ROOT" remote get-url origin | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')}
 [[ $REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "can't tell the GitHub repository (set DARPAN_REPO=owner/name)" >&2; exit 1; }

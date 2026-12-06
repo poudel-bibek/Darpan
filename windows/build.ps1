@@ -16,7 +16,7 @@ param(
     [string]$Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }),
     [ValidateSet('all', 'full', 'host')]
     [string]$Edition = 'all',
-    [string]$Version = '2.1.0',
+    [string]$Version = '2.1.1',
     [switch]$SkipSelfTest,
     [switch]$SkipInstaller
 )
@@ -57,7 +57,7 @@ if (-not $Version) {
         if ($m.Success) { $Version = $m.Groups[1].Value }
     }
 }
-if (-not $Version) { $Version = '2.1.0' }
+if (-not $Version) { $Version = '2.1.1' }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "Version must look like 2.1.0 (got '$Version')"
 }

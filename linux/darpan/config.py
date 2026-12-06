@@ -5,7 +5,7 @@ import socket
 import tempfile
 
 APP = "darpan"
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 PROTO = 1
 
 # Source tree (linux/) and installed tree (/opt/darpan) share the same layout:
