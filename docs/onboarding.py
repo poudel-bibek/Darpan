@@ -29,7 +29,16 @@ from marks import APPLE
 W, H = 1040, 720
 HERE = os.path.dirname(os.path.abspath(__file__))
 INTER = os.path.join(HERE, "fonts", "inter.woff2")
-UBUNTU = "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf"
+LINUX_FONTS = (
+    "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf",
+    "/usr/share/fonts/truetype/ubuntu/Ubuntu-Medium.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/System/Library/Fonts/SFNS.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    INTER,
+)
+UBUNTU = next((p for p in LINUX_FONTS if os.path.exists(p)), INTER)
 MONO = "'DejaVu Sans Mono',monospace"
 _logo = open(os.path.join(HERE, "..", "logo.svg")).read()
 LOGO = re.sub(r'(url\(#|href="#|id=")', r"\1logo-", _logo[_logo.index(">", _logo.index("<svg")) + 1:_logo.rindex("</svg>")])
@@ -37,7 +46,12 @@ LOGO = re.sub(r'(url\(#|href="#|id=")', r"\1logo-", _logo[_logo.index(">", _logo
 
 def font(path, size, weight=400):
     f = ImageFont.truetype(path, size)
-    f.set_variation_by_axes([weight if a["name"] == b"Weight" else a["default"] for a in f.get_variation_axes()])
+    try:
+        axes = f.get_variation_axes()
+        if axes:
+            f.set_variation_by_axes([weight if a["name"] == b"Weight" else a["default"] for a in axes])
+    except OSError:
+        pass
     return f
 
 
