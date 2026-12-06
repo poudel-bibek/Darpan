@@ -94,7 +94,11 @@ sign_and_check() {
     fi
     codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => /designated requirement: /p'
     codesign --verify --deep --strict "$app"
-    if grep -rlaF /Users/ "$app"; then echo "the app contains a home path: $app" >&2; exit 1; fi
+    if grep -rlaF /Users/ "$app"; then
+        strings "$app/Contents/MacOS/"* 2>/dev/null | grep -F /Users/ | head -n 5 >&2 || true
+        echo "the app contains a home path: $app" >&2
+        exit 1
+    fi
 }
 
 build_universal_binary() {

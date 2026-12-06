@@ -61,7 +61,9 @@ public final class WebAssets {
            FileManager.default.fileExists(atPath: bundled.appendingPathComponent("index.html").path) {
             return bundled
         }
+        #if DEBUG
         // Development / `swift run` fallback: locate `<repo>/linux/web` relative to this source tree.
+        // Guarded by `#if DEBUG` so `#filePath` never embeds build-machine paths into release binaries.
         let dev = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // DarpanHost
             .deletingLastPathComponent() // Sources
@@ -72,6 +74,7 @@ public final class WebAssets {
         if FileManager.default.fileExists(atPath: dev.appendingPathComponent("index.html").path) {
             return dev
         }
+        #endif
         return nil
     }
 
