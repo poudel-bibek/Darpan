@@ -531,15 +531,24 @@ jobs:
           PY
 
       - name: Real darpan-host.exe + darpan-net.exe Tailscale sign-in E2E
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          python - "${{ matrix.arch }}" <<'PY'
-          import json, os, shutil, subprocess, sys, tempfile, time, urllib.request
+          python - <<'PY'
+          import json, os, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
-          arch = sys.argv[1]
+          arch = os.environ["ARCH"]
           host_exe = os.path.abspath(os.path.join("dist", f"Darpan-Host-{arch}", "darpan-host.exe"))
           net_exe = os.path.abspath(os.path.join("dist", f"Darpan-Host-{arch}", "darpan-net.exe"))
           assert os.path.isfile(host_exe), f"missing {host_exe}"
           assert os.path.isfile(net_exe), f"missing {net_exe}"
+
+          def read_log(tmp_dir):
+              log_path = os.path.join(tmp_dir, "host.log")
+              if not os.path.isfile(log_path):
+                  return "(no host.log)"
+              with open(log_path, encoding="utf-8", errors="replace") as f:
+                  return f.read()
 
           tmp = tempfile.mkdtemp(prefix="darpan-host-tailnet-e2e-")
           try:
@@ -552,23 +561,23 @@ jobs:
                   stderr=subprocess.STDOUT,
                   text=True,
               )
+              ctl = None
+              ctl_path = os.path.join(tmp, "host-ctl.json")
               try:
                   line = host.stdout.readline()
                   print("[darpan-host]", line.strip(), flush=True)
                   if not line or "listening" not in line:
                       raise RuntimeError(f"darpan-host.exe failed startup: {line!r}")
 
-                  ctl_path = os.path.join(tmp, "host-ctl.json")
                   for _ in range(50):
                       if os.path.isfile(ctl_path):
                           break
                       time.sleep(0.1)
                   if not os.path.isfile(ctl_path):
-                      log_path = os.path.join(tmp, "host.log")
-                      log_txt = open(log_path).read() if os.path.isfile(log_path) else "(no host.log)"
-                      raise RuntimeError(f"host-ctl.json missing at {ctl_path}; host.log:\n{log_txt}")
+                      raise RuntimeError(f"host-ctl.json missing at {ctl_path}; host.log:\n{read_log(tmp)}")
 
-                  ctl = json.load(open(ctl_path))
+                  with open(ctl_path, encoding="utf-8") as f:
+                      ctl = json.load(f)
                   assert ctl.get("pid") == host.pid, f"unexpected pid in host-ctl.json: {ctl}"
                   auth_url = ""
                   last = None
@@ -577,8 +586,13 @@ jobs:
                           ctl["ctl"] + "/ctl/status",
                           headers={"Authorization": "Bearer " + ctl["token"]},
                       )
-                      with urllib.request.urlopen(req, timeout=3) as r:
-                          last = json.loads(r.read().decode())
+                      try:
+                          with urllib.request.urlopen(req, timeout=3) as r:
+                              last = json.loads(r.read().decode())
+                      except (urllib.error.URLError, OSError) as exc:
+                          print(f"[tailnet-e2e] t={i}s status poll error: {exc}", flush=True)
+                          time.sleep(1)
+                          continue
                       if last.get("auth_url", "").startswith("https://login.tailscale.com/"):
                           auth_url = last["auth_url"]
                           print(f"[tailnet-e2e] t={i}s PASS serve_state={last.get('serve_state')} auth_url={auth_url[:36]}...", flush=True)
@@ -588,15 +602,34 @@ jobs:
                       time.sleep(1)
 
                   if not auth_url:
-                      log_path = os.path.join(tmp, "host.log")
-                      log_txt = open(log_path).read() if os.path.isfile(log_path) else "(no host.log)"
-                      raise RuntimeError(f"never received Tailscale auth_url; last={last}\nhost.log:\n{log_txt}")
-              finally:
-                  host.terminate()
+                      raise RuntimeError(f"never received Tailscale auth_url; last={last}\nhost.log:\n{read_log(tmp)}")
+
+                  # Request graceful shutdown via /ctl/shutdown and verify host-ctl.json cleanup.
+                  shut_req = urllib.request.Request(
+                      ctl["ctl"] + "/ctl/shutdown",
+                      data=b"{}",
+                      method="POST",
+                      headers={
+                          "Authorization": "Bearer " + ctl["token"],
+                          "Content-Type": "application/json",
+                      },
+                  )
                   try:
-                      host.wait(timeout=5)
-                  except subprocess.TimeoutExpired:
-                      host.kill()
+                      with urllib.request.urlopen(shut_req, timeout=3):
+                          pass
+                  except (urllib.error.URLError, OSError):
+                      pass
+                  host.wait(timeout=10)
+                  if os.path.exists(ctl_path):
+                      raise RuntimeError(f"host-ctl.json still exists after graceful shutdown: {ctl_path}")
+                  print("[tailnet-e2e] graceful shutdown & host-ctl.json cleanup PASS", flush=True)
+              finally:
+                  if host.poll() is None:
+                      host.terminate()
+                      try:
+                          host.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          host.kill()
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
           PY

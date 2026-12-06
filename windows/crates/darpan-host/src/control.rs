@@ -63,7 +63,7 @@ impl Drop for ControlServerHandle {
             let owned = fs::read(p)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<HostControlInfo>(&b).ok())
-                .is_some_and(|info| info.pid == self.pid);
+                .is_some_and(|info| info.pid == self.pid && info.token == self.token);
             if owned {
                 let _ = fs::remove_file(p);
             }
@@ -447,15 +447,19 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
             hub.set_sidecar_endpoint(None);
             hub.set_proxy_trusted(false);
 
-            // 1) Try attaching to an already-running shared darpan-net.exe (500 ms probe).
-            let attached = try_attach_runtime(&runtime_path, &upstream).await;
-            let conn = if let Some((ctl, tok)) = attached {
-                Ok((ctl, tok, None, true))
-            } else {
-                // 2) Spawn darpan-net.exe beside our executable.
-                match find_tailnet_binary() {
-                    None => Err("darpan-net.exe not found next to darpan-host.exe".to_string()),
-                    Some(bin) => match spawn_sidecar(&bin, &state_dir, &upstream).await {
+            // 1) Try attaching to an already-running shared darpan-net.exe or spawn one,
+            //    cancelling immediately if shutdown is requested during startup.
+            let missing_bin = find_tailnet_binary().is_none();
+            let conn = tokio::select! {
+                _ = shutdown_rx.recv() => return,
+                res = async {
+                    if let Some((ctl, tok)) = try_attach_runtime(&runtime_path, &upstream).await {
+                        return Ok((ctl, tok, None, true));
+                    }
+                    let Some(bin) = find_tailnet_binary() else {
+                        return Err("darpan-net.exe not found next to darpan-host.exe".to_string());
+                    };
+                    match spawn_sidecar(&bin, &state_dir, &upstream).await {
                         Ok((ctl, tok, child, shared)) => Ok((ctl, tok, Some(child), shared)),
                         Err(e) => {
                             // Retry attach once in case Full App raced us to spawn it.
@@ -467,8 +471,8 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
                                 Err(e)
                             }
                         }
-                    },
-                }
+                    }
+                } => res,
             };
 
             match conn {
@@ -481,6 +485,17 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
                         serve_error: e,
                         ..Default::default()
                     });
+                    // Zero-idle guarantee: if darpan-net.exe is missing on disk, park until
+                    // shutdown or manual retry rather than waking every 30s forever.
+                    if missing_bin {
+                        tokio::select! {
+                            _ = shutdown_rx.recv() => return,
+                            _ = retry_rx.recv() => {
+                                backoff_secs = 2;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 Ok((ctl_url, token, mut child_opt, is_shared)) => {
                     let started_at = std::time::Instant::now();
@@ -563,6 +578,9 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
 async fn try_attach_runtime(runtime_path: &Path, upstream: &str) -> Option<(String, String)> {
     let bytes = fs::read(runtime_path).ok()?;
     let rt: SidecarRuntime = serde_json::from_slice(&bytes).ok()?;
+    if !is_safe_bearer_token(&rt.token) {
+        return None;
+    }
     let _ = parse_loopback_host_port(&rt.ctl)?;
     let ok = tokio::time::timeout(
         Duration::from_millis(500),
@@ -648,9 +666,8 @@ async fn spawn_sidecar(
                 if let Ok(mut s) = buf_c.lock() {
                     if s.len() < 4096 {
                         let text = String::from_utf8_lossy(&chunk[..n]);
-                        let avail = 4096 - s.len();
                         for ch in text.chars() {
-                            if s.len() + ch.len_utf8() > avail {
+                            if s.len() + ch.len_utf8() > 4096 {
                                 break;
                             }
                             s.push(ch);
@@ -678,16 +695,29 @@ async fn spawn_sidecar(
     match tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line)).await {
         Ok(Ok(0)) => {
             let _ = tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = child.kill().await;
             return Err(format_err("darpan-net exited before startup JSON".into()));
         }
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => return Err(format_err(format!("read darpan-net startup: {e}"))),
-        Err(_) => return Err(format_err("darpan-net startup timed out (30s)".into())),
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format_err(format!("read darpan-net startup: {e}")));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(format_err("darpan-net startup timed out (30s)".into()));
+        }
     }
-    let info: SidecarRuntime = serde_json::from_str(line.trim())
-        .map_err(|e| format_err(format!("parse darpan-net startup JSON: {e}")))?;
-    if parse_loopback_host_port(&info.ctl).is_none() {
-        return Err("darpan-net reported non-loopback control URL".into());
+    let info: SidecarRuntime = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = child.kill().await;
+            return Err(format_err(format!("parse darpan-net startup JSON: {e}")));
+        }
+    };
+    if parse_loopback_host_port(&info.ctl).is_none() || !is_safe_bearer_token(&info.token) {
+        let _ = child.kill().await;
+        return Err("darpan-net reported invalid control URL or token".into());
     }
     // Drain any subsequent stdout lines in background so darpan-net never blocks on a full pipe.
     tokio::spawn(async move {
@@ -702,14 +732,18 @@ async fn spawn_sidecar(
     Ok((info.ctl, info.token, child, full_app_present))
 }
 
+fn is_safe_bearer_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
 /// Validates that a sidecar control URL uses plain `http` on a strict loopback address
-/// (loopback IPv4, `::1`, or `localhost`), defeating SSRF via tampered `runtime.json`.
+/// with an explicit non-zero port, defeating SSRF via tampered `runtime.json`.
 pub(crate) fn parse_loopback_host_port(ctl_url: &str) -> Option<String> {
     let u = url::Url::parse(ctl_url).ok()?;
     if u.scheme() != "http" {
         return None;
     }
-    let port = u.port_or_known_default()?;
+    let port = u.port().filter(|&p| p > 0)?;
     match u.host()? {
         url::Host::Ipv4(ip) if ip.is_loopback() => Some(format!("{ip}:{port}")),
         url::Host::Ipv6(ip) if ip.is_loopback() => Some(format!("[{ip}]:{port}")),
