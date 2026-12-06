@@ -27,7 +27,7 @@ func protocolTests() {
         let texts: [String?] = [Msg.mm(1, 2), Msg.mb(0, true), Msg.mb(2, false, x: 3, y: 4), Msg.wh(dx: -1, dy: 240),
                                 Msg.key("KeyA", true), Msg.key("KeyC", true, cmd: true), Msg.ack(stream: 65535, seq: 4_294_967_295), Msg.ping(12345.678),
                                 Msg.start(fps: 60, bitrate: 0), Msg.cfg(fps: 30), Msg.cfg(bitrate: 8000), Msg.cfg(fps: 60, bitrate: 0),
-                                Msg.res(w: 1920, h: 1080), Msg.resNative, Msg.modes, Msg.rel, Msg.kf, Msg.stop,
+                                Msg.res(w: 1920, h: 1080), Msg.resNative, Msg.monitor("DP-0"), Msg.monitor("all"), Msg.modes, Msg.rel, Msg.kf, Msg.stop,
                                 Msg.auth(proof: Data([1, 2, 3]), client: "Darpan \"test\""), Msg.txt("héllo ✓\n\"x\""),
                                 Msg.clip("a/b\\c"), Msg.fput(id: 1, name: "ré port.pdf", size: 123), Msg.fabort(id: 9)]
         for (i, t) in texts.enumerated() {
@@ -44,6 +44,10 @@ func protocolTests() {
         eq(Incoming(Data(Msg.cfg(fps: 60, bitrate: 0).utf8))!.int("bitrate"), 0, "cfg.bitrate")
         let authCaps = try? JSONSerialization.jsonObject(with: Data(Msg.auth(proof: Data([1]), client: "x", caps: ["h264-444"])!.utf8)) as? [String: Any]
         eq(authCaps?["caps"] as? [String], ["h264-444"], "auth.caps")
+        check(Client.clientCaps.contains("monitors"), "client advertises monitors cap")
+        let mon = Incoming(Data(Msg.monitor("DP-0")!.utf8))!
+        eq(mon.type, "monitor", "monitor message type")
+        eq(mon.string("name"), "DP-0", "monitor message name")
         let authPlain = try? JSONSerialization.jsonObject(with: Data(Msg.auth(proof: Data([1]), client: "x")!.utf8)) as? [String: Any]
         check(authPlain?["caps"] == nil, "no caps: no field")
         eq(Incoming(Data(Msg.start(fps: 60, bitrate: 15000).utf8))!.string("gpu"), "lean", "start: lean by default")
@@ -78,6 +82,60 @@ func protocolTests() {
         let fitted = Incoming(Data(Msg.resFit(Fit(3360, 2100, scale: 200)).utf8))!
         eq(fitted.mode("fit"), DisplayMode(3360, 2100), "res.fit is [w, h]")
         eq(fitted.int("scale"), 200, "res.fit scale")
+
+        // Per-backing-scale fit memory (Retina 2× vs external 1× display).
+        let origin = "https://workstation.example.ts.net"
+        eq(Fit.densityKey(backingScale: 2), "2x", "Retina density bucket")
+        eq(Fit.densityKey(backingScale: 1), "1x", "1x density bucket")
+        eq(Fit.scaleKey(origin: origin, backingScale: 2), "\(origin)@2x", "Retina key")
+        eq(Fit.scaleKey(origin: origin, backingScale: 1), "\(origin)@1x", "1x key")
+        var stored: [String: Int] = [Fit.scaleKey(origin: origin, backingScale: 2): 150]
+        eq(Fit.chosenScale(origin: origin, backingScale: 2, stored: stored), 150, "Retina uses 2x scale")
+        eq(Fit.chosenScale(origin: origin, backingScale: 1, stored: stored), 0, "moving to 1x ignores 2x scale")
+        eq(Fit.scale(chosen: Fit.chosenScale(origin: origin, backingScale: 1, stored: stored),
+                     backingScale: 1, offered: [100, 125, 150, 200]), 100, "1x falls back to natural 100 %")
+        stored[Fit.scaleKey(origin: origin, backingScale: 1)] = 125
+        eq(Fit.chosenScale(origin: origin, backingScale: 1, stored: stored), 125, "1x remembers its own choice")
+        eq(Fit.chosenScale(origin: origin, backingScale: 2, stored: stored), 150, "2x keeps its own choice")
+        let legacyRetina = [origin: 175]
+        eq(Fit.chosenScale(origin: origin, backingScale: 2, stored: legacyRetina), 175, "legacy scale kept on Retina")
+        eq(Fit.chosenScale(origin: origin, backingScale: 1, stored: legacyRetina), 0, "legacy Retina scale ignored on 1x")
+        let legacy1x = [origin: 125]
+        eq(Fit.chosenScale(origin: origin, backingScale: 1, stored: legacy1x), 125, "legacy 125 % kept on 1x")
+
+        // followPicture guard: never resize the window when fitted or when window-fit is active on a fit-capable host.
+        check(Fit.shouldFollowPicture(followPicture: true, fitsWindow: false, canFit: true, fitted: false),
+              "fixed resolution: window follows picture")
+        check(Fit.shouldFollowPicture(followPicture: true, fitsWindow: true, canFit: false, fitted: false),
+              "host without fit: window follows picture")
+        check(!Fit.shouldFollowPicture(followPicture: true, fitsWindow: true, canFit: true, fitted: false),
+              "window-fit on fit-capable host: picture follows window, not vice versa")
+        check(!Fit.shouldFollowPicture(followPicture: true, fitsWindow: false, canFit: true, fitted: true),
+              "already fitted: never resize window")
+        check(!Fit.shouldFollowPicture(followPicture: false, fitsWindow: false, canFit: false, fitted: false),
+              "user already sized window: stays put")
+    }
+
+    section("multi-monitor modes decoding") {
+        let multi = Incoming(Data(#"{"t":"modes","output":"DP-0","current":[2560,1440],"native":[2560,1440],"modes":[[2560,1440],[1920,1080]],"changed":false,"fit_scales":[100,125,150,200],"fitted":[2560,1440,200],"monitor":"DP-0","monitors":[{"name":"DP-0","x":0,"y":0,"w":2560,"h":1440,"primary":true},{"name":"HDMI-0","x":2560,"y":0,"w":1920,"h":1080,"primary":false}]}"#.utf8))!
+        let decoded = Client.Modes(incoming: multi)
+        eq(decoded.monitor, "DP-0", "selected monitor")
+        eq(decoded.monitors, [
+            MonitorInfo(name: "DP-0", x: 0, y: 0, w: 2560, h: 1440, primary: true),
+            MonitorInfo(name: "HDMI-0", x: 2560, y: 0, w: 1920, h: 1080, primary: false),
+        ], "monitors list")
+        eq(decoded.fitScales, [100, 125, 150, 200], "fit_scales")
+        eq(decoded.fitted, Fit(2560, 1440, scale: 200), "fitted")
+
+        let legacy = Incoming(Data(#"{"t":"modes","current":[1920,1080],"modes":[[1920,1080]],"changed":false}"#.utf8))!
+        let legacyModes = Client.Modes(incoming: legacy)
+        check(legacyModes.monitors == nil && legacyModes.monitor == nil, "legacy host without monitors")
+
+        let partial = Incoming(Data(#"{"t":"modes","modes":[[1920,1080]],"monitor":"all","monitors":[{"name":"","x":0,"y":0,"w":1920,"h":1080},{"name":"DP-1","x":-1920,"y":0,"w":1920,"h":1080},{"name":"bad","x":0,"y":0,"w":0,"h":1080},"junk"]}"#.utf8))!
+        let partialModes = Client.Modes(incoming: partial)
+        eq(partialModes.monitor, "all", "all monitors selected")
+        eq(partialModes.monitors, [MonitorInfo(name: "DP-1", x: -1920, y: 0, w: 1920, h: 1080, primary: false)],
+           "malformed monitors ignored, omitted primary defaults false")
     }
 
     section("per-computer settings") {

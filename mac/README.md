@@ -15,15 +15,20 @@ Install and first launch: see *Mac app* in the [main README](../README.md#mac-ap
   `~/Library/Application Support/Darpan/tailscale`; delete that folder to sign out. The ⚙︎ menu can
   switch to *This Mac's network* instead (e.g. the Tailscale app).
 * **Connect window**: *Your computers* lists the Linux computers on your tailnet that run Darpan,
-  found by themselves, plus the ones you've used. Click one to connect. The first time, enter the
+  found by themselves, plus the ones you've used. Click one to connect; multiple Linux computers can
+  be open at once, each in its own window with its own settings. The first time, enter the
   password Darpan shows on that computer (or `darpan password` there); with *Remember on this
-  Mac* it's one click from then on. Right-click a computer you've used to forget it (a computer that's found by itself stays while it's online).
-  *Other address…* takes an address by hand. A remembered computer connects at launch.
+  Mac* it's one click from then on. Right-click a computer to rename it or add an emoji (kept on
+  this Mac only), or to remove it from the list (a computer that's found by itself stays while it's
+  online). *Other address…* takes an address by hand. A remembered computer connects at launch.
 * **Viewer**: the small capsule at the upper right opens the toolbar when you point at it; drag it
-  by its grip to move it anywhere. It has full screen, display (remote resolution, Fit / Actual
-  size, quality, frame rate), keys (Super, Alt+Tab, Ctrl+Alt+Del…, what ⌘ sends, system shortcuts,
-  scrolling), send files, sound, stats, disconnect. The *Connection* and *View* menus have the same
-  commands, plus the clipboard ones (*Type Clipboard on Remote* for places where pasting doesn't work).
+  by its grip to move it anywhere. It has full screen, display (*In effect* readout, monitor picker
+  when the Linux computer has multiple monitors, remote resolution including *This window* exact
+  pixel fit with 100–200 % *Size* remembered per display density, Fit / Actual size, quality, frame
+  rate, and *Use more of the Linux computer's GPU*), keys (Super, Alt+Tab, Ctrl+Alt+Del…, what ⌘
+  sends, system shortcuts, scrolling), files, sound, stats, disconnect. The *Connection* and *View*
+  menus have the same commands, plus the clipboard ones (*Type Clipboard on Remote* for places where
+  pasting doesn't work).
 * **Keyboard**: while the viewer is in front every key goes to the remote computer, ⌘Q and ⌘W
   included. ⌘ is Ctrl there by default (⌘C / ⌘V copy and paste), or Super. Always on the Mac:
   * ⌃⌥⌘D disconnect
@@ -44,7 +49,8 @@ Install and first launch: see *Mac app* in the [main README](../README.md#mac-ap
   the toolbar, or View → Play Sound, mutes it. It keeps playing while the viewer is hidden, and the
   Mac's audio device is used only while sound actually arrives (it's released after 2 s without any).
 * **Efficiency**: a minimised, hidden or fully covered window stops the video (the remote encoder
-  idles). Display sleep isn't prevented.
+  idles), releases latency-critical power assertions and slows keep-alive pings. Display sleep isn't
+  prevented.
 
 ## Building
 

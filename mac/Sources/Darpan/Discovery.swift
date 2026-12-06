@@ -5,7 +5,7 @@ import Network
 
 /// The computers the connect window offers: Darpan hosts found on the tailnet (each online peer
 /// is asked for `/api/info` through the built-in node), plus the ones connected to before.
-/// Works only while the connect window is visible; nothing runs otherwise.
+/// Works only while the connect window is key or main; nothing runs otherwise.
 final class Discovery: ObservableObject {
     struct Computer: Identifiable, Equatable {
         let origin: String                  // https://name.tailnet.ts.net

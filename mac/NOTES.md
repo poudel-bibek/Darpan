@@ -1,26 +1,14 @@
 # Notes on the Mac client
 
-Design choices, observations about the host and
-protocol (nothing in `linux/` or `PROTOCOL.md` was changed), and what hasn't been tested yet.
-
-## Host / protocol observations (all resolved in host 1.0.1)
-
-* **Paste race:** fixed on the host. A `clip` is fully applied before any later message from that
-  session is processed, so `clip` followed by Ctrl+V pastes the new text. The client keeps sending
-  `clip` right before the key.
-* **Cursor cache:** PROTOCOL.md §4 now says to cache cursor images by id for the whole session
-  (the Mac client does).
-* **`stats.win` / `stats.q`:** documented in PROTOCOL.md §3.4 (frames allowed in flight; smoothed
-  queueing delay in ms). The client shows neither.
-* Also in 1.0.1, with no client change needed: `modes.native` is the mode that *Native* restores,
-  and a paused viewer's encoder stays down until the next `start`.
-* The linux side accepted the deviations below.
+Live design invariants, built-in tailnet details, and open performance measurements.
 
 ## Design choices
 
 * **Activity:** `ProcessInfo.beginActivity` uses `[.userInitiatedAllowingIdleSystemSleep,
   .latencyCritical]` rather than plain `.userInitiated`. A forgotten session shouldn't keep a
-  laptop awake; the client reconnects after wake. It's held only while connected or reconnecting.
+  laptop awake; the client reconnects after wake. It's held only while connected or reconnecting
+  and the viewer window is visible (`wantVideo`); when hidden or minimised, the assertion is
+  released and keep-alive pings back off from 2 s to 10 s.
 * **Keys pressed while ⌘ is held** go out as an immediate down+up pair (PROTOCOL.md §5, Mac
   guidance), so holding ⌘+key produces repeated taps rather than one long press. Keys pressed
   before ⌘ keep normal hold semantics and are released when ⌘ goes up.
@@ -31,25 +19,29 @@ protocol (nothing in `linux/` or `PROTOCOL.md` was changed), and what hasn't bee
   too small to use.
 * **Keychain:** items live in the login keychain (generic password, service
   `dev.darpan.Darpan`, account = host origin, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
-  The data-protection keychain needs a signing team and entitlements, which an ad-hoc build
-  doesn't have. After a rebuild with a new signature macOS may ask once to allow access.
-* **Extra:** a `mac/tools/FakeHost` target, and debug-only test hooks (`DARPAN_DEBUG_CMDS`,
+  The data-protection keychain needs a signing team and entitlements. Releases signed with the
+  stable signing identity keep access across updates; an ad-hoc rebuild with a new signature may
+  ask once to allow access.
+* **Testing tools:** a `mac/tools/FakeHost` target, and debug-only test hooks (`DARPAN_DEBUG_CMDS`,
   `DARPAN_DEBUG_SOCKS`; not in release builds).
-* **Deployment target** raised to macOS 14, for `ProxyConfiguration` on the connection's privacy context.
+* **Deployment target:** macOS 14, for `ProxyConfiguration` on the connection's privacy context.
 
 ## Built-in network (libtailscale)
 
 * libtailscale is pinned at commit `59d4bb8` (tailscale.com v1.94.1), built by
   `tailscale/build-libtailscale.sh`. It's a universal c-archive with log upload compiled out
-  (`envknob.SetNoLogsNoSupport`, `logtail.Disable`) and `GOMAXPROCS` capped at 2.
-* Only Darpan's WebSocket goes through the node's loopback SOCKS5 proxy. TLS still ends in the
-  app, with system certificate validation. `allowFailover = false`, so it never falls back to a
-  direct connection. The host name is handed to the proxy unresolved, so MagicDNS names resolve
-  inside the node. No system VPN, no DNS changes.
+  (`envknob.SetNoLogsNoSupport`, `logtail.Disable`), `GOMAXPROCS` capped at 2, and default
+  `GOMEMLIMIT=64 MiB` / `GOGC=200`.
+* Only Darpan's WebSocket and `/fs/` file requests go through the node's loopback SOCKS5 proxy. TLS
+  still ends in the app, with system certificate validation. `allowFailover = false`, so it never
+  falls back to a direct connection. The host name is handed to the proxy unresolved, so MagicDNS
+  names resolve inside the node. No system VPN, no DNS changes.
 * One node per state directory: an exclusive `flock` on `darpan.lock`. A second copy of the app
   would otherwise run the same node key and stall the first one's session.
 * The node starts at launch once signed in, or when the connect window shows in Built-in mode,
-  and closes on quit. Its status is polled once a second, only while the connect window is visible.
+  and closes on quit. Status polling runs only while the connect window is visible (1 s while
+  starting or signing in, backing off to 10 s once running), and peer `/api/info` discovery runs
+  only while the connect window is key or main.
 
 ## Measured
 
@@ -70,17 +62,3 @@ Idle (connected, window hidden): the stream stops and CPU is about 0.3 %.
 
 Against FakeHost on the same Mac (1920×1080 at 60 fps, release build): hardware decode 2.2–2.5 ms,
 capture→display 17 ms (about 12 ms of it is FakeHost's own encode), 5–6 % CPU.
-
-## Tested live against the Linux host
-
-* Sign-in with the built-in network: first sign-in, saved key, relaunch with saved node state,
-  wrong password.
-* Video, keyboard and mouse in a real session; the session stops when hidden.
-* Checked in full against FakeHost only:
-  * kick, restart, drop, stall recovery
-  * clipboard both ways
-  * uploads
-  * resolution change and revert
-  * IME text
-* Not yet run live: the controlled ~10 Mbit/s load test, file drop to `~/Downloads/Darpan/`, and
-  resolution change on real xrandr modes.

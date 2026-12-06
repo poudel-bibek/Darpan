@@ -195,7 +195,11 @@ final class ToolbarView: NSView {
         super.layout()
         pill.frame = CGRect(x: 0, y: 0, width: 44, height: 22)
         pillDot.frame = CGRect(x: 26, y: 8, width: 6, height: 6)
-        bar.frame = bounds
+        // Never shrink `bar` below its Auto Layout fitting size while hidden/collapsed or mid-expand.
+        let s = bar.fittingSize
+        bar.frame = expanded && bounds.width >= s.width && bounds.height >= s.height
+            ? bounds
+            : CGRect(origin: .zero, size: s)
     }
 
     private func setUpPill() {
@@ -268,6 +272,7 @@ final class ToolbarView: NSView {
             stack.leadingAnchor.constraint(equalTo: bar.leadingAnchor), stack.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
             stack.topAnchor.constraint(equalTo: bar.topAnchor), stack.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
         ])
+        bar.frame = CGRect(origin: .zero, size: bar.fittingSize)
         addSubview(bar)
     }
 

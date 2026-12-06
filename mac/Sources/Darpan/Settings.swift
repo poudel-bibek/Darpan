@@ -1,4 +1,5 @@
 import Combine
+import CoreGraphics
 import DarpanCore
 import Foundation
 import Security
@@ -80,7 +81,8 @@ final class Settings: ObservableObject {
         if d.object(forKey: "computers") == nil {   // up to 1.4.3 one set for all: it goes to every computer known
             var global: [String: Any] = [:]
             for k in ViewerPrefs.keys { global[k] = d.object(forKey: k) }
-            let known = Set(hosts).union(names.keys).union(emoji.keys).union(fitOff).union(fitScales.keys)
+            let fitOrigins = fitScales.keys.map { $0.split(separator: "@", maxSplits: 1).first.map(String.init) ?? $0 }
+            let known = Set(hosts).union(names.keys).union(emoji.keys).union(fitOff).union(fitOrigins)
             d.set(ViewerPrefs.migrate(global: global, to: known), forKey: "computers")
         }
     }
@@ -108,7 +110,13 @@ final class Settings: ObservableObject {
         hosts.removeAll { $0 == origin }
         label(origin, name: nil, emoji: nil)
         fitOff.remove(origin)
-        fitScales[origin] = nil
+        let prefix = origin + "@"
+        let stale = fitScales.keys.filter { $0 == origin || $0.hasPrefix(prefix) }
+        if !stale.isEmpty {
+            var next = fitScales
+            for k in stale { next[k] = nil }
+            fitScales = next
+        }
         computers[origin] = nil
         store(origin, nil)
     }
@@ -120,11 +128,14 @@ final class Settings: ObservableObject {
         if on { fitOff.remove(origin) } else { fitOff.insert(origin) }
     }
 
-    /// The scale chosen for a computer's fitted desktop, in %; 0: by this Mac's screen.
-    func fitScale(_ origin: String) -> Int { fitScales[origin] ?? 0 }
+    /// The scale chosen for a computer's fitted desktop at this display density, in %; 0: by this Mac's screen.
+    func fitScale(_ origin: String, backingScale: CGFloat) -> Int {
+        Fit.chosenScale(origin: origin, backingScale: backingScale, stored: fitScales)
+    }
 
-    func setFitScale(_ origin: String, _ scale: Int) {
-        if fitScales[origin] != scale { fitScales[origin] = scale }
+    func setFitScale(_ origin: String, _ scale: Int, backingScale: CGFloat) {
+        let key = Fit.scaleKey(origin: origin, backingScale: backingScale)
+        if fitScales[key] != scale { fitScales[key] = scale }
     }
 
     /// Gives a computer a name and an emoji on this Mac; nil for either brings back none.

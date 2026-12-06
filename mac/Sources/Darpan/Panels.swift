@@ -19,6 +19,7 @@ final class ViewerModel: ObservableObject {
 
     var setResolution: (DisplayMode?) -> Void = { _ in }     // nil: native
     var fitThisWindow: () -> Void = {}
+    var setMonitor: (String) -> Void = { _ in }
     var setFitScale: (Int) -> Void = { _ in }
     var sendCombo: ([String]) -> Void = { _ in }
     var setRemoteClipboard: (String) -> Void = { _ in }
@@ -87,6 +88,45 @@ struct DisplayPanel: View {
                 InEffectSection(e: InEffect(stream: st, targetKbps: model.targetKbps, chosenKbps: computer.prefs.quality,
                                             fullGPU: computer.prefs.fullGPU, decodesFullColour: DecoderCaps.fullColour),
                                 notice: model.notice)
+            }
+            if let monitors = model.modes?.monitors, monitors.count > 1 {
+                PanelSection(title: "Monitor") {
+                    let selected = model.modes?.monitor ?? "all"
+                    VStack(spacing: 1) {
+                        ForEach(monitors) { mon in
+                            let on = selected == mon.name
+                            Button { model.setMonitor(mon.name) } label: {
+                                HStack {
+                                    Image(systemName: "checkmark").opacity(on ? 1 : 0).font(.system(size: 11, weight: .bold))
+                                    Text(mon.name)
+                                    if mon.primary {
+                                        Text("Primary").foregroundStyle(.secondary).font(.system(size: 10))
+                                    }
+                                    Spacer()
+                                    Text(mon.resolution).foregroundStyle(.secondary).font(.system(size: 11))
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.primary.opacity(0.12) : .clear))
+                            .accessibilityAddTraits(on ? .isSelected : [])
+                        }
+                        let allOn = selected == "all"
+                        Button { model.setMonitor("all") } label: {
+                            HStack {
+                                Image(systemName: "checkmark").opacity(allOn ? 1 : 0).font(.system(size: 11, weight: .bold))
+                                Text("All monitors")
+                                Spacer()
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(allOn ? Color.primary.opacity(0.12) : .clear))
+                        .accessibilityAddTraits(allOn ? .isSelected : [])
+                    }
+                }
             }
             PanelSection(title: "Remote resolution") {
                 let rows = model.resolutionRows
@@ -269,6 +309,7 @@ private struct QualityPicker: View {
                 .foregroundStyle(on ? Color.white : Color.primary)
                 .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.accentColor : Color.clear))
                 .help("\(q.kbps / 1000) Mbit/s; less only while the network needs it")
+                .accessibilityAddTraits(on ? .isSelected : [])
             }
         }
         .padding(2)

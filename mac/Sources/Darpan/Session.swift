@@ -37,6 +37,7 @@ final class Session: NSObject {
     private var bag = Set<AnyCancellable>()
     private var observers: [NSObjectProtocol] = []
     private var ticker: Timer?
+    private var tickerInterval: TimeInterval = 0
     private var ticks = 0
     private var ended = false
     private var sized = false
@@ -46,9 +47,10 @@ final class Session: NSObject {
     /// after `ok`) until it's resized by hand or a resolution is chosen here; then it's yours.
     private var followPicture = true
     private var sizedFor: DisplayMode?
-    /// Full-screen transitions resize the window too; only a resize the user starts counts.
+    /// Full-screen transitions and programmatic sizing resize the window too; only user resizes count.
     private var fullScreenMoving = false
     private var resizingByHand = false
+    private var isSizingProgrammatically = false
     /// The last `res.fit` sent: never sent twice (a failed one isn't retried in a loop, and another viewer's
     /// choice isn't fought), only a new size, a new scale, "This window" again or a new host session asks
     /// again. And the request waiting for the window to settle (each size is a mode switch on the Linux side).
@@ -162,44 +164,72 @@ final class Session: NSObject {
             self.fitAsked = nil
             self.requestFit()
         }
+        model.setMonitor = { [weak self] name in
+            guard let self else { return }
+            self.client.send(Msg.monitor(name))
+            self.followPicture = false
+            self.fitAsked = nil
+        }
+        model.setFitScale = { [weak self] scale in               // a new size for this computer: at once
+            guard let self else { return }
+            let backing = self.window.backingScaleFactor
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.ended else { return }
+                self.settings.setFitScale(self.address.origin, scale, backingScale: backing)
+                self.requestFit()
+            }
+        }
         model.sendCombo = { [weak self] codes in self?.keyboard.combo(codes) }
         model.setRemoteClipboard = { [weak self] text in
             self?.clipboard.setRemote(text)
             self?.content.toasts.show("Remote clipboard set")
         }
 
+        // Apply initial per-computer settings synchronously before `start()`, then handle
+        // subsequent edits on the next main run-loop turn (outside SwiftUI view updates).
+        let initial = computer.prefs
+        applyScaleMode(initial.scale)
+        client.setVideo(fps: initial.fps, bitrate: initial.quality, fullGPU: initial.fullGPU)
+        keyboard.translator.command = initial.command
+        video.wheel.speed = initial.scrollSpeed
+        video.wheel.invert = initial.invertScroll
+        content.toolbar.soundOn = initial.sound
+        applySound(initial.sound)
+        content.stats.isHidden = !initial.showStats
+        content.toolbar.statsOn = initial.showStats
+        if initial.showStats { _ = client.takeStats() }
+        updateTicker()
+
         let prefs = computer.$prefs
-        prefs.map(\.scale).removeDuplicates().sink { [weak self] in self?.applyScaleMode($0) }.store(in: &bag)
-        model.setFitScale = { [weak self] scale in               // a new size for this computer: at once
-            guard let self else { return }
-            self.settings.setFitScale(self.address.origin, scale)
-            self.requestFit()
-        }
-        settings.$names.combineLatest(settings.$emoji).dropFirst().sink { [weak self] _ in
-            DispatchQueue.main.async { if let self { self.window.title = self.settings.title(self.address.origin, original: self.ownName) } }
+        prefs.map(\.scale).removeDuplicates().dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.applyScaleMode($0) }.store(in: &bag)
+        settings.$names.combineLatest(settings.$emoji).dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            if let self { self.window.title = self.settings.title(self.address.origin, original: self.ownName) }
         }.store(in: &bag)
-        prefs.map { ($0.fps, $0.quality, $0.fullGPU) }.removeDuplicates(by: ==)
+        prefs.map { ($0.fps, $0.quality, $0.fullGPU) }.removeDuplicates(by: ==).dropFirst().receive(on: DispatchQueue.main)
             .sink { [weak self] fps, kbps, full in self?.client.setVideo(fps: fps, bitrate: kbps, fullGPU: full) }.store(in: &bag)
-        prefs.map(\.command).removeDuplicates().sink { [weak self] in self?.keyboard.translator.command = $0 }.store(in: &bag)
-        prefs.map { ($0.scrollSpeed, $0.invertScroll) }.removeDuplicates(by: ==).sink { [weak self] speed, invert in
-            self?.video.wheel.speed = speed
-            self?.video.wheel.invert = invert
-        }.store(in: &bag)
-        prefs.map(\.sound).removeDuplicates().sink { [weak self] on in
+        prefs.map(\.command).removeDuplicates().dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.keyboard.translator.command = $0 }.store(in: &bag)
+        prefs.map { ($0.scrollSpeed, $0.invertScroll) }.removeDuplicates(by: ==).dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] speed, invert in
+                self?.video.wheel.speed = speed
+                self?.video.wheel.invert = invert
+            }.store(in: &bag)
+        prefs.map(\.sound).removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] on in
             guard let self else { return }
             self.content.toolbar.soundOn = on
             self.applySound(on)
         }.store(in: &bag)
-        prefs.map(\.showStats).removeDuplicates().sink { [weak self] on in
+        prefs.map(\.showStats).removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] on in
             guard let self else { return }
             self.content.stats.isHidden = !on
             self.content.toolbar.statsOn = on
             if on { _ = self.client.takeStats() }        // start a fresh interval
-            DispatchQueue.main.async { self.updateTicker() }
+            self.updateTicker()
         }.store(in: &bag)
-        prefs.map(\.captureSystemKeys).removeDuplicates().dropFirst().sink { [weak self] on in
+        prefs.map(\.captureSystemKeys).removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] on in
             if on && !KeyboardCapture.accessibilityTrusted { KeyboardCapture.requestAccessibility() }
-            DispatchQueue.main.async { self?.updateTap() }
+            self?.updateTap()
         }.store(in: &bag)
 
         let nc = NotificationCenter.default
@@ -218,36 +248,6 @@ final class Session: NSObject {
             guard let self, self.isConnected else { return }
             self.clipboard.poll()                        // what was copied meanwhile (in another app, or from another computer)
         })
-        observers.append(nc.addObserver(forName: NSWindow.willStartLiveResizeNotification, object: window, queue: .main) {
-            [weak self] _ in
-            guard let self else { return }
-            self.resizingByHand = !self.fullScreenMoving && !self.window.styleMask.contains(.fullScreen)
-        })
-        observers.append(nc.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) {
-            [weak self] _ in
-            guard let self, self.resizingByHand else { return }
-            self.resizingByHand = false
-            self.followPicture = false                     // sized by hand: it stays that way
-        })
-        for name in [NSWindow.willEnterFullScreenNotification, NSWindow.willExitFullScreenNotification] {
-            observers.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in self?.fullScreenMoving = true })
-        }
-        observers.append(nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) {
-            [weak self] _ in self?.fullScreenMoving = false
-        })
-        observers.append(nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) {
-            [weak self] _ in
-            self?.fullScreenMoving = false
-            self?.followPictureNow()                       // the picture may have changed meanwhile
-            self?.requestFitSoon()
-        })
-        // The desktop follows this window's size, once it has settled (not during a live resize or a
-        // full-screen transition: each size is a mode switch on the Linux side).
-        // (A move to a screen of another density changes the pixels without a resize.)
-        for name in [NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification, NSWindow.didEnterFullScreenNotification,
-                     NSWindow.didChangeBackingPropertiesNotification] {
-            observers.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in self?.requestFitSoon() })
-        }
     }
 
     // MARK: - window
@@ -285,6 +285,8 @@ final class Session: NSObject {
         h = (h * k).rounded()
         let size = NSSize(width: max(window.minSize.width, w), height: max(window.minSize.height, h))
         sizedFor = mode
+        isSizingProgrammatically = true
+        defer { isSizingProgrammatically = false }
         guard window.isVisible else {
             window.setContentSize(size)
             window.center()
@@ -305,9 +307,12 @@ final class Session: NSObject {
     /// The window takes the picture's size, while it follows it (not in full screen: then on the way out).
     private func followPictureNow() {
         let s = video.streamSize
-        // (Not to a fit: the picture follows the window then, and one the host had to shrink, over 4096 a
-        // side, would shrink the window.)
-        guard followPicture, model.modes?.fitted == nil, s.width > 0, !window.styleMask.contains(.fullScreen) else { return }
+        // (Not to a fit, and not while window-fit is active on a host that supports it: the picture
+        // follows the window then, never the other way around.)
+        let canFit = !(model.modes?.fitScales.isEmpty ?? true)
+        guard Fit.shouldFollowPicture(followPicture: followPicture, fitsWindow: settings.fits(address.origin),
+                                      canFit: canFit, fitted: model.modes?.fitted != nil),
+              s.width > 0, !window.styleMask.contains(.fullScreen) else { return }
         let picture = DisplayMode(Int(s.width), Int(s.height))
         if picture != sizedFor { sizeWindow(for: picture) }
     }
@@ -320,6 +325,8 @@ final class Session: NSObject {
 
     private func requestFitSoon(after delay: TimeInterval = 1) {
         fitWork?.cancel()
+        fitWork = nil
+        guard window.occlusionState.contains(.visible) else { return }
         let w = DispatchWorkItem { [weak self] in self?.requestFit() }
         fitWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
@@ -330,14 +337,27 @@ final class Session: NSObject {
     private func requestFit() {
         fitWork?.cancel()
         fitWork = nil
-        guard settings.fits(address.origin), isConnected, let m = model.modes, !m.fitScales.isEmpty,
-              !window.inLiveResize, !fullScreenMoving,
-              let scale = Fit.scale(chosen: settings.fitScale(address.origin), backingScale: window.backingScaleFactor,
-                                    offered: m.fitScales)
+        guard settings.fits(address.origin), isConnected, window.occlusionState.contains(.visible),
+              let m = model.modes, !m.fitScales.isEmpty,
+              !window.inLiveResize, !fullScreenMoving, !isSizingProgrammatically
         else { return }
-        model.fitScale = scale
-        guard let want = Fit.request(pixels: video.pixelSize, scale: scale), !want.isAnswered(by: m.fitted),
-              want != fitAsked else { return }
+        // Don't switch Linux modes mid-titlebar-drag across monitors; wait until the drag ends.
+        if NSEvent.pressedMouseButtons != 0 {
+            requestFitSoon(after: 0.4)
+            return
+        }
+        let backing = window.backingScaleFactor
+        guard let scale = Fit.scale(chosen: settings.fitScale(address.origin, backingScale: backing),
+                                    backingScale: backing, offered: m.fitScales)
+        else { return }
+        if model.fitScale != scale { model.fitScale = scale }
+        guard let want = Fit.request(pixels: video.pixelSize, scale: scale) else { return }
+        if want.isAnswered(by: m.fitted) {
+            followPicture = false
+            fitAsked = want
+            return
+        }
+        guard want != fitAsked else { return }
         fitAsked = want
         followPicture = false                          // from now on the picture follows the window
         client.send(Msg.resFit(want))
@@ -353,8 +373,11 @@ final class Session: NSObject {
     private func finish(_ failure: Client.Failure?, closeWindow: Bool = true) {
         guard !ended else { return }
         ended = true
+        fitWork?.cancel()
+        fitWork = nil
         ticker?.invalidate()
         ticker = nil
+        tickerInterval = 0
         keyboard.invalidate()
         bag.removeAll()
         for o in observers { NotificationCenter.default.removeObserver(o) }
@@ -372,19 +395,24 @@ final class Session: NSObject {
         owner?.sessionDidEnd(self, failure: failure)
     }
 
-    /// Stats, the quality dot and the clipboard poll: twice a second, only while connected and
-    /// the window is visible.
+    /// Stats, the quality dot and the clipboard poll: twice a second while stats are shown (or logged),
+    /// once a second otherwise, and only while connected and the window is visible.
     private func updateTicker() {
         let want = !ended && isConnected && window.occlusionState.contains(.visible)
-        if want, ticker == nil {
-            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
-            t.tolerance = 0.1
-            RunLoop.main.add(t, forMode: .common)
-            ticker = t
-        } else if !want, let t = ticker {
-            t.invalidate()
+        guard want else {
+            ticker?.invalidate()
             ticker = nil
+            tickerInterval = 0
+            return
         }
+        let interval: TimeInterval = (computer.prefs.showStats || logStats) ? 0.5 : 1.0
+        guard ticker == nil || tickerInterval != interval else { return }
+        ticker?.invalidate()
+        tickerInterval = interval
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = interval * 0.2
+        RunLoop.main.add(t, forMode: .common)
+        ticker = t
     }
 
     private func tick() {
@@ -417,7 +445,7 @@ final class Session: NSObject {
         if let st = s.stream {
             lines.append("\(st.width)×\(st.height)  \(st.encoder)\(st.chroma == 444 ? " 4:4:4" : "")  \(Int(s.fps.rounded())) fps")
         }
-        lines.append(String(format: "video %.2f Mbps", s.mbps) + (s.host.map { String(format: "  target %.1f Mbps", $0.targetKbps / 1000) } ?? ""))
+        lines.append(String(format: "video %.2f Mbit/s", s.mbps) + (s.host.map { String(format: "  target %.1f Mbit/s", $0.targetKbps / 1000) } ?? ""))
         lines.append("rtt \(f(s.rtt, "%.1f")) ms  capture→display \(f(s.latency, "%.1f")) ms")
         lines.append(String(format: "decode %.2f ms", s.decodeMs) + (s.hardwareDecoder ? " (hardware)" : "")
                      + (s.host.map { String(format: "  host %.1f+%.1f ms", $0.captureMs, $0.encodeMs) } ?? ""))
@@ -438,6 +466,13 @@ final class Session: NSObject {
         case .display:
             client.send(Msg.modes)
             model.windowPixels = video.pixelSize
+            let backing = window.backingScaleFactor
+            if let offered = model.modes?.fitScales,
+               let scale = Fit.scale(chosen: settings.fitScale(address.origin, backingScale: backing),
+                                     backingScale: backing, offered: offered),
+               model.fitScale != scale {
+                model.fitScale = scale
+            }
             togglePanel(item, button, DisplayPanel(model: model, computer: computer))
         case .keys:
             model.accessibilityTrusted = KeyboardCapture.accessibilityTrusted
@@ -589,7 +624,7 @@ final class Session: NSObject {
     /// The Files window, when the host has the file API (§7.1); otherwise the plain upload.
     private func openFiles() {
         guard isConnected else { return }
-        guard caps.contains("fs") else { return sendFiles(nil) }
+        guard caps.contains("fs") else { return sendFiles() }
         if files == nil { files = FilesWindowController(title: "Files — \(window.title)") }
         files?.showWindow(nil)
         client.requestFiles()
@@ -602,7 +637,7 @@ final class Session: NSObject {
 
     @objc func showFiles(_ sender: Any?) { openFiles() }
 
-    @objc func sendFiles(_ sender: Any?) {
+    private func sendFiles() {
         guard isConnected, window.attachedSheet == nil else { return }
         let p = NSOpenPanel()
         p.allowsMultipleSelection = true
@@ -649,7 +684,7 @@ extension Session: NSMenuItemValidation {
         case #selector(toggleKeyboardCapture(_:)):
             item.title = keyboard.captureAll ? "Release Keyboard" : "Capture Keyboard"
         case #selector(sendKeyCombo(_:)), #selector(chooseResolution(_:)), #selector(typeClipboard(_:)),
-             #selector(sendClipboardToRemote(_:)), #selector(sendFiles(_:)), #selector(showFiles(_:)):
+             #selector(sendClipboardToRemote(_:)), #selector(showFiles(_:)):
             return live
         case #selector(copyRemoteClipboard(_:)): return !clipboard.remote.isEmpty
         default: break
@@ -718,6 +753,7 @@ extension Session: ClientDelegate {
             clipboard.received(text, initial: initial)
         case .modes(let m):
             model.modes = m
+            if m.fitted != nil { followPicture = false }
             applyScaleMode(computer.prefs.scale)
             requestFitSoon()
         case .notice(let text, let error):
@@ -755,7 +791,14 @@ extension Session: NSWindowDelegate {
     func windowDidChangeOcclusionState(_ n: Notification) {
         let visible = window.occlusionState.contains(.visible)
         client.setVideoActive(visible)                   // hidden → `stop`: the host encoder idles
-        if !visible { releaseInput() }
+        if !visible {
+            fitWork?.cancel()
+            fitWork = nil
+            releaseInput()
+        } else if settings.fits(address.origin) {
+            fitAsked = nil
+            requestFitSoon()
+        }
         updateTicker()
     }
 
@@ -776,8 +819,49 @@ extension Session: NSWindowDelegate {
         finish(nil, closeWindow: false)
     }
 
-    func windowDidEnterFullScreen(_ n: Notification) { content.toolbar.isFullScreen = true }
-    func windowDidExitFullScreen(_ n: Notification) { content.toolbar.isFullScreen = false }
+    func windowWillStartLiveResize(_ n: Notification) {
+        resizingByHand = !fullScreenMoving && !window.styleMask.contains(.fullScreen)
+    }
+
+    func windowDidEndLiveResize(_ n: Notification) {
+        if resizingByHand {
+            resizingByHand = false
+            followPicture = false                        // sized by hand: it stays that way
+        }
+        requestFitSoon()
+    }
+
+    func windowDidResize(_ n: Notification) {
+        guard !isSizingProgrammatically else { return }
+        requestFitSoon()
+    }
+
+    func windowDidChangeBackingProperties(_ n: Notification) {
+        guard !isSizingProgrammatically else { return }
+        requestFitSoon()
+    }
+
+    func windowDidChangeScreen(_ n: Notification) {
+        guard !isSizingProgrammatically else { return }
+        requestFitSoon()
+    }
+
+    func windowWillEnterFullScreen(_ n: Notification) { fullScreenMoving = true }
+
+    func windowDidEnterFullScreen(_ n: Notification) {
+        fullScreenMoving = false
+        content.toolbar.isFullScreen = true
+        requestFitSoon()
+    }
+
+    func windowWillExitFullScreen(_ n: Notification) { fullScreenMoving = true }
+
+    func windowDidExitFullScreen(_ n: Notification) {
+        fullScreenMoving = false
+        content.toolbar.isFullScreen = false
+        if !settings.fits(address.origin) { followPictureNow() }
+        requestFitSoon()
+    }
 }
 
 extension Session: NSPopoverDelegate {

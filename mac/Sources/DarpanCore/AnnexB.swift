@@ -69,8 +69,12 @@ public enum AnnexB {
             default: size += 4 + r.count
             }
         }
-        var avcc = Data(count: size)
-        avcc.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+        let avcc: Data
+        if size == 0 {
+            avcc = Data()
+        } else {
+            let buf = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 1)
+            let dst = buf.assumingMemoryBound(to: UInt8.self)
             var o = 0
             for (k, r) in nals.enumerated() {
                 let t = types[k]
@@ -78,10 +82,10 @@ public enum AnnexB {
                 let l = UInt32(r.count)
                 dst[o] = UInt8(l >> 24); dst[o + 1] = UInt8((l >> 16) & 0xFF)
                 dst[o + 2] = UInt8((l >> 8) & 0xFF); dst[o + 3] = UInt8(l & 0xFF)
-                dst.baseAddress!.advanced(by: o + 4).copyMemory(from: b.baseAddress!.advanced(by: r.lowerBound),
-                                                                 byteCount: r.count)
+                buf.advanced(by: o + 4).copyMemory(from: b.baseAddress!.advanced(by: r.lowerBound), byteCount: r.count)
                 o += 4 + r.count
             }
+            avcc = Data(bytesNoCopy: buf, count: size, deallocator: .custom({ p, _ in p.deallocate() }))
         }
         func copy(_ r: Range<Int>?) -> Data? {
             guard let r else { return nil }
@@ -92,6 +96,69 @@ public enum AnnexB {
 
     public static func accessUnit(_ d: Data) -> AccessUnit {
         d.withUnsafeBytes { accessUnit($0) }
+    }
+
+    /// Converts an Annex-B access unit starting at `offset` in `d` into parameter sets and an AVCC
+    /// payload. When the kept NAL units are contiguous and each preceded by a 4-byte start code
+    /// (the normal host output), patches the start codes into length prefixes in place with no
+    /// payload copy; otherwise falls back to `accessUnit(_:)`.
+    public static func accessUnitInPlace(_ d: inout Data, offset: Int = 0) -> AccessUnit {
+        guard offset >= 0, offset < d.count else {
+            return AccessUnit(sps: nil, pps: nil, avcc: Data(), nalTypes: [])
+        }
+        var sps: Data?, pps: Data?
+        var types: [UInt8] = []
+        var kept: [Range<Int>] = []
+        var canPatch = true
+        d.withUnsafeBytes { raw in
+            let b = UnsafeRawBufferPointer(rebasing: raw[offset...])
+            let nals = split(b)
+            types.reserveCapacity(nals.count)
+            kept.reserveCapacity(nals.count)
+            var spsRange: Range<Int>?, ppsRange: Range<Int>?
+            for r in nals {
+                let t = b[r.lowerBound] & 0x1F
+                types.append(t)
+                switch t {
+                case NALType.sps: spsRange = r
+                case NALType.pps: ppsRange = r
+                case NALType.aud: break
+                default:
+                    if kept.isEmpty {
+                        if r.lowerBound < 4 || b[r.lowerBound - 4] != 0 || b[r.lowerBound - 3] != 0
+                            || b[r.lowerBound - 2] != 0 || b[r.lowerBound - 1] != 1 {
+                            canPatch = false
+                        }
+                    } else if r.lowerBound != kept[kept.count - 1].upperBound + 4 {
+                        canPatch = false
+                    }
+                    kept.append(r)
+                }
+            }
+            if let r = spsRange, let base = b.baseAddress {
+                sps = Data(bytes: base.advanced(by: r.lowerBound), count: r.count)
+            }
+            if let r = ppsRange, let base = b.baseAddress {
+                pps = Data(bytes: base.advanced(by: r.lowerBound), count: r.count)
+            }
+        }
+        guard canPatch, !kept.isEmpty else {
+            return d.withUnsafeBytes { raw in
+                accessUnit(UnsafeRawBufferPointer(rebasing: raw[offset...]))
+            }
+        }
+        d.withUnsafeMutableBytes { raw in
+            let dst = raw.baseAddress!.assumingMemoryBound(to: UInt8.self).advanced(by: offset)
+            for r in kept {
+                let o = r.lowerBound - 4
+                let l = UInt32(r.count)
+                dst[o] = UInt8(l >> 24); dst[o + 1] = UInt8((l >> 16) & 0xFF)
+                dst[o + 2] = UInt8((l >> 8) & 0xFF); dst[o + 3] = UInt8(l & 0xFF)
+            }
+        }
+        let start = d.startIndex + offset + kept[0].lowerBound - 4
+        let end = d.startIndex + offset + kept[kept.count - 1].upperBound
+        return AccessUnit(sps: sps, pps: pps, avcc: d[start..<end], nalTypes: types)
     }
 
     /// AVCC (length-prefixed, `lengthSize` bytes) → Annex-B with 4-byte start codes.

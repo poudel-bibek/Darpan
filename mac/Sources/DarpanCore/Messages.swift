@@ -39,6 +39,7 @@ public enum Msg {
     public static func res(w: Int, h: Int) -> String { #"{"t":"res","w":\#(w),"h":\#(h)}"# }
     public static let resNative = #"{"t":"res","native":true}"#
     public static func resFit(_ f: Fit) -> String { #"{"t":"res","fit":[\#(f.w),\#(f.h)],"scale":\#(f.scale)}"# }
+    public static func monitor(_ name: String) -> String? { json(["t": "monitor", "name": name]) }
     public static let modes = #"{"t":"modes"}"#
     public static let rel = #"{"t":"rel"}"#
     public static let kf = #"{"t":"kf"}"#
@@ -144,6 +145,21 @@ public struct Incoming {
 
     public func modes(_ key: String) -> [DisplayMode] {
         (fields[key] as? [Any])?.compactMap(Self.mode) ?? []
+    }
+
+    public func monitors(_ key: String) -> [MonitorInfo]? {
+        guard let list = fields[key] as? [Any] else { return nil }
+        var out: [MonitorInfo] = []
+        for item in list {
+            guard let d = item as? [String: Any] else { continue }
+            let o = Incoming(type: "", fields: d)
+            guard let name = o.string("name"), !name.isEmpty,
+                  let x = o.int("x"), let y = o.int("y"),
+                  let w = o.int("w"), let h = o.int("h"),
+                  w > 0, h > 0, w < 1 << 16, h < 1 << 16 else { continue }
+            out.append(MonitorInfo(name: name, x: x, y: y, w: w, h: h, primary: o.bool("primary") ?? false))
+        }
+        return out
     }
 
     static func mode(_ any: Any?) -> DisplayMode? {

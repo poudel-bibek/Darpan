@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DarpanCore
 import SwiftUI
 
@@ -11,7 +12,17 @@ protocol ConnectHandler: AnyObject {
 
 /// State of the connect window.
 final class ConnectModel: ObservableObject {
-    @Published var address = "" { didSet { if address != oldValue { refreshSavedKey() } } }
+    @Published var address = "" {
+        didSet {
+            if address != oldValue {
+                let addr = address
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.address == addr else { return }
+                    self.refreshSavedKey()
+                }
+            }
+        }
+    }
     @Published var password = ""
     @Published private(set) var connecting = false
     /// Computers with a window of their own right now (several can be open at once).
@@ -19,6 +30,8 @@ final class ConnectModel: ObservableObject {
     @Published private(set) var message = ""
     @Published private(set) var isError = false
     @Published private(set) var hasSavedKey = false
+    /// Cached Keychain presence per origin so SwiftUI body never calls `SecItemCopyMatching`.
+    @Published private(set) var savedOrigins: Set<String> = []
     @Published private(set) var showTailscaleHint = false
     /// Seconds until the remote computer accepts another attempt.
     @Published private(set) var countdown = 0
@@ -38,11 +51,32 @@ final class ConnectModel: ObservableObject {
     private var attempt = 0
     /// The current attempt got as far as creating a session (only then does Cancel end one).
     private var launched = false
+    private var knownOrigins: Set<String> = []
 
     init() {
         firstRun = Settings.shared.hosts.isEmpty && !Tailnet.hasState
         address = settings.hosts.first ?? ""
-        refreshSavedKey()
+        refreshSavedKeys()
+    }
+
+    func isSaved(_ origin: String) -> Bool { savedOrigins.contains(origin) }
+
+    func syncSavedOrigins(_ origins: [String]) {
+        let added = origins.filter { !knownOrigins.contains($0) }
+        guard !added.isEmpty else { return }
+        knownOrigins.formUnion(added)
+        var next = savedOrigins
+        for origin in added where Keychain.contains(origin) { next.insert(origin) }
+        if next != savedOrigins { savedOrigins = next }
+    }
+
+    func refreshSavedKeys() {
+        var all = knownOrigins.union(settings.hosts)
+        if let parsed = try? HostAddress(parsing: address) { all.insert(parsed.origin) }
+        let next = Set(all.filter { Keychain.contains($0) })
+        if next != savedOrigins { savedOrigins = next }
+        let currentSaved = (try? HostAddress(parsing: address)).map { next.contains($0.origin) } ?? false
+        if currentSaved != hasSavedKey { hasSavedKey = currentSaved }
     }
 
     /// At launch: DARPAN_URL (+ DARPAN_PASSWORD, never stored) for testing, otherwise the last
@@ -55,6 +89,7 @@ final class ConnectModel: ObservableObject {
                 connect(remember: nil, keychain: false)     // a test run: leave saved sign-ins alone
                 return
             }
+            refreshSavedKey()
         }
         #if DEBUG
         // Test builds never read a saved sign-in on their own: each rebuilt binary would make
@@ -151,7 +186,15 @@ final class ConnectModel: ObservableObject {
         if connectedOrigins.contains(origin) { return handler?.show(origin) ?? () }
         address = origin
         password = ""
-        if Keychain.contains(origin) {
+        knownOrigins.insert(origin)
+        let saved = Keychain.contains(origin)
+        if saved {
+            if !savedOrigins.contains(origin) { savedOrigins.insert(origin) }
+        } else if savedOrigins.contains(origin) {
+            savedOrigins.remove(origin)
+        }
+        if saved != hasSavedKey { hasSavedKey = saved }
+        if saved {
             selected = nil
             connect()
         } else {
@@ -176,7 +219,7 @@ final class ConnectModel: ObservableObject {
     func ended(_ failure: Client.Failure?, wasConnected: Bool, name: String? = nil) {
         connecting = false
         launched = false
-        refreshSavedKey()
+        refreshSavedKeys()
         guard let failure else {
             show(!wasConnected ? "" : name.map { "Disconnected from \($0)." } ?? "Disconnected.", error: false)
             return
@@ -203,19 +246,21 @@ final class ConnectModel: ObservableObject {
     func connected() {
         connecting = false
         launched = false
+        refreshSavedKeys()
         show("", error: false)
     }
 
     func forgetSavedKey() {
         guard let a = try? HostAddress(parsing: address) else { return }
         Keychain.delete(a.origin)
-        refreshSavedKey()
+        refreshSavedKeys()
     }
 
     func removeFromList(_ origin: String) {
         Keychain.delete(origin)
         settings.forgetHost(origin)
-        refreshSavedKey()
+        knownOrigins.remove(origin)
+        refreshSavedKeys()
     }
 
     private func showFailure() {
@@ -241,7 +286,16 @@ final class ConnectModel: ObservableObject {
     }
 
     private func refreshSavedKey() {
-        hasSavedKey = (try? HostAddress(parsing: address)).map { Keychain.contains($0.origin) } ?? false
+        let origin = (try? HostAddress(parsing: address))?.origin
+        let saved = origin.map { Keychain.contains($0) } ?? false
+        if saved != hasSavedKey { hasSavedKey = saved }
+        if let origin {
+            if saved {
+                if !savedOrigins.contains(origin) { savedOrigins.insert(origin) }
+            } else if savedOrigins.contains(origin) {
+                savedOrigins.remove(origin)
+            }
+        }
     }
 }
 
@@ -364,7 +418,11 @@ struct ConnectView: View {
         .padding(24)
         .frame(width: 360)
         .onChange(of: model.focusPassword) { focus = .password }
-        .onChange(of: settings.network) { if settings.network == .builtIn { net.start() } }
+        .onChange(of: settings.network) {
+            if settings.network == .builtIn {
+                DispatchQueue.main.async { net.start() }
+            }
+        }
     }
 
     // MARK: - not signed in to the private network
@@ -431,7 +489,7 @@ struct ConnectView: View {
     }
 
     private func row(_ c: Discovery.Computer) -> some View {
-        let saved = Keychain.contains(c.origin)
+        let saved = model.isSaved(c.origin)
         let busy = model.connecting && model.address == c.origin
         return Button { model.open(c.origin) } label: {
             HStack(spacing: 10) {
@@ -651,9 +709,12 @@ private struct RenameComputer: View {
     }
 }
 
-final class ConnectWindowController: NSWindowController {
+final class ConnectWindowController: NSWindowController, NSWindowDelegate {
     let model = ConnectModel()
     private let discovery = Discovery()
+    private var bag = Set<AnyCancellable>()
+    private var watching = false
+    private var discovering = false
 
     init() {
         let host = NSHostingController(rootView: ConnectView(model: model, discovery: discovery))
@@ -667,25 +728,35 @@ final class ConnectWindowController: NSWindowController {
         w.isRestorable = false
         w.tabbingMode = .disallowed
         super.init(window: w)
+        w.delegate = self
         w.center()
-        // Tailnet status is polled only while this window is on screen.
-        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w,
-                                               queue: .main) { [weak self] _ in self?.visibilityChanged() }
+        discovery.$computers.receive(on: DispatchQueue.main).sink { [weak self] list in
+            self?.model.syncSavedOrigins(list.map(\.origin))
+        }.store(in: &bag)
     }
 
-    private var watching = false
+    func windowDidChangeOcclusionState(_ n: Notification) { updateActivity() }
+    func windowDidBecomeKey(_ n: Notification) { updateActivity() }
+    func windowDidResignKey(_ n: Notification) { updateActivity() }
+    func windowDidBecomeMain(_ n: Notification) { updateActivity() }
+    func windowDidResignMain(_ n: Notification) { updateActivity() }
 
-    private func visibilityChanged() {
+    private func updateActivity() {
         let visible = window?.occlusionState.contains(.visible) ?? false
-        guard visible != watching else { return }
-        watching = visible
-        if visible {
-            if Settings.shared.network == .builtIn { Tailnet.shared.start() }
-            Tailnet.shared.watch()
-            discovery.start()
-        } else {
-            Tailnet.shared.unwatch()
-            discovery.stop()
+        let focused = visible && ((window?.isKeyWindow ?? false) || (window?.isMainWindow ?? false))
+        if visible != watching {
+            watching = visible
+            if visible {
+                if Settings.shared.network == .builtIn { Tailnet.shared.start() }
+                Tailnet.shared.watch()
+                model.refreshSavedKeys()
+            } else {
+                Tailnet.shared.unwatch()
+            }
+        }
+        if focused != discovering {
+            discovering = focused
+            if focused { discovery.start() } else { discovery.stop() }
         }
     }
 

@@ -23,6 +23,28 @@ public struct DisplayMode: Hashable, CustomStringConvertible {
     }
 }
 
+/// One active monitor reported in `modes.monitors` (PROTOCOL.md §8).
+public struct MonitorInfo: Hashable, Identifiable {
+    public let name: String
+    public let x: Int
+    public let y: Int
+    public let w: Int
+    public let h: Int
+    public let primary: Bool
+
+    public var id: String { name }
+    public var resolution: String { "\(w)×\(h)" }
+
+    public init(name: String, x: Int, y: Int, w: Int, h: Int, primary: Bool = false) {
+        self.name = name
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.primary = primary
+    }
+}
+
 /// The host's desktop made exactly the viewer's size, drawn at a GNOME scale (PROTOCOL.md §8, `res.fit`):
 /// one remote pixel per device pixel, so nothing is scaled on the way.
 public struct Fit: Equatable, CustomStringConvertible {
@@ -56,5 +78,31 @@ public struct Fit: Equatable, CustomStringConvertible {
         if offered.contains(chosen) { return chosen }
         let natural = backingScale >= 2 ? 200 : 100
         return offered.contains(natural) ? natural : offered.first
+    }
+
+    /// Display density bucket for per-screen scale memory (`"2x"` on Retina, `"1x"` on 1× displays).
+    public static func densityKey(backingScale: CGFloat) -> String {
+        backingScale >= 2 ? "2x" : "1x"
+    }
+
+    /// Storage key for a computer's chosen fit scale at a given display density.
+    public static func scaleKey(origin: String, backingScale: CGFloat) -> String {
+        "\(origin)@\(densityKey(backingScale: backingScale))"
+    }
+
+    /// Saved scale (%) for `origin` on a display with `backingScale`, or 0 (use natural).
+    /// Reads the density-keyed entry first; falls back to legacy un-keyed `stored[origin]` unless it
+    /// looks like a Retina scale (>= 150 %) on a 1× display.
+    public static func chosenScale(origin: String, backingScale: CGFloat, stored: [String: Int]) -> Int {
+        if let s = stored[scaleKey(origin: origin, backingScale: backingScale)] { return s }
+        if let legacy = stored[origin], backingScale >= 2 || legacy < 150 { return legacy }
+        return 0
+    }
+
+    /// Whether the viewer window should resize itself to match incoming picture dimensions.
+    /// Never when the desktop is fitted to the window, or when window-fit is enabled on a host
+    /// that supports it (then the picture follows the window, not the other way around).
+    public static func shouldFollowPicture(followPicture: Bool, fitsWindow: Bool, canFit: Bool, fitted: Bool) -> Bool {
+        followPicture && !fitted && !(fitsWindow && canFit)
     }
 }
