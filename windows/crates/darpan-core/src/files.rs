@@ -136,7 +136,25 @@ pub struct FileNames;
 impl FileNames {
     /// Picks a free name: `"name (1).ext"`, `"name (2).ext"`, ... matching the host's `exists=rename`.
     pub fn unique(name: &str, taken: &HashSet<String>) -> String {
-        if !taken.contains(name) {
+        Self::unique_with_case(name, taken, false)
+    }
+
+    /// Picks a free name, comparing against `taken` case-insensitively when `case_insensitive`
+    /// is true (for local Windows destinations). `taken` may contain original-case or lowercased names.
+    pub fn unique_with_case(
+        name: &str,
+        taken: &HashSet<String>,
+        case_insensitive: bool,
+    ) -> String {
+        let is_taken = |cand: &str| -> bool {
+            if case_insensitive {
+                let lower = cand.to_lowercase();
+                taken.contains(&lower) || taken.iter().any(|t| t.to_lowercase() == lower)
+            } else {
+                taken.contains(cand)
+            }
+        };
+        if !is_taken(name) {
             return name.to_string();
         }
         let (stem, suffix) = match name.rfind('.') {
@@ -145,7 +163,7 @@ impl FileNames {
         };
         for n in 1u64.. {
             let candidate = format!("{stem} ({n}){suffix}");
-            if !taken.contains(&candidate) {
+            if !is_taken(&candidate) {
                 return candidate;
             }
         }
@@ -417,6 +435,7 @@ pub struct TransferItem {
 struct BatchState {
     taken: Option<HashSet<String>>,
     for_all: Option<Conflict>,
+    case_insensitive: bool,
 }
 
 enum Job {
@@ -443,6 +462,7 @@ pub struct Transfers {
     next_id: u64,
     next_batch_id: u64,
     max_retries: u32,
+    local_case_insensitive: bool,
 }
 
 impl Default for Transfers {
@@ -461,7 +481,14 @@ impl Transfers {
             next_id: 1,
             next_batch_id: 1,
             max_retries: 2,
+            local_case_insensitive: cfg!(windows),
         }
+    }
+
+    /// Overrides case-insensitive local conflict detection (defaults to `cfg!(windows)`).
+    pub fn with_local_case_insensitive(mut self, yes: bool) -> Self {
+        self.local_case_insensitive = yes;
+        self
     }
 
     pub fn items(&self) -> &[TransferItem] {
@@ -473,7 +500,8 @@ impl Transfers {
     }
 
     pub fn enqueue_send(&mut self, local_paths: &[PathBuf], remote_folder: &str) {
-        let batch_id = self.new_batch();
+        // Remote host is Linux (case-sensitive filesystem).
+        let batch_id = self.new_batch(false);
         for p in local_paths {
             let name = p
                 .file_name()
@@ -500,7 +528,7 @@ impl Transfers {
         remote_folder: &str,
         local_folder: &Path,
     ) {
-        let batch_id = self.new_batch();
+        let batch_id = self.new_batch(self.local_case_insensitive);
         for e in entries {
             if e.kind == FileKind::Other || !FileNames::is_safe_relative(&e.name, false) {
                 continue;
@@ -569,7 +597,7 @@ impl Transfers {
         }
     }
 
-    fn new_batch(&mut self) -> u64 {
+    fn new_batch(&mut self, case_insensitive: bool) -> u64 {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
         self.batches.insert(
@@ -577,6 +605,7 @@ impl Transfers {
             BatchState {
                 taken: None,
                 for_all: None,
+                case_insensitive,
             },
         );
         id
@@ -634,9 +663,12 @@ impl Transfers {
         F: FnMut(&str, bool) -> (Conflict, bool),
     {
         let batch = self.batches.get_mut(&batch_id)?;
+        let ci = batch.case_insensitive;
+        let key_of = |s: &str| if ci { s.to_lowercase() } else { s.to_string() };
         let taken = batch.taken.get_or_insert_with(HashSet::new);
-        if !taken.contains(name) {
-            taken.insert(name.to_string());
+        let key = key_of(name);
+        if !taken.contains(&key) {
+            taken.insert(key);
             return Some((name.to_string(), false));
         }
         let choice = match batch.for_all {
@@ -653,8 +685,8 @@ impl Transfers {
             Conflict::Skip => None,
             Conflict::Replace => Some((name.to_string(), true)),
             Conflict::KeepBoth => {
-                let unique = FileNames::unique(name, taken);
-                taken.insert(unique.clone());
+                let unique = FileNames::unique_with_case(name, taken, ci);
+                taken.insert(key_of(&unique));
                 Some((unique, false))
             }
         }
@@ -813,11 +845,16 @@ impl Transfers {
         F: FnMut(&str, bool) -> (Conflict, bool),
     {
         if self.batches.get(&batch_id).and_then(|b| b.taken.as_ref()).is_none() {
+            let ci = self
+                .batches
+                .get(&batch_id)
+                .map(|b| b.case_insensitive)
+                .unwrap_or(false);
             let mut local_names = HashSet::new();
             if let Ok(rd) = fs::read_dir(local_folder) {
                 for ent in rd.flatten() {
                     if let Some(s) = ent.file_name().to_str() {
-                        local_names.insert(s.to_string());
+                        local_names.insert(if ci { s.to_lowercase() } else { s.to_string() });
                     }
                 }
             }
@@ -1438,6 +1475,69 @@ mod tests {
             .iter()
             .any(|i| i.name == "../up" || i.name == "/etc/x"));
         assert!(!tmp.join("escaped.txt").exists() && !evil.join("proj").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn receive_conflicts_case_insensitive_on_windows_send_stays_case_sensitive() {
+        let tmp = temp_dir("ci");
+        let host_dir = tmp.join("host");
+        let local_dir = tmp.join("local");
+        fs::create_dir_all(host_dir.join("srv")).unwrap();
+        fs::create_dir_all(&local_dir).unwrap();
+
+        // Local directory already has Report.txt and REPORT (1).txt.
+        fs::write(local_dir.join("Report.txt"), b"existing").unwrap();
+        fs::write(local_dir.join("REPORT (1).txt"), b"existing-1").unwrap();
+        // Remote Linux folder has report.txt plus two case-colliding files dup.txt and DUP.txt.
+        fs::write(host_dir.join("srv/report.txt"), b"new-report").unwrap();
+        fs::write(host_dir.join("srv/dup.txt"), b"lower").unwrap();
+        fs::write(host_dir.join("srv/DUP.txt"), b"upper").unwrap();
+
+        let mut remote = FolderRemote::new(host_dir.clone());
+        let mut rx = Transfers::new().with_local_case_insensitive(true);
+        let mut asked = Vec::new();
+        rx.enqueue_receive(
+            &[
+                FileEntry::new("report.txt", FileKind::File, 10, 0, false),
+                FileEntry::new("dup.txt", FileKind::File, 5, 0, false),
+                FileEntry::new("DUP.txt", FileKind::File, 5, 0, false),
+            ],
+            "/srv",
+            &local_dir,
+        );
+        rx.run_all(&mut remote, |name, _| {
+            asked.push(name.to_string());
+            (Conflict::KeepBoth, false)
+        });
+        assert_eq!(asked, vec!["report.txt", "DUP.txt"]);
+        assert_eq!(
+            fs::read_to_string(local_dir.join("Report.txt")).unwrap(),
+            "existing"
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("report (2).txt")).unwrap(),
+            "new-report"
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("dup.txt")).unwrap(),
+            "lower"
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("DUP (1).txt")).unwrap(),
+            "upper"
+        );
+
+        // Sending to Linux stays case-sensitive: sending Report.txt when report.txt exists
+        // on remote must NOT conflict.
+        let mut send_asked = Vec::new();
+        rx.enqueue_send(&[local_dir.join("Report.txt")], "/srv");
+        rx.run_all(&mut remote, |name, _| {
+            send_asked.push(name.to_string());
+            (Conflict::Skip, false)
+        });
+        assert!(send_asked.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -341,9 +341,14 @@ class FakeHost:
         self.pictures = split_h264_pictures(fixture_bytes)
         if not self.pictures:
             raise ValueError(f"fixture has no H.264 pictures: {fixture_path}")
-        self.native = (640, 360)
+        # Keep announced screen/modes/stream dimensions strictly aligned with the encoded fixture.
+        self.fixture_size = (640, 360)
+        self.fixtures_by_size: dict[tuple[int, int], list[tuple[bytes, bool]]] = {
+            self.fixture_size: self.pictures
+        }
+        self.native = self.fixture_size
         self.size = self.native
-        self.available_modes = [(2560, 1440), (1920, 1080), (1280, 720), (640, 360)]
+        self.available_modes = sorted(self.fixtures_by_size.keys(), reverse=True)
         self.fit_scales = [100, 125, 150, 175, 200]
         self.fitted: list[int] | None = None
         self.monitors = [
@@ -430,7 +435,10 @@ class FakeHost:
             if "x" in arg:
                 w_s, h_s = arg.split("x", 1)
                 if w_s.isdigit() and h_s.isdigit():
-                    self.size = (int(w_s), int(h_s))
+                    req_size = (int(w_s), int(h_s))
+                    if req_size in self.fixtures_by_size:
+                        self.size = req_size
+                        self.pictures = self.fixtures_by_size[req_size]
             for s in list(self.sessions):
                 s.send_json(self.modes_message(s.monitor))
         elif cmd in ("notice", "error"):
@@ -986,28 +994,32 @@ class FakeSession:
             name = m.get("name")
             valid = {"all"} | {mon["name"] for mon in self.host.monitors}
             if isinstance(name, str) and name in valid:
-                self.monitor = name
-                self.host.active_monitor = name
-                if name == "all":
-                    self.host.size = (1280, 360)
-                else:
+                target_size = self.host.fixture_size
+                if name != "all":
                     for mon in self.host.monitors:
                         if mon["name"] == name:
-                            self.host.size = (mon["w"], mon["h"])
+                            target_size = (mon["w"], mon["h"])
                             break
+                if target_size not in self.host.fixtures_by_size:
+                    self.send_json({"t": "notice", "level": "error", "text": f"monitor {name}: no fixture for {target_size[0]}x{target_size[1]}"})
+                    return
+                self.monitor = name
+                self.host.active_monitor = name
+                self.host.size = target_size
+                self.host.pictures = self.host.fixtures_by_size[target_size]
                 self.send_json({"t": "screen", "w": self.host.size[0], "h": self.host.size[1]})
                 self.send_json(self.host.modes_message(self.monitor))
                 if self.streaming:
                     self._start_video()
         elif t == "res":
             if isinstance(m.get("fit"), list) and len(m["fit"]) == 2:
-                fw, fh = int(m["fit"][0]), int(m["fit"][1])
                 scale = int(m.get("scale", 200))
-                k = min(1.0, 4096.0 / max(1, fw, fh))
-                w = int(fw * k) // 2 * 2
-                h = int(fh * k) // 2 * 2
+                # FakeHost replays a pre-encoded fixture: clamp fit dimensions to fixture_size so
+                # fitted, screen, and stream always match the encoded H.264 picture dimensions.
+                w, h = self.host.fixture_size
                 self.host.fitted = [w, h, scale]
                 self.host.size = (w, h)
+                self.host.pictures = self.host.fixtures_by_size[(w, h)]
                 self.send_json({"t": "screen", "w": w, "h": h})
                 self.send_json(self.host.modes_message(self.monitor))
                 if self.streaming:
@@ -1015,13 +1027,21 @@ class FakeSession:
             elif m.get("native") is True:
                 self.host.fitted = None
                 self.host.size = self.host.native
+                self.host.pictures = self.host.fixtures_by_size[self.host.native]
                 self.send_json({"t": "screen", "w": self.host.size[0], "h": self.host.size[1]})
                 self.send_json(self.host.modes_message(self.monitor))
                 if self.streaming:
                     self._start_video()
             elif isinstance(m.get("w"), int) and isinstance(m.get("h"), int):
+                req_size = (m["w"], m["h"])
+                if req_size not in self.host.fixtures_by_size:
+                    self.send_json(
+                        {"t": "notice", "level": "error", "text": f"resolution change failed: no mode {m['w']}x{m['h']}"}
+                    )
+                    return
                 self.host.fitted = None
-                self.host.size = (m["w"], m["h"])
+                self.host.size = req_size
+                self.host.pictures = self.host.fixtures_by_size[req_size]
                 self.send_json({"t": "screen", "w": self.host.size[0], "h": self.host.size[1]})
                 self.send_json(self.host.modes_message(self.monitor))
                 if self.streaming:
@@ -1284,7 +1304,7 @@ async def run_self_check() -> int:
                     break
         check("monitor switch restarts stream", got_mon and got_new_stream, f"new_stream={sid}")
 
-        # 6. stop video + ping/pong + res.fit
+        # 6. stop video + ping/pong + res.fit (consistent with 640x360 fixture)
         ws.send_json({"t": "stop"})
         ws.send_json({"t": "ping", "c": 123.45})
         ws.send_json({"t": "res", "fit": [1280, 720], "scale": 150})
@@ -1297,7 +1317,7 @@ async def run_self_check() -> int:
                 o = json.loads(item[1].decode())
                 if o.get("t") == "pong" and o.get("c") == 123.45:
                     got_pong = True
-                if o.get("t") == "modes" and o.get("fitted") == [1280, 720, 150]:
+                if o.get("t") == "modes" and o.get("fitted") == [640, 360, 150]:
                     got_fit = True
                 if got_pong and got_fit:
                     break

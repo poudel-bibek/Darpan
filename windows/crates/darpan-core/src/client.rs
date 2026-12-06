@@ -298,6 +298,12 @@ impl SessionEngine {
 
     pub fn disconnect(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
+        self.ever_connected = false;
+        self.asleep = false;
+        self.reconnect_held = false;
+        self.host_restarting = false;
+        self.retry = 0;
+        self.password = None;
         self.teardown(&mut out);
         self.set_state(State::Idle, &mut out);
         out
@@ -665,7 +671,7 @@ impl SessionEngine {
 
     pub fn sleep(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
-        if self.asleep || (!self.ever_connected && self.state == State::Idle) {
+        if self.asleep || self.state == State::Idle {
             return out;
         }
         self.asleep = true;
@@ -1110,6 +1116,16 @@ mod tests {
             .any(|a| matches!(a, Action::ScheduleReconnect { .. })));
         let acts = eng.wake(5000.0);
         assert!(acts.contains(&Action::OpenSocket { initial: false }));
+
+        // Explicit disconnect clears reconnect lifecycle so sleep/wake never reopen Idle.
+        eng.screens_slept();
+        let _ = eng.on_closed(None, None);
+        let _ = eng.disconnect();
+        assert_eq!(eng.state(), &State::Idle);
+        assert!(eng.wake(6000.0).is_empty());
+        assert!(eng.sleep().is_empty());
+        assert!(eng.wake(7000.0).is_empty());
+        assert_eq!(eng.state(), &State::Idle);
     }
 
     #[test]
