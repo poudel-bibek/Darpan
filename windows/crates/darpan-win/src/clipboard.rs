@@ -20,6 +20,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 struct PrivacyFormats {
     exclude_monitor: u32,
     can_history: u32,
+    can_cloud: u32,
 }
 
 fn privacy_formats() -> &'static PrivacyFormats {
@@ -30,6 +31,7 @@ fn privacy_formats() -> &'static PrivacyFormats {
                 "ExcludeClipboardContentFromMonitorProcessing"
             )),
             can_history: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+            can_cloud: RegisterClipboardFormatW(w!("CanUploadClipboardContentToCloudClipboard")),
         }
     })
 }
@@ -175,5 +177,68 @@ fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
         })();
         let _ = CloseClipboard();
         ok
+    }
+}
+
+/// Writes sensitive text (such as the host access password) to the Windows clipboard marked with
+/// `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`, and
+/// `CanUploadClipboardContentToCloudClipboard = 0` so neither Windows Clipboard History nor
+/// clipboard listeners (including remote Darpan viewers) capture it. Fails closed by emptying the
+/// clipboard if the privacy markers cannot be attached.
+pub fn write_sensitive_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    let fmts = privacy_formats();
+    if fmts.exclude_monitor == 0 || fmts.can_history == 0 {
+        return false;
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let ok = (|| -> bool {
+            if EmptyClipboard().is_err() {
+                return false;
+            }
+            if !set_clipboard_bytes(
+                CF_UNICODETEXT.0 as u32,
+                std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), byte_len),
+            ) {
+                return false;
+            }
+            let zero = 0u32.to_ne_bytes();
+            if !set_clipboard_bytes(fmts.exclude_monitor, &zero)
+                || !set_clipboard_bytes(fmts.can_history, &zero)
+            {
+                let _ = EmptyClipboard();
+                return false;
+            }
+            if fmts.can_cloud != 0 {
+                let _ = set_clipboard_bytes(fmts.can_cloud, &zero);
+            }
+            true
+        })();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
+    let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+        return false;
+    };
+    let locked = GlobalLock(hmem) as *mut u8;
+    if locked.is_null() {
+        let _ = GlobalFree(Some(hmem));
+        return false;
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), locked, bytes.len());
+    let _ = GlobalUnlock(hmem);
+    if SetClipboardData(format, Some(HANDLE(hmem.0))).is_ok() {
+        true
+    } else {
+        let _ = GlobalFree(Some(hmem));
+        false
     }
 }

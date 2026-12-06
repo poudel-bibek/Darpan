@@ -32,6 +32,33 @@ pub struct Socks5Config {
     pub pass: String,
 }
 
+/// Strictly validates that a local control URL is `http://127.0.0.1:<port>`,
+/// `http://[::1]:<port>`, or `http://localhost:<port>` with an explicit non-zero port.
+pub fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    HostAddress::is_loopback(bare) && parsed.port().is_some_and(|p| p > 0)
+}
+
+/// Strictly validates that an external browser URL is `https://<host>...` with no control chars.
+pub fn is_safe_https_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty())
+}
+
 pub enum TransportStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
@@ -290,6 +317,38 @@ impl HttpClient {
     ) -> Result<HttpResponse, String> {
         self.request_bytes("POST", url_str, bearer, &[], socks, timeout)
             .await
+    }
+
+    pub async fn post_json(
+        &self,
+        url_str: &str,
+        bearer: Option<&str>,
+        json_body: &[u8],
+        timeout: Duration,
+    ) -> Result<HttpResponse, String> {
+        let _permit = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| "http semaphore closed".to_string())?;
+        let url_owned = url_str.to_string();
+        let bearer_owned = bearer.map(str::to_string);
+        let body_owned = json_body.to_vec();
+        tokio::time::timeout(timeout, async move {
+            let (mut reader, status, headers) = send_request_head(
+                "POST",
+                &url_owned,
+                bearer_owned.as_deref(),
+                &[("Content-Type", "application/json")],
+                Some(&body_owned),
+                None,
+            )
+            .await?;
+            let body = read_http_body(&mut reader, &headers).await?;
+            Ok(HttpResponse { status, body })
+        })
+        .await
+        .map_err(|_| "HTTP request timed out".to_string())?
     }
 
     pub async fn request_bytes(

@@ -56,14 +56,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio_out::AudioSession;
-use crate::clipboard::ClipboardSync;
+use crate::clipboard::{write_sensitive_clipboard_text, ClipboardSync};
 use crate::credentials;
 use crate::discovery::Discovery;
+use crate::host_ctl::HostController;
 use crate::input_win::{
     extract_ime_result, handle_raw_input, handle_wm_key, register_raw_keyboard, CursorCache,
     FileDropTarget, SystemKeyHook, WM_DARPAN_ESCAPE_CAPTURE, WM_DARPAN_HOOK_KEY,
 };
-use crate::net::{connect_websocket, HttpClient, HttpRemoteFs, Socks5Config};
+use crate::net::{connect_websocket, is_safe_https_url, HttpClient, HttpRemoteFs, Socks5Config};
 use crate::overlays::{OverlayAction, OverlayRenderer, OverlayState, PopoverKind};
 use crate::settings::{detect_windows_theme, NetworkMode, Settings};
 use crate::tailnet::TailnetController;
@@ -86,6 +87,9 @@ const CLASS_FILES: PCWSTR = w!("DarpanFilesWindow");
 
 enum AppWakeMsg {
     RefreshConnect,
+    HostRefresh,
+    HostPasswordRevealed(String),
+    HostPasswordCopy(String),
     ConnectError { origin: String, message: String, retry_after: u32 },
     UpdateResult(UpdateCheckResult),
     ConnectAction(String),
@@ -145,6 +149,7 @@ struct SharedApp {
     hinstance: HINSTANCE,
     settings: Settings,
     tailnet: Arc<TailnetController>,
+    host_ctl: Arc<HostController>,
     discovery: Arc<Discovery>,
     http: HttpClient,
     available_update: Option<UpdateManifest>,
@@ -175,6 +180,7 @@ pub fn run_gui_app() -> Result<(), String> {
 
     let settings = Settings::load();
     let tailnet = TailnetController::new();
+    let host_ctl = HostController::new();
     let discovery = Discovery::new();
     let (app_tx, app_rx) = mpsc::channel();
 
@@ -183,6 +189,7 @@ pub fn run_gui_app() -> Result<(), String> {
         hinstance,
         settings,
         tailnet,
+        host_ctl,
         discovery,
         http: HttpClient::new(),
         available_update: None,
@@ -198,11 +205,13 @@ pub fn run_gui_app() -> Result<(), String> {
         *cell.borrow_mut() = Some(Rc::clone(&app));
     });
 
-    // Start built-in Tailscale sidecar if configured in tailnet mode.
+    // Start built-in Tailscale sidecar if configured in tailnet mode (shared node when host is installed).
     {
         let a = app.borrow();
         if a.settings.network == NetworkMode::Tailnet {
-            let _ = a.tailnet.ensure_started(a.rt.handle());
+            let _ = a
+                .tailnet
+                .ensure_started(a.rt.handle(), a.host_ctl.is_installed());
         }
         if updater::should_auto_check(&a.settings) {
             let client = a.http.clone();
@@ -225,10 +234,11 @@ pub fn run_gui_app() -> Result<(), String> {
         }
     }
 
-    // Clean shutdown of tailnet sidecar and any remaining viewers.
+    // Clean shutdown of tailnet sidecar (detached if shared) and any remaining viewers.
     {
         let mut a = app.borrow_mut();
         a.tailnet.set_update_callback(None);
+        a.host_ctl.detach_ui();
         a.discovery.set_active(false);
         a.tailnet.shutdown(a.rt.handle());
         a.viewers.clear();
@@ -338,6 +348,21 @@ fn open_connect_window(app: &Rc<RefCell<SharedApp>>) -> Result<(), String> {
         });
         a.tailnet.set_update_callback(Some(Arc::clone(&notify)));
         a.discovery.probe_peers(a.rt.handle(), &a.tailnet, notify);
+
+        let tx_host = a.app_tx.clone();
+        let host_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx_host.send(AppWakeMsg::HostRefresh);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_DARPAN_APP_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+        a.host_ctl.set_update_callback(Some(host_notify));
+        a.host_ctl.attach_ui(a.rt.handle());
     }
 
     unsafe {
@@ -348,6 +373,10 @@ fn open_connect_window(app: &Rc<RefCell<SharedApp>>) -> Result<(), String> {
 }
 
 fn push_connect_state(app: &Rc<RefCell<SharedApp>>) {
+    push_connect_state_inner(app, None);
+}
+
+fn push_connect_state_inner(app: &Rc<RefCell<SharedApp>>, revealed_host_password: Option<&str>) {
     let a = app.borrow();
     let Some(wv) = a.connect_wv.as_ref() else {
         return;
@@ -430,6 +459,12 @@ fn push_connect_state(app: &Rc<RefCell<SharedApp>>) {
         None => Value::Null,
     };
 
+    let can_host = a.host_ctl.is_installed();
+    let host_val = a
+        .host_ctl
+        .snapshot()
+        .to_ui_json(can_host, revealed_host_password);
+
     let payload = json!({
         "t": "state",
         "version": updater::current_version(),
@@ -444,6 +479,10 @@ fn push_connect_state(app: &Rc<RefCell<SharedApp>>) {
         },
         "computers": comp_map.into_values().collect::<Vec<_>>(),
         "update": update_val,
+        "capabilities": {
+            "canHost": can_host,
+        },
+        "host": host_val,
     });
     wv.post_json(&payload.to_string());
 }
@@ -480,6 +519,16 @@ fn process_app_wake(app: &Rc<RefCell<SharedApp>>) {
                     }
                 }
                 push_connect_state(app);
+            }
+            AppWakeMsg::HostRefresh => {
+                push_connect_state(app);
+            }
+            AppWakeMsg::HostPasswordRevealed(pw) => {
+                push_connect_state_inner(app, Some(&pw));
+            }
+            AppWakeMsg::HostPasswordCopy(pw) => {
+                let hwnd = app.borrow().connect_hwnd.unwrap_or_default();
+                let _ = write_sensitive_clipboard_text(hwnd, &pw);
             }
             AppWakeMsg::ConnectError {
                 origin,
@@ -586,10 +635,12 @@ fn handle_connect_ipc(app: &Rc<RefCell<SharedApp>>, raw_json: &str) {
         "tailnet_login" => {
             let auth_url = {
                 let a = app.borrow();
-                let _ = a.tailnet.ensure_started(a.rt.handle());
+                let _ = a
+                    .tailnet
+                    .ensure_started(a.rt.handle(), a.host_ctl.is_installed());
                 a.tailnet.snapshot().auth_url
             };
-            if auth_url.starts_with("https://") {
+            if is_safe_https_url(&auth_url) {
                 open_external_url(&auth_url);
             }
             push_connect_state(app);
@@ -609,16 +660,103 @@ fn handle_connect_ipc(app: &Rc<RefCell<SharedApp>>, raw_json: &str) {
                     a.settings.network = mode;
                     a.settings.save();
                     if mode == NetworkMode::Tailnet {
-                        let _ = a.tailnet.ensure_started(a.rt.handle());
+                        let _ = a
+                            .tailnet
+                            .ensure_started(a.rt.handle(), a.host_ctl.is_installed());
                     }
                 }
                 push_connect_state(app);
             }
         }
-        "open_url" => {
+        "open_url" | "host_open_url" => {
             if let Some(url) = v.get("url").and_then(Value::as_str) {
-                if url.starts_with("https://") {
+                if is_safe_https_url(url) {
                     open_external_url(url);
+                }
+            }
+        }
+        "host_start" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                a.host_ctl.start_host(a.rt.handle());
+            }
+        }
+        "host_stop" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                a.host_ctl.stop_host(a.rt.handle());
+            }
+        }
+        "host_reveal_password" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                let tx = a.app_tx.clone();
+                let hwnd_raw = a.connect_hwnd.map(|h| h.0 as isize);
+                a.host_ctl.fetch_password(a.rt.handle(), move |pw| {
+                    if let Some(pw) = pw {
+                        let _ = tx.send(AppWakeMsg::HostPasswordRevealed(pw));
+                        if let Some(raw) = hwnd_raw {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(raw as *mut _)),
+                                    WM_DARPAN_APP_WAKE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        "host_copy_password" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                let tx = a.app_tx.clone();
+                let hwnd_raw = a.connect_hwnd.map(|h| h.0 as isize);
+                a.host_ctl.fetch_password(a.rt.handle(), move |pw| {
+                    if let Some(pw) = pw {
+                        let _ = tx.send(AppWakeMsg::HostPasswordCopy(pw));
+                        if let Some(raw) = hwnd_raw {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(raw as *mut _)),
+                                    WM_DARPAN_APP_WAKE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        "host_set_password" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                if let Some(pw) = v.get("password").and_then(Value::as_str) {
+                    a.host_ctl.set_password(a.rt.handle(), pw.to_string());
+                }
+            }
+        }
+        "host_generate_password" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                a.host_ctl.generate_password(a.rt.handle());
+            }
+        }
+        "host_kick" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                let sid = v.get("sid").and_then(Value::as_str).map(str::to_string);
+                a.host_ctl.kick_session(a.rt.handle(), sid);
+            }
+        }
+        "host_set_autostart" => {
+            let a = app.borrow();
+            if a.host_ctl.is_installed() {
+                if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                    a.host_ctl.set_autostart(a.rt.handle(), enabled);
                 }
             }
         }
@@ -707,6 +845,7 @@ unsafe extern "system" fn connect_wnd_proc(
                     let mut a = app.borrow_mut();
                     a.discovery.set_active(false);
                     a.tailnet.set_update_callback(None);
+                    a.host_ctl.detach_ui();
                     if let Some(wv) = a.connect_wv.take() {
                         wv.close();
                     }
