@@ -39,8 +39,8 @@ bash packaging/build-deb.sh           # → ../dist/darpan_<ver>_amd64.deb
 ## Tests (never touch the real desktop — they run on a private Xvfb display)
 
 ```bash
-python3 tools/test_host.py            # 20 protocol/input/clipboard/upload/latency checks
-node tools/webclient_test.mjs         # 17 checks: headless Chrome ↔ real host
+python3 tools/test_host.py            # protocol/input/clipboard/upload/latency checks
+node tools/webclient_test.mjs         # headless Chrome ↔ real host end-to-end checks
 python3 tools/apt_test.py             # the release's APT index, as installed hosts use it
 python3 tools/capture_exit_test.py    # darpan-capture: exits when X goes away; Vulkan, no XShm, CUDA; VRAM
 python3 tools/quality_test.py        # picture quality (PSNR) of both encoder routes, scrolling and settled

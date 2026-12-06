@@ -33,7 +33,7 @@ const procs = [], dirs = [];
 // gets SIGKILL: headless, it can ignore SIGINT and outlive the test.
 const cleanup = () => {
   for (const p of procs.splice(0).reverse()) { try { p.kill(p.signal || 'SIGINT'); } catch {} }
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  for (const d of dirs.splice(0)) { try { rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {} }
 };
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(2));
@@ -106,6 +106,13 @@ try {
   let frames = 0;
   for (let i = 0; i < 40 && !frames; i++) { await sleep(250); frames = await ev('window.__darpan.frames'); }
   ok('video frames decoded', frames > 0, `${frames} frame(s)`);
+  const renderInfo = await ev(`(() => {
+    const sps = new Uint8Array([0x67,0xf4,0x00,0x33,0x91,0x85,0x95,0x00,0x50,0x01,0x6b,0x4d,0x40,0x43,0x40,0x41,0xe9,0x54]);
+    const pps = new Uint8Array([0x68,0xce,0x3c,0xb0]);
+    const d = window.__darpan.avcC(sps, pps);
+    return { renderer: window.__darpan.renderer, prof: d[1], chromaByte: d[d.length - 4] };
+  })()`);
+  ok('WebGL2 renderer & 4:4:4 avcC', (renderInfo.renderer === 'webgl2' || renderInfo.renderer === '2d') && renderInfo.prof === 0xf4 && renderInfo.chromaByte === 0xff, JSON.stringify(renderInfo));
   ok('viewer visible', await ev(`!document.getElementById('viewer').hidden`));
   const saved = await ev(`!!localStorage.getItem('darpan.key.' + location.host)`);
   ok('device remembered (key only)', saved && !(await ev(`localStorage.getItem('darpan.key.' + location.host).includes(${JSON.stringify(env.password)})`)));
@@ -194,21 +201,27 @@ try {
   // muting stops the stream and lets the audio graph sleep; unmuting brings it back
   await ev(`document.querySelector('[data-act=audio]').click()`);
   await sleep(600);
-  const muted = await ev(`({state: window.__darpan.sound.ctx.state, ws: !!window.__darpan.sound.ws, packets: window.__darpan.sound.packets})`);
+  const muted = await ev(`(() => { const b = document.querySelector('[data-act=audio]');
+    return { state: window.__darpan.sound.ctx.state, ws: !!window.__darpan.sound.ws, packets: window.__darpan.sound.packets,
+      cls: b.classList.contains('muted'), title: b.title, pressed: b.getAttribute('aria-pressed'),
+      xVis: getComputedStyle(b.querySelector('.mute-x')).display !== 'none',
+      wVis: getComputedStyle(b.querySelector('.waves')).display !== 'none' }; })()`);
   await ev(`document.querySelector('[data-act=audio]').click()`);
   let resumed = null;
   for (let i = 0; i < 40; i++) {
-    resumed = await ev(`({state: window.__darpan.sound.ctx.state, packets: window.__darpan.sound.packets})`);
+    resumed = await ev(`({state: window.__darpan.sound.ctx.state, packets: window.__darpan.sound.packets, muted: document.querySelector('[data-act=audio]').classList.contains('muted')})`);
     if (resumed.packets > muted.packets + 30 && resumed.state === 'running') break;
     await sleep(100);
   }
   ok('mute suspends audio, unmute resumes', muted.state === 'suspended' && !muted.ws && resumed.packets > muted.packets + 30 && resumed.state === 'running',
      `muted ${muted.state}, then ${resumed.state} +${resumed.packets - muted.packets} packets`);
+  ok('muted audio shows distinct icon & label', muted.cls && muted.title === 'Unmute sound' && muted.pressed === 'false' && muted.xVis && !muted.wVis && !resumed.muted,
+     JSON.stringify(muted));
 
   // toolbar: collapsed by default, expands on click
   ok('toolbar collapsed by default', await ev(`document.getElementById('bar').classList.contains('collapsed')`));
-  const pr = await ev(`(() => { const b = document.getElementById('pill').getBoundingClientRect(); return [b.x + b.width/2, b.y + b.height/2, b.width, b.height]; })()`);
-  ok('collapsed pill is tiny', pr[2] <= 48 && pr[3] <= 20, `${pr[2]}×${pr[3]} px`);
+  const pr = await ev(`(() => { const b = document.getElementById('pill').getBoundingClientRect(); return [b.x + b.width/2, b.y + b.height/2, b.width, b.height, innerWidth]; })()`);
+  ok('collapsed pill is tiny, top-right', pr[2] <= 48 && pr[3] <= 20 && pr[0] > pr[4] * 0.65, `${pr[2]}×${pr[3]} px at x=${Math.round(pr[0])}/${pr[4]}`);
   await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pr[0], y: pr[1] }, sid);
   await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: pr[0], y: pr[1], button: 'left', buttons: 1, clickCount: 1 }, sid);
   await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pr[0], y: pr[1], button: 'left', buttons: 0, clickCount: 1 }, sid);
@@ -216,6 +229,88 @@ try {
   ok('toolbar expands', !(await ev(`document.getElementById('bar').classList.contains('collapsed')`)));
   const modes = await ev(`(document.querySelector('[data-panel=display]').click(), new Promise(r => setTimeout(() => r(document.querySelectorAll('#modes button').length), 600)))`);
   ok('resolution list rendered', modes >= 1, `${modes} option(s)`);
+  const dragHandleTo = async (targetX) => {
+    const h = await ev(`(() => { const b = document.querySelector('.handle').getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: h[0], y: h[1] }, sid);
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: h[0], y: h[1], button: 'left', buttons: 1, clickCount: 1 }, sid);
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: targetX, y: h[1], button: 'left', buttons: 1 }, sid);
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: targetX, y: h[1], button: 'left', buttons: 0, clickCount: 1 }, sid);
+    return ev(`(() => { const r = document.getElementById('panel-display').getBoundingClientRect(); return { left: r.left, right: r.right, iw: innerWidth }; })()`);
+  };
+  const leftClamp = await dragHandleTo(10);
+  const rightClamp = await dragHandleTo(1390);
+  await dragHandleTo(1176);   // restore near default 0.84
+  const dispChecks = await ev(`(async () => {
+    const barZ = parseInt(getComputedStyle(document.getElementById('bar')).zIndex, 10);
+    const filesZ = parseInt(getComputedStyle(document.getElementById('files')).zIndex, 10);
+    const pr = document.getElementById('panel-display').getBoundingClientRect();
+    const inEff = document.getElementById('inEffect').textContent;
+    const origSend = window.__darpan.ws.send.bind(window.__darpan.ws);
+    const sent = [];
+    window.__darpan.ws.send = (d) => { if (typeof d === 'string') sent.push(JSON.parse(d)); };
+    window.__darpan.ws.onmessage({ data: JSON.stringify({
+      t: 'modes', output: 'DP-0', current: [1920, 1080], native: [1920, 1080],
+      modes: [[1920, 1080], [1280, 720]], fit_scales: [100, 125, 150, 175, 200], fitted: [1400, 860, 150],
+      monitors: [
+        { name: 'DP-0', x: 0, y: 0, w: 1920, h: 1080, primary: true },
+        { name: 'HDMI-0', x: 1920, y: 0, w: 1280, h: 720, primary: false },
+      ],
+      monitor: 'DP-0',
+    }) });
+    const modeBtns = [...document.querySelectorAll('#modes button')];
+    const thisWin = modeBtns.find((b) => b.textContent.startsWith('This window'));
+    const nativeBtn = modeBtns.find((b) => b.textContent.startsWith('Native'));
+    const scaleBtns = [...document.querySelectorAll('#fitScales button')];
+    const s150 = scaleBtns.find((b) => b.textContent === '150%');
+    const s125 = scaleBtns.find((b) => b.textContent === '125%');
+    const scalingHidden = document.getElementById('scalingSection').hidden;
+    const monBtns = [...document.querySelectorAll('#monitors button')];
+    const dp0 = monBtns.find((b) => b.textContent.startsWith('DP-0'));
+    const hdmi0 = monBtns.find((b) => b.textContent.startsWith('HDMI-0'));
+    const allMon = monBtns.find((b) => b.textContent.startsWith('All monitors'));
+    s125.click();
+    const fitCountAfterClick = sent.filter((m) => m.t === 'res' && Array.isArray(m.fit)).length;
+    // a modes without fitted (e.g. fit failed or another viewer chose Native) must not re-emit the same res.fit
+    window.__darpan.ws.onmessage({ data: JSON.stringify({
+      t: 'modes', output: 'DP-0', current: [1920, 1080], native: [1920, 1080],
+      modes: [[1920, 1080], [1280, 720]], fit_scales: [100, 125, 150, 175, 200],
+    }) });
+    await new Promise((r) => setTimeout(r, 350));
+    const fitCountAfterUnfitted = sent.filter((m) => m.t === 'res' && Array.isArray(m.fit)).length;
+    // unrelated notice must not populate In effect; GPU/colour notice should
+    window.__darpan.ws.onmessage({ data: JSON.stringify({ t: 'notice', level: 'error', text: 'Unrelated error' }) });
+    const noticeAfterUnrelated = window.__darpan.notice;
+    window.__darpan.ws.onmessage({ data: JSON.stringify({ t: 'notice', level: 'info', text: 'GPU memory low' }) });
+    const noticeAfterGpu = window.__darpan.notice;
+    window.__darpan.notice = null;
+    hdmi0.click();
+    nativeBtn.click();
+    window.__darpan.ws.send = origSend;
+    origSend(JSON.stringify({ t: 'modes' }));
+    return {
+      barAboveFiles: barZ > filesZ, barZ, filesZ,
+      clamped: pr.left >= 0 && pr.right <= innerWidth,
+      inEffVisible: !document.getElementById('inEffectSection').hidden && inEff.includes('fps') && inEff.includes('colour'),
+      thisWinOn: !!thisWin?.classList.contains('on'),
+      nativeOff: !nativeBtn?.classList.contains('on'),
+      s150On: !!s150?.classList.contains('on') && !s150.disabled,
+      scalingHidden,
+      noFitLoop: fitCountAfterClick === 1 && fitCountAfterUnfitted === 1,
+      noticeFiltered: noticeAfterUnrelated == null && noticeAfterGpu === 'GPU memory low',
+      monCount: monBtns.length, dp0On: !!dp0?.classList.contains('on'), hasAll: !!allMon,
+      fitMsg: sent.find((m) => m.t === 'res' && Array.isArray(m.fit)),
+      monMsg: sent.find((m) => m.t === 'monitor'),
+      natMsg: sent.find((m) => m.t === 'res' && m.native === true),
+    };
+  })()`);
+  const edgesOk = leftClamp.left >= 0 && leftClamp.right <= leftClamp.iw && rightClamp.left >= 0 && rightClamp.right <= rightClamp.iw;
+  ok('toolbar z-index > files & panel clamped', dispChecks.barAboveFiles && dispChecks.clamped && edgesOk,
+     JSON.stringify({ barZ: dispChecks.barZ, filesZ: dispChecks.filesZ, leftClamp, rightClamp }));
+  ok('In effect, res.fit & Size picker', dispChecks.inEffVisible && dispChecks.thisWinOn && dispChecks.nativeOff && dispChecks.s150On && dispChecks.scalingHidden && dispChecks.noFitLoop && dispChecks.noticeFiltered && dispChecks.fitMsg?.scale === 125 && !!dispChecks.natMsg,
+     JSON.stringify({ inEffVisible: dispChecks.inEffVisible, thisWinOn: dispChecks.thisWinOn, nativeOff: dispChecks.nativeOff, s150On: dispChecks.s150On, noFitLoop: dispChecks.noFitLoop, noticeFiltered: dispChecks.noticeFiltered, fitMsg: dispChecks.fitMsg }));
+  ok('multi-monitor picker renders & sends', dispChecks.monCount === 3 && dispChecks.dp0On && dispChecks.hasAll && dispChecks.monMsg?.name === 'HDMI-0',
+     JSON.stringify({ monCount: dispChecks.monCount, dp0On: dispChecks.dp0On, monMsg: dispChecks.monMsg }));
+  await sleep(300);
   const shot2 = await call('Page.captureScreenshot', { format: 'png' }, sid);
   writeFileSync(join(process.env.DARPAN_TEST_SHOTS || env.tmp, 'browser-toolbar.png'), Buffer.from(shot2.data, 'base64'));
   console.log('  screenshot:', join(process.env.DARPAN_TEST_SHOTS || env.tmp, 'browser-toolbar.png'));
@@ -317,7 +412,28 @@ try {
   await ev(`window.dispatchEvent(new DragEvent('dragleave', { bubbles: true }))`);
   ok('a drag shows the drop target', target && await ev(`document.getElementById('drop').hidden`));
 
-  // hidden tab → host stops encoding; visible → resumes with a fresh key frame
+  // hidden tab → timers pause and host stops encoding; visible → timers & stream resume
+  const activeBefore = await ev(`window.__darpan.timersActive`);
+  await ev(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')); 1`);
+  const hiddenState = await ev(`({ timers: window.__darpan.timersActive, pings: window.__darpan.pings })`);
+  await sleep(2200);
+  const pingsAfterHide = await ev(`window.__darpan.pings`);
+  await ev(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange')); 1`);
+  await sleep(400);
+  const resumedTimers = await ev(`window.__darpan.timersActive`);
+  ok('hidden tab pauses timers (zero idle)', activeBefore === true && hiddenState.timers === false && pingsAfterHide === hiddenState.pings && resumedTimers === true,
+     JSON.stringify({ activeBefore, hiddenState, pingsAfterHide, resumedTimers }));
+
+  // disconnect + saved-password reconnect: clicking Connect with empty password must not be blocked by `required`
+  await ev(`document.querySelector('[data-act=disconnect]').click()`);
+  await until(`!window.__darpan.connected`);
+  const disconnState = await ev(`({ timers: window.__darpan.timersActive, req: document.getElementById('password').required,
+    ph: document.getElementById('password').placeholder, val: document.getElementById('password').value, loginVis: !document.getElementById('login').hidden })`);
+  await ev(`document.getElementById('connectBtn').click()`);
+  const reconnected = await until(`window.__darpan.connected && !document.getElementById('viewer').hidden`, 8000);
+  ok('saved-password reconnect (empty input)', disconnState.timers === false && disconnState.req === false && disconnState.ph === 'Saved on this device' && disconnState.val === '' && reconnected,
+     JSON.stringify({ disconnState, reconnected }));
+
   await call('Emulation.setFocusEmulationEnabled', { enabled: true }, sid).catch(() => {});
   // host restart (it says bye + closes 4004): the client must come back by itself
   const f0 = await ev('window.__darpan.frames');
@@ -351,11 +467,11 @@ try {
   const x0 = await ev(`parseFloat(document.getElementById('bar').style.left)`);
   await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hb[0], y: hb[1] }, sid);
   await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: hb[0], y: hb[1], button: 'left', buttons: 1, clickCount: 1 }, sid);
-  for (const dx of [10, 40, 80]) await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hb[0] + dx, y: hb[1], button: 'left', buttons: 1 }, sid);
-  await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: hb[0] + 80, y: hb[1], button: 'left', buttons: 0, clickCount: 1 }, sid);
+  for (const dx of [-10, -40, -80]) await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hb[0] + dx, y: hb[1], button: 'left', buttons: 1 }, sid);
+  await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: hb[0] - 80, y: hb[1], button: 'left', buttons: 0, clickCount: 1 }, sid);
   const tip4 = await ev(tipState);
   const moved = (await ev(`parseFloat(document.getElementById('bar').style.left)`)) - x0;
-  ok('drag by the grip: moves, ends the tip', tip3 && !tip4.shown && tip4.seen === 'true' && Math.abs(moved - 80) <= 2,
+  ok('drag by the grip: moves, ends the tip', tip3 && !tip4.shown && tip4.seen === 'true' && Math.abs(moved + 80) <= 2,
      `moved ${moved} px; ${JSON.stringify(tip4)}`);
   // a toolbar button ends it too (here clicked without a pointer, as from the keyboard): the toolbar
   // stays open with its panel

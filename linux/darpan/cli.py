@@ -1,7 +1,9 @@
 """darpan command line."""
 import argparse
 import asyncio
+import ctypes.util
 import getpass
+import json
 import logging
 import os
 import shutil
@@ -183,21 +185,40 @@ def _setup(args):
         return 1
     ts = tailscale.summary()
     print("   Done.\n")
-    print("On your Mac:")
-    print("  • Install Tailscale (App Store or tailscale.com/download) and sign in with the same account.")
-    print("  • Open  %s  and enter the password above." % (ts.get("url") or "https://<this machine>.ts.net"))
+    print("To connect from another computer:")
+    print("  • Mac or Windows: open Darpan, sign in with the same Tailscale account, click this computer")
+    print("    and enter the password above.")
+    print("  • Browser: sign in to Tailscale on that device, open  %s  and enter the password above."
+          % (ts.get("url") or "https://<this machine>.ts.net"))
     print("\nImportant for unattended use: in https://login.tailscale.com/admin/machines open this")
     print("machine's menu and choose \"Disable key expiry\", otherwise it drops off after 180 days.")
     return 0
 
 
+def _probe_gpu(gpu=0):
+    """Returns (gpu_name, api) from darpan-capture --probe, or (None, None) when unavailable."""
+    if not os.access(config.CAPTURE_BIN, os.X_OK):
+        return None, None
+    try:
+        r = subprocess.run([config.CAPTURE_BIN, "--probe", "--gpu", str(gpu)],
+                           capture_output=True, text=True, timeout=20)
+        info = json.loads(r.stdout or "{}")
+        if info.get("nvenc"):
+            return info.get("gpu") or "NVIDIA GPU", info.get("api")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None, None
+
+
 def _doctor(args):
     ok = True
 
-    def check(name, good, detail=""):
+    def check(name, good, detail="", optional=False):
         nonlocal ok
-        ok &= bool(good)
-        print("  %s %-22s %s" % ("✓" if good else "✗", name, detail))
+        if not optional:
+            ok &= bool(good)
+        mark = "✓" if good else ("–" if optional else "✗")
+        print("  %s %-22s %s" % (mark, name, detail))
 
     print("Darpan diagnostics")
     disp = os.environ.get("DISPLAY")
@@ -211,14 +232,31 @@ def _doctor(args):
         check("X11 input (XTest)", False, str(e))
     check("capture helper", os.access(config.CAPTURE_BIN, os.X_OK), config.CAPTURE_BIN)
     from . import capture
-    gpu = asyncio.run(capture.probe_nvenc())
-    check("NVENC", True if gpu else True, gpu or "unavailable — software x264 fallback will be used")
+    gpu, api = _probe_gpu()
+    check("NVENC", bool(gpu),
+          ("%s (%s)" % (gpu, api) if api else gpu) if gpu else "unavailable — software x264 fallback will be used",
+          optional=True)
+    vk = ctypes.util.find_library("vulkan")
+    check("Vulkan", bool(vk),
+          (vk + (" (active)" if api == "vulkan" else "")) if vk else "libvulkan not found — CUDA or software fallback",
+          optional=True)
     if config.load()["encoder"] != "x264" and capture.driver_restart_needed():
         check("NVIDIA driver", False, "updated but not loaded yet: restart this computer to use the GPU")
-    r = subprocess.run(["gst-inspect-1.0", "x264enc"], capture_output=True)
-    check("x264 fallback", r.returncode == 0, "gstreamer1.0-plugins-ugly" if r.returncode else "ok")
+    gst = shutil.which("gst-inspect-1.0")
+    r = subprocess.run([gst, "x264enc"], capture_output=True) if gst else None
+    check("x264 fallback", bool(r and r.returncode == 0), "ok" if (r and r.returncode == 0) else "gstreamer1.0-plugins-ugly")
+    has_pw = bool(shutil.which("pw-record"))
+    has_opus = bool(ctypes.util.find_library("opus"))
+    missing_snd = [n for n, present in (("pw-record", has_pw), ("libopus", has_opus)) if not present]
+    check("sound", has_pw and has_opus,
+          "pw-record + libopus" if not missing_snd else "missing %s — sound disabled" % ", ".join(missing_snd),
+          optional=True)
     check("xclip", bool(shutil.which("xclip")))
     check("xrandr", bool(shutil.which("xrandr")))
+    has_nvs = bool(shutil.which("nvidia-settings"))
+    check("nvidia-settings", has_nvs,
+          "ok (window-fit scaling)" if has_nvs else "not found — window-fit uses xrandr scaling if supported",
+          optional=True)
     check("password", auth.AuthStore().configured)
     try:
         st = control.request("status")

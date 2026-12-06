@@ -9,10 +9,11 @@
   const TE = new TextEncoder();
   const CHUNK = 256 * 1024;
   const UPLOAD_WINDOW = 512 * 1024;
+  const SUPPORTS_IMAGE_SET = typeof CSS !== 'undefined' && !!CSS.supports?.('cursor', 'image-set(url("") 2x) 0 0, default');
   if (IS_MAC) document.documentElement.classList.add('mac');
 
   // ------------------------------------------------------------ settings (per viewer)
-  const DEFAULTS = { quality: '15000', fps: '60', fullGpu: false, scale: 'fit', cmd: 'ctrl', scroll: 1, invert: false, stats: false, pillX: 0.5, audio: true };
+  const DEFAULTS = { quality: '15000', fps: '60', fullGpu: false, scale: 'fit', fit: false, fitScale: 0, cmd: 'ctrl', scroll: 1, invert: false, stats: false, pillX: 0.84, audio: true };
   const readJSON = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } };
   const writeJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
   const forget = (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } };
@@ -61,8 +62,9 @@
   }
 
   // ------------------------------------------------------------ H.264: Annex-B → AVCC
+  const nalsScratch = [];
   function splitNals(b) {
-    const out = [];
+    nalsScratch.length = 0;
     const n = b.length;
     let i = 0, start = -1;
     while (i + 2 < n) {
@@ -72,39 +74,146 @@
         if (start >= 0) {
           let end = i;
           while (end > start && b[end - 1] === 0) end--;  // strip the 4-byte start code's leading 0
-          if (end > start) out.push(b.subarray(start, end));
+          if (end > start) nalsScratch.push(b.subarray(start, end));
         }
         i += 3;
         start = i;
       } else i++;
     }
-    if (start >= 0 && start < n) out.push(b.subarray(start, n));
-    return out;
+    if (start >= 0 && start < n) nalsScratch.push(b.subarray(start, n));
+    return nalsScratch;
+  }
+  let avccBuf = new Uint8Array(65536);
+  function packAvcc(nals, size) {
+    if (size > avccBuf.length) {
+      let cap = avccBuf.length;
+      while (cap < size) cap *= 2;
+      avccBuf = new Uint8Array(cap);
+    }
+    let o = 0;
+    for (let k = 0; k < nals.length; k++) {
+      const n = nals[k];
+      const t = n[0] & 31;
+      if (t === 7 || t === 8 || t === 9) continue;
+      const l = n.length;
+      avccBuf[o] = l >>> 24; avccBuf[o + 1] = (l >>> 16) & 255; avccBuf[o + 2] = (l >>> 8) & 255; avccBuf[o + 3] = l & 255;
+      avccBuf.set(n, o + 4);
+      o += 4 + l;
+    }
+    return avccBuf.subarray(0, o);
+  }
+  function spsChroma(sps) {
+    // Parse chroma_format_idc from High-family SPS RBSP (1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4).
+    const rbsp = [];
+    let zeros = 0;
+    for (let i = 4; i < sps.length && rbsp.length < 16; i++) {
+      const v = sps[i];
+      if (zeros >= 2 && v === 3) { zeros = 0; continue; }
+      rbsp.push(v);
+      zeros = v === 0 ? zeros + 1 : 0;
+    }
+    let pos = 0;
+    const bit = () => (pos < rbsp.length * 8 ? (rbsp[pos >> 3] >> (7 - (pos++ & 7))) & 1 : -1);
+    const ue = () => {
+      let z = 0, b;
+      while ((b = bit()) === 0) z++;
+      if (b < 0) return -1;
+      let val = 1;
+      for (let i = 0; i < z; i++) { b = bit(); if (b < 0) return -1; val = (val << 1) | b; }
+      return val - 1;
+    };
+    if (ue() < 0) return 1;      // seq_parameter_set_id
+    const idc = ue();
+    return idc >= 0 && idc <= 3 ? idc : 1;
   }
   function avcC(sps, pps) {
-    const high = sps[1] === 100 || sps[1] === 110 || sps[1] === 122 || sps[1] === 144;
+    const p = sps[1];
+    const high = p === 100 || p === 110 || p === 122 || p === 144 || p === 244;
     const b = new Uint8Array(11 + sps.length + pps.length + (high ? 4 : 0));
     let o = 0;
     b[o++] = 1; b[o++] = sps[1]; b[o++] = sps[2]; b[o++] = sps[3]; b[o++] = 0xff; b[o++] = 0xe1;
     b[o++] = sps.length >> 8; b[o++] = sps.length & 255; b.set(sps, o); o += sps.length;
     b[o++] = 1; b[o++] = pps.length >> 8; b[o++] = pps.length & 255; b.set(pps, o); o += pps.length;
-    if (high) { b[o++] = 0xfd; b[o++] = 0xf8; b[o++] = 0xf8; b[o++] = 0; }   // 4:2:0, 8-bit
+    if (high) { b[o++] = 0xfc | (spsChroma(sps) & 3); b[o++] = 0xf8; b[o++] = 0xf8; b[o++] = 0; }
     return b;
   }
+  const PROBE_444_SPS = new Uint8Array([0x67, 0xf4, 0x00, 0x33, 0x91, 0x85, 0x95, 0x00, 0x50, 0x01, 0x6b, 0x4d, 0x40, 0x43, 0x40, 0x41, 0xe9, 0x54]);
+  const PROBE_444_PPS = new Uint8Array([0x68, 0xce, 0x3c, 0xb0]);
+  let probePromise = null;
+  function probeDecoders() {
+    if (probePromise) return probePromise;
+    probePromise = (async () => {
+      if (!('VideoDecoder' in window) || !VideoDecoder.isConfigSupported) return;
+      try {
+        const hw = await VideoDecoder.isConfigSupported({ codec: 'avc1.640028', optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
+        S.hwAccel = !!hw?.supported;
+      } catch { S.hwAccel = false; }
+      try {
+        const c444 = await VideoDecoder.isConfigSupported({
+          codec: 'avc1.f40033', description: avcC(PROBE_444_SPS, PROBE_444_PPS),
+          optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware',
+        });
+        S.can444 = !!c444?.supported;
+      } catch { S.can444 = false; }
+    })();
+    return probePromise;
+  }
 
-  // ------------------------------------------------------------ state
+  // ------------------------------------------------------------ state & video renderer
   const canvas = $('screen');
   const stage = $('stage');
   const sink = $('sink');
-  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  let gl = null, glProg = null, glTex = null, glHasFrame = false, glLost = false, ctx2d = null;
+  function setupGL(g) {
+    const compile = (type, src) => {
+      const s = g.createShader(type);
+      g.shaderSource(s, src);
+      g.compileShader(s);
+      if (!g.getShaderParameter(s, g.COMPILE_STATUS)) { g.deleteShader(s); return null; }
+      return s;
+    };
+    const vs = compile(g.VERTEX_SHADER,
+      '#version 300 es\nout vec2 uv;void main(){vec2 p=vec2(float((gl_VertexID&1)<<2),float((gl_VertexID&2)<<1))-1.0;uv=vec2(p.x*0.5+0.5,0.5-p.y*0.5);gl_Position=vec4(p,0.0,1.0);}');
+    const fs = compile(g.FRAGMENT_SHADER,
+      '#version 300 es\nprecision mediump float;in vec2 uv;uniform sampler2D u_tex;out vec4 o;void main(){o=texture(u_tex,uv);}');
+    if (!vs || !fs) return false;
+    const prog = g.createProgram();
+    g.attachShader(prog, vs); g.attachShader(prog, fs); g.linkProgram(prog);
+    g.deleteShader(vs); g.deleteShader(fs);
+    if (!g.getProgramParameter(prog, g.LINK_STATUS)) { g.deleteProgram(prog); return false; }
+    const tex = g.createTexture();
+    g.bindTexture(g.TEXTURE_2D, tex);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+    glProg = prog; glTex = tex; glHasFrame = false; glLost = false;
+    return true;
+  }
+  function initRenderer() {
+    try {
+      const g = canvas.getContext('webgl2', { alpha: false, desynchronized: true, antialias: false, depth: false, stencil: false });
+      if (g && setupGL(g)) {
+        gl = g;
+        canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); glLost = true; glHasFrame = false; });
+        canvas.addEventListener('webglcontextrestored', () => { if (setupGL(gl) && S.connected) send({ t: 'kf' }); });
+        return 'webgl2';
+      }
+    } catch { /* fall back to 2D canvas */ }
+    ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    return '2d';
+  }
   const S = {
     info: null, ws: null, key: null, salt: null, iter: 0, password: null, remember: true,
-    connected: false, want: false, retry: 0, sid: null, screen: null, enc: null,
+    connected: false, want: false, retry: 0, sid: null, screen: null, enc: null, caps: [],
     stream: null, decoder: null, cfgKey: null, needKey: true, pending: new Map(), decErrors: [],
+    hwAccel: false, can444: false, renderer: '2d', notice: null, pings: 0, timersActive: false,
     rtt: null, rttMin: Infinity, rttMinAt: 0, offset: null, latency: null, host: null,
     frames: 0, decodeMs: 0, fpsN: 0, bytesN: 0, fps: 0, mbps: 0,
     remoteClip: '', clipSeen: false, lastSentClip: null, modes: null, cursorId: null, cssScale: 1,
+    avcC,
   };
+  S.renderer = initRenderer();
   window.__darpan = S;   // live counters for automated tests
 
   function send(obj) {
@@ -143,21 +252,25 @@
         showLogin('The password on the remote computer changed — enter it again.');
         return;
       }
-      send({ t: 'auth', proof: await makeProof(S.key, m.nonce), client: clientName(), ver: m.ver });   // served by the host: same build
+      await probeDecoders();
+      const caps = ['monitors'];
+      if (S.can444) caps.push('h264-444');
+      send({ t: 'auth', proof: await makeProof(S.key, m.nonce), client: clientName(), ver: m.ver, caps });   // served by the host: same build
     } catch (e) {
       showLogin('Could not sign in: ' + e.message, true);
     }
   };
   H.ok = (m) => {
     S.connected = true; S.retry = 0; S.sid = m.sid; S.screen = m.screen; S.enc = m.enc; S.caps = m.caps || [];
-    S.password = null; S.clipSeen = false;
+    S.password = null; S.clipSeen = false; S.notice = null; fitAsked = null;
     FS.token = null; fsWait = null;   // a new session: file requests need its token
     if (S.remember) writeJSON(KEY_SLOT, { salt: S.salt, iter: S.iter, key: b64enc(S.key) });
     else forget(KEY_SLOT);
     $('overlay').hidden = true;
     showViewer();
     startStream();
-    ping();
+    syncTimers();
+    if (!document.hidden) ping();
     pump();                           // resume uploads queued before a reconnect
     startSound();
   };
@@ -174,9 +287,12 @@
   };
   // The close code decides what happens next (4003 kicked → stay out; 4004 restarting → reconnect).
   H.bye = (m) => { if (m.reason) toast(m.reason); };
-  H.notice = (m) => toast(m.text, { error: m.level === 'error' });
+  H.notice = (m) => {
+    if (/gpu|colour/i.test(m.text || '')) { S.notice = m.text; renderInEffect(); }
+    toast(m.text, { error: m.level === 'error' });
+  };
   H.screen = () => { /* a new `stream` follows */ };
-  H.stats = (m) => { S.host = m; };
+  H.stats = (m) => { S.host = m; if (openPanel === 'display') renderInEffect(); };
   H.pong = (m) => {
     const t = now();
     const rtt = t - m.c;
@@ -186,20 +302,29 @@
       S.offset = m.s - (m.c + rtt / 2) * 1000;
     }
   };
-  function ping() { send({ t: 'ping', c: now() }); }
+  function ping() { S.pings++; send({ t: 'ping', c: now() }); }
 
   // ------------------------------------------------------------ sound (PROTOCOL.md §12)
   // Its own WebSocket, so audio never waits behind a video frame; WebCodecs decodes the Opus, and an
   // AudioWorklet (audio-worklet.js) plays it through a small jitter buffer.
   const SND = S.sound = { ws: null, dec: null, ctx: null, node: null, packets: 0, depth: 0, target: 0 };
+  const audioPool = [];
+  function syncAudioStats() {
+    if (SND.node) SND.node.port.postMessage({ stats: !!(settings.stats && !document.hidden) });
+  }
   async function soundContext() {
     if (!SND.ctx) {
       const ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
       await ctx.audioWorklet.addModule('audio-worklet.js');
       SND.node = new AudioWorkletNode(ctx, 'darpan-sound', { numberOfInputs: 0, outputChannelCount: [2] });
-      SND.node.port.onmessage = (e) => { SND.depth = e.data.depth; SND.target = e.data.target; };
+      SND.node.port.onmessage = (e) => {
+        const m = e.data;
+        if (m.recycle) { if (audioPool.length < 16) audioPool.push({ l: m.l, r: m.r }); return; }
+        SND.depth = m.depth; SND.target = m.target;
+      };
       SND.node.connect(ctx.destination);
       SND.ctx = ctx;
+      syncAudioStats();
     }
     if (SND.ctx.state === 'suspended') SND.ctx.resume().catch(() => {});   // needs a click or key first
   }
@@ -225,7 +350,13 @@
     stopSound();
     const dec = SND.dec = new AudioDecoder({
       output: (a) => {
-        const l = new Float32Array(a.numberOfFrames), r = new Float32Array(a.numberOfFrames);
+        const n = a.numberOfFrames;
+        let buf = null;
+        while (audioPool.length) {
+          const b = audioPool.pop();
+          if (b.l.length === n && b.r.length === n) { buf = b; break; }
+        }
+        const l = buf ? buf.l : new Float32Array(n), r = buf ? buf.r : new Float32Array(n);
         a.copyTo(l, { planeIndex: 0, format: 'f32-planar' });
         a.copyTo(r, { planeIndex: a.numberOfChannels > 1 ? 1 : 0, format: 'f32-planar' });
         a.close();
@@ -265,6 +396,8 @@
   function onClosed(ev) {
     const was = S.connected;
     S.connected = false; S.ws = null;
+    clearTimeout(fitTimer); fitAsked = null;
+    syncTimers();
     resetDecoder(true);
     stopSound();
     if (up) {                         // the host discarded the partial file: send it again later
@@ -297,13 +430,35 @@
   }
   H.stream = (m) => {
     resetDecoder(false);
+    glHasFrame = false;
     S.stream = m;
-    if (canvas.width !== m.w || canvas.height !== m.h) { canvas.width = m.w; canvas.height = m.h; }
+    if (!gl && (canvas.width !== m.w || canvas.height !== m.h)) { canvas.width = m.w; canvas.height = m.h; }
     layout();
+    renderInEffect();
   };
+  let queuedFrame = null, rafId = 0, paintedThisFrame = false;
+  function finishPending(seq, displayed) {
+    const p = S.pending.get(seq);
+    if (!p) return;
+    S.pending.delete(seq);
+    ack(p.id, seq);
+    if (displayed && S.offset != null && p.fresh) S.latency = (now() * 1000 + S.offset - p.ts) / 1000;
+  }
+  function dropQueued() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    paintedThisFrame = false;
+    if (queuedFrame) {
+      const seq = queuedFrame.timestamp;
+      queuedFrame.close();
+      queuedFrame = null;
+      finishPending(seq, false);
+    }
+  }
   function resetDecoder(close) {
+    dropQueued();
     S.pending.clear();
     S.needKey = true;
+    if (close) glHasFrame = false;
     if (close && S.decoder) {
       try { if (S.decoder.state !== 'closed') S.decoder.close(); } catch { /* ignore */ }
       S.decoder = null; S.cfgKey = null;
@@ -323,7 +478,8 @@
     if (S.needKey && !key) { ack(id, seq); return; }
     const nals = splitNals(u8.subarray(16));
     let sps = null, pps = null, size = 0;
-    for (const n of nals) {
+    for (let k = 0; k < nals.length; k++) {
+      const n = nals[k];
       const t = n[0] & 31;
       if (t === 7) sps = n; else if (t === 8) pps = n; else if (t !== 9) size += 4 + n.length;
     }
@@ -334,16 +490,7 @@
         if (!configure(sps, pps, k)) { ack(id, seq); return; }
       }
     }
-    const data = new Uint8Array(size);
-    let o = 0;
-    for (const n of nals) {
-      const t = n[0] & 31;
-      if (t === 7 || t === 8 || t === 9) continue;
-      const l = n.length;
-      data[o] = l >>> 24; data[o + 1] = (l >>> 16) & 255; data[o + 2] = (l >>> 8) & 255; data[o + 3] = l & 255;
-      data.set(n, o + 4);
-      o += 4 + l;
-    }
+    const data = packAvcc(nals, size);
     S.pending.set(seq, { t: now(), ts, id, fresh: !(flags & 2) });   // refresh frames re-encode old pixels
     try {
       S.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq, data }));
@@ -356,67 +503,139 @@
       if (!S.decoder || S.decoder.state === 'closed') S.decoder = new VideoDecoder({ output: onFrame, error: decoderFailed });
       S.decoder.configure({
         codec: 'avc1.' + hex2(sps[1]) + hex2(sps[2]) + hex2(sps[3]),
-        description: avcC(sps, pps), optimizeForLatency: true, hardwareAcceleration: 'no-preference',
+        description: avcC(sps, pps), optimizeForLatency: true,
+        hardwareAcceleration: S.hwAccel ? 'prefer-hardware' : 'no-preference',
       });
       S.cfgKey = k;
       return true;
     } catch (e) { decoderFailed(e); return false; }
   }
 
-  function onFrame(frame) {
-    const seq = frame.timestamp;
-    ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);   // draw the moment it exists
-    frame.close();
-    const p = S.pending.get(seq);
-    if (p) {
-      S.pending.delete(seq);
-      ack(p.id, seq);
-      const t = now();
-      S.decodeMs = S.decodeMs * 0.9 + (t - p.t) * 0.1;
-      if (S.offset != null && p.fresh) S.latency = (t * 1000 + S.offset - p.ts) / 1000;
+  function glRender() {
+    if (!gl || glLost || !glHasFrame) return;
+    const st = S.stream;
+    const filter = st && canvas.width === st.w && canvas.height === st.h ? gl.NEAREST : gl.LINEAR;
+    gl.bindTexture(gl.TEXTURE_2D, glTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(glProg);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function drawFrame(frame) {
+    if (gl && !glLost) {
+      gl.bindTexture(gl.TEXTURE_2D, glTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      glHasFrame = true;
+      glRender();
+    } else if (ctx2d) {
+      ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
     }
+  }
+  function presentFrame(frame) {
+    const seq = frame.timestamp;
+    drawFrame(frame);
+    frame.close();
+    finishPending(seq, true);
     S.frames++; S.fpsN++;
     if (!tipShown) showTip();
+  }
+  function onVSync() {
+    rafId = 0;
+    if (queuedFrame) {
+      const frame = queuedFrame;
+      queuedFrame = null;
+      presentFrame(frame);
+      paintedThisFrame = true;
+      rafId = requestAnimationFrame(onVSync);
+    } else {
+      paintedThisFrame = false;
+    }
+  }
+  function onFrame(frame) {
+    const seq = frame.timestamp;
+    const p = S.pending.get(seq);
+    if (p) S.decodeMs = S.decodeMs * 0.9 + (now() - p.t) * 0.1;
+    if (document.hidden) {
+      frame.close();
+      finishPending(seq, false);
+      return;
+    }
+    if (!paintedThisFrame) {
+      presentFrame(frame);
+      paintedThisFrame = true;
+      if (!rafId) rafId = requestAnimationFrame(onVSync);
+      return;
+    }
+    if (queuedFrame) {
+      const oldSeq = queuedFrame.timestamp;
+      queuedFrame.close();
+      finishPending(oldSeq, false);
+    }
+    queuedFrame = frame;
+    if (!rafId) rafId = requestAnimationFrame(onVSync);
   }
 
   function decoderFailed(e) {
     console.warn('video decoder:', e);
+    if (S.hwAccel) S.hwAccel = false;   // graceful fallback to default decoder on hardware error
     for (const [seq, p] of S.pending) ack(p.id, seq);
     resetDecoder(true);
     const t = now();
     S.decErrors = S.decErrors.filter((x) => t - x < 10000);
     S.decErrors.push(t);
     if (S.decErrors.length > 6) {
-      toast('This browser failed to decode the video. Try Chrome or Safari.', { error: true, ttl: 8000 });
+      toast('This browser failed to decode the video. Try Chrome, Safari, Edge or Firefox.', { error: true, ttl: 8000 });
       return;
     }
     send({ t: 'kf' });
   }
 
   // ------------------------------------------------------------ layout
-  let rect = null;
+  let rect = null, lastStageKey = '';
   function layout() {
     rect = null;
     const st = S.stream;
-    if (!st) return;
     const dpr = window.devicePixelRatio || 1;
+    const stageKey = `${stage.clientWidth}x${stage.clientHeight}@${dpr}`;
+    if (stageKey !== lastStageKey) {
+      lastStageKey = stageKey;
+      if (settings.fit) requestFitSoon(800);
+    }
+    if (!st) return;
     let cw, ch;
-    if (settings.scale === 'actual') {
+    const fitted = !!(S.modes && S.modes.fitted);
+    if (!fitted && settings.scale === 'actual') {
       cw = st.w / dpr; ch = st.h / dpr;              // one remote pixel = one device pixel
       stage.classList.add('actual');
     } else {
       const s = Math.min(stage.clientWidth / st.w, stage.clientHeight / st.h);
-      cw = Math.max(1, Math.floor(st.w * s)); ch = Math.max(1, Math.floor(st.h * s));
+      cw = Math.max(1 / dpr, Math.round(st.w * s * dpr) / dpr);
+      ch = Math.max(1 / dpr, Math.round(st.h * s * dpr) / dpr);
       stage.classList.remove('actual');
     }
     canvas.style.width = cw + 'px';
     canvas.style.height = ch + 'px';
+    const pw = Math.max(1, Math.round(cw * dpr)), ph = Math.max(1, Math.round(ch * dpr));
+    if (gl && !glLost) {
+      if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+      glRender();
+    } else if (ctx2d) {
+      canvas.style.imageRendering = pw === st.w && ph === st.h ? 'pixelated' : '';
+    }
     S.cssScale = cw / st.w;
     applyCursor();
   }
   new ResizeObserver(layout).observe(stage);
   stage.addEventListener('scroll', () => { rect = null; }, { passive: true });
-  matchMedia('(resolution: 1dppx)').addEventListener?.('change', layout);
+  let dprMql = null;
+  function watchDpr() {
+    dprMql?.removeEventListener?.('change', onDprChange);
+    dprMql = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    dprMql.addEventListener?.('change', onDprChange, { once: true });
+  }
+  function onDprChange() { watchDpr(); layout(); }
+  watchDpr();
 
   function toRemote(e) {
     const st = S.stream;
@@ -465,14 +684,9 @@
     if (!css) {
       const w = Math.max(1, Math.round(c.w * s)), h = Math.max(1, Math.round(c.h * s));
       const hx = Math.min(w - 1, Math.round(c.hx * s)), hy = Math.min(h - 1, Math.round(c.hy * s));
-      const plain = `url("${cursorUrl(c, w, h)}") ${hx} ${hy}, default`;
-      css = plain;
-      if (dpr > 1) {          // sharp on Retina where image-set() cursors are supported
-        const hi = `image-set(url("${cursorUrl(c, Math.round(w * dpr), Math.round(h * dpr))}") ${dpr}x) ${hx} ${hy}, default`;
-        canvas.style.cursor = '';
-        canvas.style.cursor = hi;
-        if (canvas.style.cursor) css = hi;
-      }
+      css = dpr > 1 && SUPPORTS_IMAGE_SET
+        ? `image-set(url("${cursorUrl(c, Math.round(w * dpr), Math.round(h * dpr))}") ${dpr}x) ${hx} ${hy}, default`
+        : `url("${cursorUrl(c, w, h)}") ${hx} ${hy}, default`;
       if (cursorCss.size > 256) cursorCss.clear();
       cursorCss.set(key, css);
     }
@@ -1217,8 +1431,52 @@
       () => enqueue(files));
   });
 
-  // ------------------------------------------------------------ resolution
-  H.modes = (m) => { S.modes = m; renderModes(); };
+  // ------------------------------------------------------------ resolution, fit, in-effect & monitors
+  const FIT_MAX = 4096;
+  let fitTimer = 0, fitAsked = null;
+  function fitPixels() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.floor((stage.clientWidth || innerWidth) * dpr / 2) * 2;
+    const h = Math.floor((stage.clientHeight || innerHeight) * dpr / 2) * 2;
+    return w >= 640 && h >= 480 ? [w, h] : null;
+  }
+  function fitScaleFor(offered) {
+    if (!offered || !offered.length) return null;
+    if (settings.fitScale && offered.includes(+settings.fitScale)) return +settings.fitScale;
+    const dpr = window.devicePixelRatio || 1;
+    const natural = dpr >= 1.75 ? 200 : dpr >= 1.375 ? 150 : dpr >= 1.125 ? 125 : 100;
+    if (offered.includes(natural)) return natural;
+    return offered.includes(100) ? 100 : offered[0];
+  }
+  function fitAnswered(req, fitted) {
+    if (!req || !fitted || fitted.length < 3 || fitted[2] !== req.scale) return false;
+    const k = Math.min(1, FIT_MAX / Math.max(req.w, req.h));
+    return fitted[0] === Math.floor(req.w * k / 2) * 2 && fitted[1] === Math.floor(req.h * k / 2) * 2;
+  }
+  function requestFitSoon(ms = 800) {
+    clearTimeout(fitTimer);
+    if (!settings.fit || !S.connected || document.hidden || !S.modes?.fit_scales?.length) return;
+    fitTimer = setTimeout(() => requestFit(false), ms);
+  }
+  function requestFit(force) {
+    clearTimeout(fitTimer);
+    fitTimer = 0;
+    const m = S.modes;
+    if (!S.connected || document.hidden || !m || !m.fit_scales?.length) return;
+    const px = fitPixels();
+    const scale = fitScaleFor(m.fit_scales);
+    if (!px || !scale) return;
+    const req = { w: px[0], h: px[1], scale };
+    if (!force && (fitAnswered(req, m.fitted) || (fitAsked && fitAsked.w === req.w && fitAsked.h === req.h && fitAsked.scale === req.scale))) return;
+    fitAsked = req;
+    send({ t: 'res', fit: [req.w, req.h], scale: req.scale });
+  }
+  H.modes = (m) => {
+    S.modes = m;
+    renderModes();
+    layout();
+    if (settings.fit && m.fit_scales?.length) requestFitSoon(200);
+  };
   function bestForWindow(modes) {
     const dpr = window.devicePixelRatio || 1;
     const vw = innerWidth * dpr, vh = innerHeight * dpr, ar = vw / vh;
@@ -1230,29 +1488,139 @@
     }
     return best;
   }
-  function renderModes() {
-    const box = $('modes');
-    box.textContent = '';
+  function renderInEffect() {
+    const sec = $('inEffectSection');
+    const st = S.stream;
+    if (!st) { sec.hidden = true; return; }
+    sec.hidden = false;
+    const software = st.api === 'software' || (!st.api && st.enc === 'x264');
+    const fps = software ? Math.min(st.fps, 30) : st.fps;
+    const lines = [
+      `${st.w}×${st.h}, ${fps} fps`,
+      st.chroma === 444 ? 'Full colour (4:4:4)' : 'Standard colour (4:2:0)',
+      st.api === 'cuda' ? 'On the GPU, using more of it (CUDA)'
+        : st.api === 'vulkan' ? 'On the GPU (Vulkan)'
+        : software ? 'On the processor (no GPU)' : 'On the GPU',
+    ];
+    const br = S.host && S.host.br;
+    if (br > 0) {
+      const chosen = +settings.quality;
+      const nowStr = `${(br / 1000).toFixed(1)} Mbit/s now`;
+      lines.push(br < chosen * 0.9 ? `${nowStr}, below the ${chosen / 1000} chosen` : nowStr);
+    }
+    const box = $('inEffect');
+    box.replaceChildren(...lines.map((t) => { const d = document.createElement('div'); d.textContent = t; return d; }));
+    const notes = [];
+    if (software) notes.push('The Linux computer is encoding on its processor: its GPU isn’t available right now.');
+    if (settings.fullGpu && st.api === 'vulkan') notes.push('More GPU isn’t in use right now.');
+    if (S.can444 && +settings.quality >= 25000 && st.chroma !== 444 && !software) notes.push('Full colour isn’t in use right now.');
+    const notesEl = $('inEffectNotes');
+    if (notes.length) {
+      const els = notes.map((t) => { const d = document.createElement('div'); d.className = 'warn'; d.textContent = t; return d; });
+      if (S.notice) { const d = document.createElement('div'); d.className = 'detail'; d.textContent = S.notice; els.push(d); }
+      notesEl.replaceChildren(...els);
+      notesEl.hidden = false;
+    } else {
+      notesEl.hidden = true;
+      notesEl.textContent = '';
+    }
+  }
+  function renderMonitors() {
+    const sec = $('monitorSection');
+    const box = $('monitors');
     const m = S.modes;
-    if (!m || !m.modes || !m.modes.length) { box.textContent = 'Not available'; return; }
-    const cur = m.current ? m.current.join('×') : '';
-    const nat = m.native ? m.native.join('×') : '';
-    const item = (label, sub, on, msg) => {
+    const mons = m && Array.isArray(m.monitors) ? m.monitors : [];
+    if (mons.length <= 1) { sec.hidden = true; box.textContent = ''; return; }
+    sec.hidden = false;
+    box.textContent = '';
+    const cur = m.monitor || '';
+    const add = (label, sub, on, name) => {
       const b = document.createElement('button');
       b.className = on ? 'on' : '';
       const a = document.createElement('span'); a.textContent = label;
       const c = document.createElement('span'); c.className = 'sub'; c.textContent = sub;
       b.append(a, c);
-      b.addEventListener('click', () => { send(msg); toast('Changing resolution…', { ttl: 1500 }); });
+      b.addEventListener('click', () => { send({ t: 'monitor', name }); toast('Switching monitor…', { ttl: 1500 }); });
       box.appendChild(b);
     };
-    item('Native', nat, cur === nat, { t: 'res', native: true });
-    const best = bestForWindow(m.modes);
-    if (best && best.join('×') !== nat) item('Fit this window', best.join('×'), false, { t: 'res', w: best[0], h: best[1] });
+    for (const mon of mons) {
+      add(mon.name, `${mon.w}×${mon.h}${mon.primary ? ' · primary' : ''}`, cur === mon.name, mon.name);
+    }
+    add('All monitors', '', cur === 'all', 'all');
+  }
+  function renderModes() {
+    renderInEffect();
+    renderMonitors();
+    const box = $('modes');
+    box.textContent = '';
+    const m = S.modes;
+    const fitSec = $('fitScaleSection');
+    const scaleSec = $('scalingSection');
+    if (!m || !m.modes || !m.modes.length) {
+      box.textContent = 'Not available';
+      fitSec.hidden = true;
+      scaleSec.hidden = false;
+      return;
+    }
+    const fitted = !!(m.fitted && m.fitted.length >= 3);
+    const fitScales = Array.isArray(m.fit_scales) ? m.fit_scales : [];
+    const cur = m.current ? m.current.join('×') : '';
+    const nat = m.native ? m.native.join('×') : '';
+    const item = (label, sub, on, onClick) => {
+      const b = document.createElement('button');
+      b.className = on ? 'on' : '';
+      const a = document.createElement('span'); a.textContent = label;
+      const c = document.createElement('span'); c.className = 'sub'; c.textContent = sub;
+      b.append(a, c);
+      b.addEventListener('click', onClick);
+      box.appendChild(b);
+    };
+    if (fitScales.length) {
+      const px = fitPixels();
+      const detail = fitted ? `${m.fitted[0]}×${m.fitted[1]}` : (px ? `${px[0]}×${px[1]}` : '');
+      item('This window', detail, fitted, () => {
+        settings.fit = true; saveSettings();
+        requestFit(true);
+        toast('Changing resolution…', { ttl: 1500 });
+      });
+    }
+    const pickMode = (msg) => () => {
+      settings.fit = false; saveSettings();
+      clearTimeout(fitTimer); fitAsked = null;
+      send(msg);
+      toast('Changing resolution…', { ttl: 1500 });
+    };
+    item('Native', nat, !fitted && cur === nat, pickMode({ t: 'res', native: true }));
+    if (!fitScales.length) {
+      const best = bestForWindow(m.modes);
+      if (best && best.join('×') !== nat) item('Fit this window', best.join('×'), false, pickMode({ t: 'res', w: best[0], h: best[1] }));
+    }
     for (const [w, h] of m.modes) {
       const k = w + '×' + h;
-      if (k !== nat) item(k, '', cur === k, { t: 'res', w, h });
+      if (k !== nat) item(k, '', !fitted && cur === k, pickMode({ t: 'res', w, h }));
     }
+    if (fitScales.length > 1) {
+      fitSec.hidden = false;
+      const row = $('fitScales');
+      row.textContent = '';
+      row.classList.toggle('disabled', !fitted);
+      const activeScale = fitted ? m.fitted[2] : fitScaleFor(fitScales);
+      for (const sc of fitScales) {
+        const b = document.createElement('button');
+        b.textContent = sc + '%';
+        b.className = activeScale === sc ? 'on' : '';
+        b.disabled = !fitted;
+        b.addEventListener('click', () => {
+          settings.fit = true; settings.fitScale = sc; saveSettings();
+          requestFit(true);
+          toast('Changing resolution…', { ttl: 1500 });
+        });
+        row.appendChild(b);
+      }
+    } else {
+      fitSec.hidden = true;
+    }
+    scaleSec.hidden = fitted;
   }
 
   // ------------------------------------------------------------ toolbar
@@ -1262,6 +1630,20 @@
   function collapseSoon(ms = 700) {
     clearTimeout(collapseTimer);
     collapseTimer = setTimeout(() => { if (!openPanel) bar.classList.add('collapsed'); }, ms);
+  }
+  function clampPopover(el) {
+    if (!el || el.hidden) return;
+    el.style.setProperty('--shift', '0px');
+    const r = el.getBoundingClientRect();
+    const pad = 8;
+    let shift = 0;
+    if (r.right > innerWidth - pad) shift = (innerWidth - pad) - r.right;
+    else if (r.left < pad) shift = pad - r.left;
+    el.style.setProperty('--shift', Math.round(shift) + 'px');
+  }
+  function clampPopovers() {
+    if (openPanel) clampPopover($('panel-' + openPanel));
+    clampPopover($('tip'));
   }
   let openPanel = null;
   function closePanels() {
@@ -1275,7 +1657,13 @@
     for (const p of document.querySelectorAll('.panel')) p.hidden = true;
     for (const b of document.querySelectorAll('[data-panel]')) b.classList.remove('on');
     openPanel = was ? null : name;
-    if (!was) { $('panel-' + name).hidden = false; btn.classList.add('on'); if (name === 'display') { send({ t: 'modes' }); renderModes(); } }
+    if (!was) {
+      const panel = $('panel-' + name);
+      panel.hidden = false;
+      btn.classList.add('on');
+      if (name === 'display') { send({ t: 'modes' }); renderModes(); }
+      clampPopover(panel);
+    }
   }
   bar.addEventListener('pointerenter', expand);
   bar.addEventListener('pointerleave', () => collapseSoon(openPanel ? 1800 : 600));
@@ -1287,6 +1675,7 @@
   function placeBar() {                                 // whole on screen, however wide it is right now
     const half = bar.offsetWidth / 2 + 4;
     bar.style.left = Math.round(Math.min(innerWidth - half, Math.max(half, settings.pillX * innerWidth))) + 'px';
+    clampPopovers();
   }
   for (const el of [pill, bar.querySelector('.handle')]) {
     el.addEventListener('pointerdown', (e) => {
@@ -1311,7 +1700,7 @@
   // until "Got it", a drag, or a click on one of its buttons
   const tip = $('tip');
   let tipShown = !!readJSON('darpan.tipSeen');
-  function showTip() { tipShown = true; tip.hidden = false; bar.classList.add('intro'); }
+  function showTip() { tipShown = true; tip.hidden = false; bar.classList.add('intro'); placeBar(); }
   function hideTip() {
     if (tip.hidden) return;
     tip.hidden = true;
@@ -1353,6 +1742,7 @@
   fullGpuEl.addEventListener('change', () => {           // the Linux computer's GPU, not this one's
     settings.fullGpu = fullGpuEl.checked;
     saveSettings();
+    renderInEffect();
     send({ t: 'cfg', gpu: settings.fullGpu ? 'full' : 'lean' });
   });
 
@@ -1365,7 +1755,16 @@
     fullGpuEl.checked = !!settings.fullGpu;
     $('stats').hidden = !settings.stats;
     bar.querySelector('[data-act=stats]').classList.toggle('on', !!settings.stats);
-    bar.querySelector('[data-act=audio]').classList.toggle('on', !!settings.audio);
+    const audioBtn = bar.querySelector('[data-act=audio]');
+    const on = !!settings.audio;
+    audioBtn.classList.toggle('on', on);
+    audioBtn.classList.toggle('muted', !on);
+    const audioLabel = on ? 'Mute sound' : 'Unmute sound';
+    audioBtn.title = audioLabel;
+    audioBtn.setAttribute('aria-label', audioLabel);
+    audioBtn.setAttribute('aria-pressed', String(on));
+    syncAudioStats();
+    renderInEffect();
     layout();
   }
 
@@ -1382,31 +1781,46 @@
     focusSink();
   }
 
-  // ------------------------------------------------------------ stats + quality dot
-  setInterval(() => {
-    S.fps = S.fpsN * 2; S.mbps = S.bytesN * 16 / 1e6;
-    S.fpsN = 0; S.bytesN = 0;
+  // ------------------------------------------------------------ stats + quality dot (zero-idle timers)
+  let statsTimer = 0, pingTimer = 0;
+  function updateDot() {
     const lat = S.latency, rtt = S.rtt;
     const dot = $('dot');
     const q = lat != null && S.connected ? lat : rtt;
-    dot.className = 'dot' + (q == null || !S.connected ? '' : q < 45 ? ' good' : q < 110 ? ' fair' : ' poor');
+    const cls = 'dot' + (q == null || !S.connected ? '' : q < 45 ? ' good' : q < 110 ? ' fair' : ' poor');
+    if (dot.className !== cls) dot.className = cls;
+  }
+  function tickStats() {
+    S.fps = S.fpsN * 2; S.mbps = S.bytesN * 16 / 1e6;
+    S.fpsN = 0; S.bytesN = 0;
+    updateDot();
     if (!settings.stats) return;
-    const st = S.stream, h = S.host;
+    const st = S.stream, h = S.host, lat = S.latency, rtt = S.rtt;
     const lines = [];
-    if (st) lines.push(`${st.w}×${st.h}  ${st.enc}  ${S.fps} fps`);
-    lines.push(`video ${S.mbps.toFixed(2)} Mbps` + (h ? `  target ${(h.br / 1000).toFixed(1)} Mbps` : ''));
+    if (st) lines.push(`${st.w}×${st.h}  ${st.enc}${st.api ? '/' + st.api : ''}${st.chroma === 444 ? ' 4:4:4' : ''}  ${S.fps} fps`);
+    lines.push(`video ${S.mbps.toFixed(2)} Mbit/s` + (h ? `  target ${(h.br / 1000).toFixed(1)} Mbit/s` : ''));
     lines.push(`rtt ${rtt == null ? '–' : rtt.toFixed(1)} ms  e2e ${lat == null ? '–' : '~' + lat.toFixed(0)} ms`);
     lines.push(`decode ${S.decodeMs.toFixed(1)} ms` + (h ? `  host ${h.cap_ms}+${h.enc_ms} ms` : ''));
     if (SND.ws) lines.push(`sound buffer ${(SND.depth / 48).toFixed(0)} ms (target ${(SND.target / 48).toFixed(0)})`);
     $('stats').textContent = lines.join('\n');
-  }, 500);
-  setInterval(() => { if (S.connected) ping(); }, 2000);
+  }
+  function syncTimers() {
+    const active = S.connected && !document.hidden;
+    S.timersActive = active;
+    if (active && !statsTimer) statsTimer = setInterval(tickStats, 500);
+    else if (!active && statsTimer) { clearInterval(statsTimer); statsTimer = 0; }
+    if (active && !pingTimer) pingTimer = setInterval(ping, 2000);
+    else if (!active && pingTimer) { clearInterval(pingTimer); pingTimer = 0; }
+    if (!active) { S.fps = 0; S.mbps = 0; S.fpsN = 0; S.bytesN = 0; updateDot(); }
+  }
 
   // ------------------------------------------------------------ page lifecycle
   document.addEventListener('visibilitychange', () => {
+    syncTimers();
+    syncAudioStats();
     if (!S.connected) return;
-    if (document.hidden) { releaseAll(); send({ t: 'stop' }); }   // host encoder idles → ~0 cost
-    else startStream();
+    if (document.hidden) { clearTimeout(fitTimer); dropQueued(); releaseAll(); send({ t: 'stop' }); }   // host encoder idles → ~0 cost
+    else { startStream(); ping(); if (settings.fit) requestFitSoon(200); }
   });
   window.addEventListener('beforeunload', (e) => { if (S.connected) { e.preventDefault(); e.returnValue = ''; } });
 
@@ -1424,13 +1838,17 @@
     $('connectBtn').disabled = false;
     setLoginMsg(msg, err);
     const saved = readJSON(KEY_SLOT);
-    $('password').placeholder = saved ? 'Saved on this device' : '';
+    const hasSaved = !!(saved && saved.key);
+    $('password').placeholder = hasSaved ? 'Saved on this device' : '';
+    $('password').required = !hasSaved;
     $('password').focus();
   }
   function disconnect() {
     S.want = false;
+    clearTimeout(fitTimer);
     releaseAll();
     if (S.ws) S.ws.close(1000);
+    syncTimers();
     showLogin('Disconnected.');
   }
 
@@ -1440,7 +1858,7 @@
     const pw = $('password').value;
     S.remember = $('remember').checked;
     const saved = readJSON(KEY_SLOT);
-    if (!pw && saved) { S.key = b64dec(saved.key); S.salt = saved.salt; S.iter = saved.iter; S.password = null; }
+    if (!pw && saved && saved.key) { S.key = b64dec(saved.key); S.salt = saved.salt; S.iter = saved.iter; S.password = null; }
     else if (!pw) { setLoginMsg('Enter the password.', true); return; }
     else { S.password = pw; }
     $('password').value = '';
