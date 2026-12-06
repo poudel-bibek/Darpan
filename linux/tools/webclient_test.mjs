@@ -240,7 +240,7 @@ try {
   const leftClamp = await dragHandleTo(10);
   const rightClamp = await dragHandleTo(1390);
   await dragHandleTo(1176);   // restore near default 0.84
-  const dispChecks = await ev(`(() => {
+  const dispChecks = await ev(`(async () => {
     const barZ = parseInt(getComputedStyle(document.getElementById('bar')).zIndex, 10);
     const filesZ = parseInt(getComputedStyle(document.getElementById('files')).zIndex, 10);
     const pr = document.getElementById('panel-display').getBoundingClientRect();
@@ -269,6 +269,20 @@ try {
     const hdmi0 = monBtns.find((b) => b.textContent.startsWith('HDMI-0'));
     const allMon = monBtns.find((b) => b.textContent.startsWith('All monitors'));
     s125.click();
+    const fitCountAfterClick = sent.filter((m) => m.t === 'res' && Array.isArray(m.fit)).length;
+    // a modes without fitted (e.g. fit failed or another viewer chose Native) must not re-emit the same res.fit
+    window.__darpan.ws.onmessage({ data: JSON.stringify({
+      t: 'modes', output: 'DP-0', current: [1920, 1080], native: [1920, 1080],
+      modes: [[1920, 1080], [1280, 720]], fit_scales: [100, 125, 150, 175, 200],
+    }) });
+    await new Promise((r) => setTimeout(r, 350));
+    const fitCountAfterUnfitted = sent.filter((m) => m.t === 'res' && Array.isArray(m.fit)).length;
+    // unrelated notice must not populate In effect; GPU/colour notice should
+    window.__darpan.ws.onmessage({ data: JSON.stringify({ t: 'notice', level: 'error', text: 'Unrelated error' }) });
+    const noticeAfterUnrelated = window.__darpan.notice;
+    window.__darpan.ws.onmessage({ data: JSON.stringify({ t: 'notice', level: 'info', text: 'GPU memory low' }) });
+    const noticeAfterGpu = window.__darpan.notice;
+    window.__darpan.notice = null;
     hdmi0.click();
     nativeBtn.click();
     window.__darpan.ws.send = origSend;
@@ -281,6 +295,8 @@ try {
       nativeOff: !nativeBtn?.classList.contains('on'),
       s150On: !!s150?.classList.contains('on') && !s150.disabled,
       scalingHidden,
+      noFitLoop: fitCountAfterClick === 1 && fitCountAfterUnfitted === 1,
+      noticeFiltered: noticeAfterUnrelated == null && noticeAfterGpu === 'GPU memory low',
       monCount: monBtns.length, dp0On: !!dp0?.classList.contains('on'), hasAll: !!allMon,
       fitMsg: sent.find((m) => m.t === 'res' && Array.isArray(m.fit)),
       monMsg: sent.find((m) => m.t === 'monitor'),
@@ -290,8 +306,8 @@ try {
   const edgesOk = leftClamp.left >= 0 && leftClamp.right <= leftClamp.iw && rightClamp.left >= 0 && rightClamp.right <= rightClamp.iw;
   ok('toolbar z-index > files & panel clamped', dispChecks.barAboveFiles && dispChecks.clamped && edgesOk,
      JSON.stringify({ barZ: dispChecks.barZ, filesZ: dispChecks.filesZ, leftClamp, rightClamp }));
-  ok('In effect, res.fit & Size picker', dispChecks.inEffVisible && dispChecks.thisWinOn && dispChecks.nativeOff && dispChecks.s150On && dispChecks.scalingHidden && dispChecks.fitMsg?.scale === 125 && !!dispChecks.natMsg,
-     JSON.stringify({ inEffVisible: dispChecks.inEffVisible, thisWinOn: dispChecks.thisWinOn, nativeOff: dispChecks.nativeOff, s150On: dispChecks.s150On, fitMsg: dispChecks.fitMsg }));
+  ok('In effect, res.fit & Size picker', dispChecks.inEffVisible && dispChecks.thisWinOn && dispChecks.nativeOff && dispChecks.s150On && dispChecks.scalingHidden && dispChecks.noFitLoop && dispChecks.noticeFiltered && dispChecks.fitMsg?.scale === 125 && !!dispChecks.natMsg,
+     JSON.stringify({ inEffVisible: dispChecks.inEffVisible, thisWinOn: dispChecks.thisWinOn, nativeOff: dispChecks.nativeOff, s150On: dispChecks.s150On, noFitLoop: dispChecks.noFitLoop, noticeFiltered: dispChecks.noticeFiltered, fitMsg: dispChecks.fitMsg }));
   ok('multi-monitor picker renders & sends', dispChecks.monCount === 3 && dispChecks.dp0On && dispChecks.hasAll && dispChecks.monMsg?.name === 'HDMI-0',
      JSON.stringify({ monCount: dispChecks.monCount, dp0On: dispChecks.dp0On, monMsg: dispChecks.monMsg }));
   await sleep(300);

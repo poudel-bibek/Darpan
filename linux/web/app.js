@@ -287,7 +287,10 @@
   };
   // The close code decides what happens next (4003 kicked → stay out; 4004 restarting → reconnect).
   H.bye = (m) => { if (m.reason) toast(m.reason); };
-  H.notice = (m) => { S.notice = m.text; toast(m.text, { error: m.level === 'error' }); renderInEffect(); };
+  H.notice = (m) => {
+    if (/gpu|colour/i.test(m.text || '')) { S.notice = m.text; renderInEffect(); }
+    toast(m.text, { error: m.level === 'error' });
+  };
   H.screen = () => { /* a new `stream` follows */ };
   H.stats = (m) => { S.host = m; if (openPanel === 'display') renderInEffect(); };
   H.pong = (m) => {
@@ -1470,7 +1473,6 @@
   }
   H.modes = (m) => {
     S.modes = m;
-    if (!m.fitted) fitAsked = null;
     renderModes();
     layout();
     if (settings.fit && m.fit_scales?.length) requestFitSoon(200);
