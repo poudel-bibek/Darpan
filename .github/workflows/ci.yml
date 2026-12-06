@@ -6,7 +6,9 @@
 #   mac           - builds libtailscale + Darpan for Mac and runs SelfTest on macOS.
 #   windows-core  - tests darpan-core (Rust), darpan-net (Go), cross-builds darpan-net.exe with
 #                   path-leak verification, and runs fake_host self-check on x64 and ARM64 Windows.
-#                   (Wave 2 extends this workflow with darpan-win, UI CDP tests, and Inno Setup.)
+#   windows-app   - builds Darpan.exe + darpan-net.exe on x64 and ARM64 Windows, runs --self-test
+#                   (Media Foundation + D3D11 + Direct2D + Opus), --doctor, loopback E2E against
+#                   fake_host.py, path-leak scan, and Inno Setup silent install/uninstall smoke check.
 name: CI
 
 on:
@@ -85,6 +87,9 @@ jobs:
           fi
           rm -f "$log"
           exit "$rc"
+
+      - name: Windows Fluent UI CDP end-to-end tests
+        run: node windows/ui/ui_test.mjs
 
       - name: Signed APT index tests
         run: python3 linux/tools/apt_test.py
@@ -196,3 +201,135 @@ jobs:
 
       - name: Run fake_host self-check
         run: python tools/fake_host.py --self-check
+
+  windows-app:
+    name: Windows app (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rust_target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - arch: arm64
+            rust_target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            windows/target/
+          key: cargo-winapp-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('windows/Cargo.lock') }}
+          restore-keys: |
+            cargo-winapp-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Set up Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: windows/tailnet/go.mod
+          cache-dependency-path: windows/tailnet/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ensure Inno Setup 6 (iscc) on x64
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build release Darpan.exe, run --self-test, check path leaks, and package
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File windows/build.ps1 -Arch ${{ matrix.arch }}
+
+      - name: Run Darpan.exe --doctor
+        shell: pwsh
+        run: |
+          & "dist\Darpan-${{ matrix.arch }}\Darpan.exe" --doctor
+          if ($LASTEXITCODE -ne 0) { throw "Darpan.exe --doctor failed with exit code $LASTEXITCODE" }
+
+      - name: Build debug darpan-win for loopback E2E
+        run: cargo build --manifest-path windows/Cargo.toml --target ${{ matrix.rust_target }} -p darpan-win
+
+      - name: Loopback E2E (fake_host.py <-> darpan-win.exe)
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          python - <<'PY'
+          import os, re, subprocess, sys
+
+          exe = os.path.join("windows", "target", os.environ["RUST_TARGET"], "debug", "darpan-win.exe")
+          host = subprocess.Popen(
+              [sys.executable, "tools/fake_host.py", "--port", "0", "--no-stdin", "--password", "darpan-test"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          try:
+              url = None
+              assert host.stdout is not None
+              for line in host.stdout:
+                  print("[fake_host]", line, end="", flush=True)
+                  m = re.search(r"(http://127\.0\.0\.1:\d+)", line)
+                  if m:
+                      url = m.group(1)
+                      break
+              if not url:
+                  raise RuntimeError("fake_host.py exited before printing loopback URL")
+
+              env = os.environ.copy()
+              env["DARPAN_URL"] = url
+              env["DARPAN_PASSWORD"] = "darpan-test"
+              env["DARPAN_DEBUG_CMDS"] = "wait_frames:3,monitor:HDMI-1,fit,clip:win-e2e-clip,key:KeyA,pause,resume,files_roundtrip,disconnect"
+              proc = subprocess.run([exe], env=env, timeout=60, check=False)
+              if proc.returncode != 0:
+                  raise RuntimeError(f"darpan-win.exe loopback E2E exited with {proc.returncode}")
+          finally:
+              host.terminate()
+              try:
+                  host.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  host.kill()
+          PY
+
+      - name: Inno Setup silent install & uninstall smoke check (x64)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $Setup = "dist\Darpan-Setup.exe"
+          if (-not (Test-Path $Setup)) {
+            throw "Expected Inno Setup installer at $Setup"
+          }
+          $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Darpan'
+          $inst = Start-Process -FilePath $Setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "Installer exited with $($inst.ExitCode)" }
+          foreach ($f in @('Darpan.exe', 'darpan-net.exe', 'unins000.exe')) {
+            $p = Join-Path $InstallDir $f
+            if (-not (Test-Path $p)) { throw "Installed file missing: $p" }
+          }
+          & (Join-Path $InstallDir 'Darpan.exe') --doctor
+          if ($LASTEXITCODE -ne 0) { throw "Installed Darpan.exe --doctor failed ($LASTEXITCODE)" }
+          $unins = Start-Process -FilePath (Join-Path $InstallDir 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($unins.ExitCode -ne 0) { throw "Uninstaller exited with $($unins.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path (Join-Path $InstallDir 'Darpan.exe')) {
+            throw "Darpan.exe still present after silent uninstall"
+          }
