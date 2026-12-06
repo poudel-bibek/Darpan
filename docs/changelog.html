@@ -19,8 +19,40 @@
   <!-- Each release gets an entry here, newest first; its notes on GitHub are the long form. -->
   <header class="page-head">
     <h1>Changelog</h1>
-    <p class="lede">What's new in Darpan. Both apps update themselves.</p>
+    <p class="lede">What's new in Darpan. Desktop apps update themselves.</p>
   </header>
+  <article class="release" id="v2.0.0">
+    <h2>Darpan 2.0: Windows Full App &amp; Host, sharper scaling, and multi-monitor</h2>
+    <p class="meta"><b>Version 2.0.0</b> · <a href="https://github.com/poudel-bibek/Darpan/releases">Releases on GitHub</a></p>
+    <p class="intro">Darpan goes cross-platform with a native Windows Full App and Host-Only split, Linux gains exact-weight GPU downscaling at 125–175&nbsp;% and multi-monitor selection, and the Mac, browser, Linux UI and website surfaces get a full quality and efficiency overhaul.</p>
+    <h3>Windows Full App &amp; Host Only</h3>
+    <ul>
+      <li><b>Two clean editions (x64 &amp; ARM64):</b> install the <b>Full App</b> (<code>Darpan-Setup-{x64,arm64}.exe</code>) for both connecting out and sharing your PC, or <b>Host Only</b> (<code>Darpan-Host-Setup-{x64,arm64}.exe</code>) for a lightweight tray daemon with zero WebView2 dependency. Both share one per-user Inno Setup identity (no UAC prompt), so Host Only upgrades cleanly in-place to the Full App.</li>
+      <li><b>Native Windows viewer (<code>Darpan.exe</code>):</b> Rust Win32, Direct3D&nbsp;11, Media Foundation low-latency H.264 (verified at 39.87&nbsp;dB / 38.87&nbsp;dB luma PSNR on real x64 &amp; ARM64 CI runners), Direct2D overlays, event-driven WASAPI audio, and on-demand Windows&nbsp;11 Fluent Mica Connect, <em>Share this PC</em>, and dual-pane Files dialogs destroyed on close for zero Chromium streaming overhead.</li>
+      <li><b>Native Windows host (<code>darpan-host.exe</code>):</b> DXGI Desktop Duplication (with GDI/<code>PrintWindow</code> fallback), Media Foundation H.264, WASAPI loopback Opus, 0&nbsp;Hz idle clipboard listener, virtual POSIX <code>/C/...</code> file browsing, and the embedded browser client served over Tailscale HTTPS via a shared <code>darpan-net.exe</code> sidecar.</li>
+      <li><b>Per-target Ed25519 self-updates:</b> separate signed manifests for Full App (<code>darpan-win-{x64,arm64}.json</code>) and Host Only (<code>darpan-host-win-{x64,arm64}.json</code>).</li>
+    </ul>
+    <h3>On Linux</h3>
+    <ul>
+      <li><b>Exact-weight GPU downscaling at 125–175&nbsp;%:</b> replaces XRender’s uneven bilinear shrink with area-weighted Vulkan and CUDA downscaling, holding 1&nbsp;px thin-line brightness spread to Δ&nbsp;≤&nbsp;0.008 while making scaled Vulkan capture 31&nbsp;% faster (2.38&nbsp;ms, ~42&nbsp;MiB VRAM).</li>
+      <li><b>Multi-monitor selection:</b> pick a single monitor or <em>All monitors</em> from the display panel. Activity on unviewed monitors emits 0 frames, and per-monitor cropping keeps wide multi-monitor setups within NVENC’s 4096&nbsp;px limit.</li>
+      <li><b>Less wasted work:</b> unchanged frames skip Vulkan buffer-to-image VRAM copies, tiny edits skip redundant settled refreshes, software x264 adds BT.709/sRGB colour tags, and returning from a pause restores your remembered resolution before starting the first stream.</li>
+      <li><b>Status window &amp; CLI polish:</b> updated <code>darpan setup</code> and <code>darpan doctor</code> (adding Vulkan, sound and <code>nvidia-settings</code> checks), clearer Tailscale states, live password validation, and flicker-free in-place session updates.</li>
+    </ul>
+    <h3>On the Mac</h3>
+    <ul>
+      <li><b>Fixed screen-switch and monitor-move auto-resize edge cases:</b> remembers fit scale per display density (1× vs 2×), guards programmatic window sizing, cancels fit requests while occluded or mid-drag, and avoids resizing on full-screen exit when window-fit is active.</li>
+      <li><b>Multi-monitor &amp; efficiency:</b> added monitor switching and an <em>In effect</em> readout, zero-copy Annex-B parsing, cached Keychain lookups, paused background polling when hidden, and eliminated AppKit Auto Layout and SwiftUI warnings.</li>
+    </ul>
+    <h3>In the browser</h3>
+    <ul>
+      <li><b>WebGL2 zero-copy rendering &amp; 4:4:4 probing:</b> renders WebCodecs <code>VideoFrame</code>s zero-copy via WebGL2 (with 2D fallback), probes hardware 4:4:4 decode support, adds <em>This window</em> exact fit, an <em>In effect</em> readout, and multi-monitor switching, and pauses timers at 0&nbsp;Hz when the tab is hidden.</li>
+    </ul>
+    <h3>Website, docs &amp; multi-OS CI</h3>
+    <ul>
+      <li>Unified the website around Darpan’s mirror-cobalt palette with regenerated crisp SVGs, refreshed <code>README.md</code>, <code>TODO.md</code> and <code>CONTRIBUTING.md</code>, added GitHub Actions CI across Linux, macOS, and Windows x64/ARM64, and added a draft-first release workflow and local GPG/Ed25519 signing script.</li>
+    </ul>
+  </article>
   <article class="release" id="v1.4.10">
     <h2>Bars that stay gone</h2>
     <p class="meta"><b>Version 1.4.10</b> · <time datetime="2026-11-14">November 14, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v1.4.10">Downloads</a></p>
@@ -231,8 +263,8 @@
 </main>
 
 <footer>
-  <p>Free and open source (MIT) · <a href="https://github.com/poudel-bibek/Darpan">Source on GitHub</a> · <a href="https://github.com/poudel-bibek/Darpan/releases">All releases</a>
-    · <a href="/">My website</a></p>
+  <p>Free and open source (MIT) · <a href="https://github.com/poudel-bibek/Darpan">GitHub</a> · <a href="https://github.com/poudel-bibek/Darpan/releases">Releases</a>
+    · <a href="./">Home</a> · <a href="https://github.com/poudel-bibek/Darpan/blob/main/PROTOCOL.md">Protocol</a> · <a href="https://github.com/poudel-bibek/Darpan/issues">Issues</a></p>
 </footer>
 </body>
 </html>
