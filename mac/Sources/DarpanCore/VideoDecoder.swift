@@ -55,7 +55,17 @@ public final class H264Decoder {
 
     public func decode(_ header: VideoHeader, payload: UnsafeRawBufferPointer) -> Result {
         if needKey && !header.isKey { return .skipped }
-        let au = AnnexB.accessUnit(payload)
+        return decode(header, au: AnnexB.accessUnit(payload))
+    }
+
+    /// Decodes an access unit starting at `offset` in `message`, patching 4-byte Annex-B start codes
+    /// into AVCC lengths in place when possible to avoid copying the frame payload.
+    public func decode(_ header: VideoHeader, message: inout Data, offset: Int = VideoHeader.size) -> Result {
+        if needKey && !header.isKey { return .skipped }
+        return decode(header, au: AnnexB.accessUnitInPlace(&message, offset: offset))
+    }
+
+    private func decode(_ header: VideoHeader, au: AnnexB.AccessUnit) -> Result {
         if header.isKey {
             guard let s = au.sps, let p = au.pps else { return .skipped }
             if session == nil || s != sps || p != pps {

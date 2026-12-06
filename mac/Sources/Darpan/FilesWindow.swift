@@ -12,7 +12,13 @@ final class FilePane: ObservableObject {
     @Published private(set) var entries: [FileEntry] = []
     @Published var selection = Set<FileEntry.ID>()
     @Published var sortOrder = [KeyPathComparator(\FileEntry.name, comparator: .localizedStandard)]
-    @Published var showHidden = false { didSet { refresh() } }
+    @Published var showHidden = false {
+        didSet {
+            if showHidden != oldValue {
+                DispatchQueue.main.async { [weak self] in self?.refresh() }
+            }
+        }
+    }
     @Published private(set) var loading = false
     /// The file token has arrived: transfers can start.
     @Published var ready = false
@@ -82,7 +88,8 @@ final class FilePane: ObservableObject {
         let dirs = visible.filter(\.isDirectory).sorted(using: sortOrder)
         let files = visible.filter { !$0.isDirectory }.sorted(using: sortOrder)
         entries = dirs + files
-        selection = selection.intersection(entries.map(\.id))
+        let nextSelection = selection.intersection(entries.map(\.id))
+        if nextSelection != selection { selection = nextSelection }
     }
 
     private static func listLocal(_ url: URL) -> Result<[FileEntry], FSError> {
@@ -277,7 +284,9 @@ private struct PaneView: View {
                 TableRow(e).itemProvider { dragProvider(e) }
             }
         }
-        .onChange(of: pane.sortOrder) { pane.resort() }
+        .onChange(of: pane.sortOrder) {
+            DispatchQueue.main.async { pane.resort() }
+        }
         .contextMenu(forSelectionType: FileEntry.ID.self) { _ in
             if pane.side == .local { Button("Send") { model.send() }.disabled(!pane.canTransfer) }
             else { Button("Receive") { model.receive() }.disabled(!pane.canTransfer) }
@@ -459,6 +468,24 @@ final class FilesWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: w)
         w.delegate = self
         model.window = w
+    }
+
+    override func showWindow(_ sender: Any?) {
+        if let w = window, !w.isVisible {
+            let area = (w.screen ?? NSScreen.main)?.visibleFrame
+            var steps = 0
+            while steps < 10, NSApp.windows.contains(where: {
+                $0 !== w && $0.isVisible && abs($0.frame.minX - w.frame.minX) < 4 && abs($0.frame.minY - w.frame.minY) < 4
+            }) {
+                var o = NSPoint(x: w.frame.minX + 28, y: w.frame.minY - 28)
+                if let area, o.y < area.minY || o.x + w.frame.width > area.maxX {
+                    o = NSPoint(x: area.minX + 28, y: area.maxY - w.frame.height - 28)
+                }
+                w.setFrameOrigin(o)
+                steps += 1
+            }
+        }
+        super.showWindow(sender)
     }
 
     required init?(coder: NSCoder) { fatalError() }

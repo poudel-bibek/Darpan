@@ -147,6 +147,44 @@ public final class Client {
         public var fitScales: [Int] = []
         /// The fit in effect, if any.
         public var fitted: Fit?
+        /// Active monitors reported by the host (nil on hosts before multi-monitor support).
+        public var monitors: [MonitorInfo]?
+        /// Currently selected monitor name, or `"all"` for the combined desktop.
+        public var monitor: String?
+
+        public init(output: String?, current: DisplayMode?, native: DisplayMode?, modes: [DisplayMode],
+                    changed: Bool, fitScales: [Int] = [], fitted: Fit? = nil,
+                    monitors: [MonitorInfo]? = nil, monitor: String? = nil) {
+            self.output = output
+            self.current = current
+            self.native = native
+            self.modes = modes
+            self.changed = changed
+            self.fitScales = fitScales
+            self.fitted = fitted
+            self.monitors = monitors
+            self.monitor = monitor
+        }
+
+        public init(incoming m: Incoming) {
+            output = m.string("output")
+            current = m.mode("current")
+            native = m.mode("native")
+            modes = m.modes("modes")
+            changed = m.bool("changed") ?? false
+            fitScales = ((m["fit_scales"] as? [Any]) ?? []).compactMap { n -> Int? in
+                guard let num = n as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+                return num.intValue
+            }.filter { (50...400).contains($0) }
+            if let f = m["fitted"] as? [Any], f.count == 3, let size = Incoming.mode(Array(f.prefix(2))),
+               let n = f[2] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+                fitted = Fit(size.w, size.h, scale: n.intValue)
+            } else {
+                fitted = nil
+            }
+            monitors = m.monitors("monitors")
+            monitor = m.string("monitor")
+        }
     }
 
     public struct HostStats: Equatable {
@@ -236,6 +274,7 @@ public final class Client {
     private var reconnectHeld = false
     private var pingTimer: DispatchSourceTimer?
     private var activity: NSObjectProtocol?
+    private var sessionActive = false
 
     private var wantVideo = false
     private var streaming = false
@@ -327,18 +366,27 @@ public final class Client {
         return true
     }
 
+    /// Capabilities this client advertises in `auth.caps` (PROTOCOL.md §2).
+    public static var clientCaps: [String] { DecoderCaps.list + ["monitors"] }
+
     /// Visible → stream; hidden/minimised → `stop` (the host encoder idles, ~0 cost).
     public func setVideoActive(_ on: Bool) {
         queue.async {
             guard self.wantVideo != on else { return }
             self.wantVideo = on
+            self.updateActivity()
             guard self.authed else { return }
-            if on && !self.streaming {
-                self.sendStart()
-            } else if !on && self.streaming {
-                self.streaming = false
-                self.lastStop = Clock.nowMs()
-                self.socket?.send(text: Msg.stop)
+            if on {
+                self.lastInbound = Clock.nowMs()
+                self.startPing()
+                if !self.streaming { self.sendStart() }
+            } else {
+                self.startPing(sendNow: false)
+                if self.streaming {
+                    self.streaming = false
+                    self.lastStop = Clock.nowMs()
+                    self.socket?.send(text: Msg.stop)
+                }
             }
         }
     }
@@ -578,21 +626,25 @@ public final class Client {
         uploads.cancelAll(reason: "connection lost")
     }
 
+    private func updateActivity() {
+        let want = sessionActive && wantVideo
+        if want && activity == nil {
+            // Timer/IO precision while streaming; idle system sleep stays allowed
+            // (a forgotten session shouldn't keep a laptop awake — it reconnects after wake).
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Remote desktop session")
+        } else if !want, let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
+    }
+
     private func publish(_ s: State) {
         switch s {
-        case .connected, .reconnecting:
-            if activity == nil {
-                // Timer/IO precision for the whole session; idle system sleep stays allowed
-                // (a forgotten session shouldn't keep a laptop awake — it reconnects after wake).
-                activity = ProcessInfo.processInfo.beginActivity(
-                    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Remote desktop session")
-            }
-        case .idle, .failed, .connecting:
-            if let a = activity {
-                ProcessInfo.processInfo.endActivity(a)
-                activity = nil
-            }
+        case .connected, .reconnecting: sessionActive = true
+        case .idle, .failed, .connecting: sessionActive = false
         }
+        updateActivity()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.state = s
@@ -641,15 +693,7 @@ public final class Client {
             clipSeen = true
             emit(.clipboard(text, initial: initial))
         case "modes":
-            var modes = Modes(output: m.string("output"), current: m.mode("current"), native: m.mode("native"),
-                              modes: m.modes("modes"), changed: m.bool("changed") ?? false)
-            modes.fitScales = ((m["fit_scales"] as? [Any]) ?? []).compactMap { ($0 as? NSNumber)?.intValue }
-                .filter { (50...400).contains($0) }
-            if let f = m["fitted"] as? [Any], f.count == 3, let size = Incoming.mode(Array(f.prefix(2))),
-               let scale = (f[2] as? NSNumber)?.intValue {
-                modes.fitted = Fit(size.w, size.h, scale: scale)
-            }
-            emit(.modes(modes))
+            emit(.modes(Modes(incoming: m)))
         case "screen":
             if let w = m.int("w"), let h = m.int("h"), w > 0, h > 0 { emit(.screen(DisplayMode(w, h))) }
         case "notice":
@@ -700,7 +744,7 @@ public final class Client {
             fail(.needPassword)
             return
         }
-        socket?.send(text: Msg.auth(proof: Auth.proof(key: k, nonce: nonce), client: Auth.clientName(), caps: DecoderCaps.list) ?? "")
+        socket?.send(text: Msg.auth(proof: Auth.proof(key: k, nonce: nonce), client: Auth.clientName(), caps: Self.clientCaps) ?? "")
     }
 
     private func onOK(_ m: Incoming) {
@@ -805,19 +849,22 @@ public final class Client {
         publish(.failed(f))
     }
 
-    private func startPing() {
+    private func startPing(sendNow: Bool = true) {
         pingTimer?.cancel()
+        let interval: Double = wantVideo ? 2 : 10
+        let leeway: DispatchTimeInterval = wantVideo ? .milliseconds(100) : .seconds(1)
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(100))
+        t.schedule(deadline: .now() + interval, repeating: interval, leeway: leeway)
         t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
         pingTimer = t
-        ping()
+        if sendNow { ping() }
     }
 
     private func tick() {
         guard authed else { return }
-        if Clock.nowMs() - lastInbound > 6000 {   // three pongs missing: the connection is dead
+        let limit: Double = wantVideo ? 6000 : 30_000
+        if Clock.nowMs() - lastInbound > limit {   // three pongs missing: the connection is dead
             ended(code: nil, error: nil)
             return
         }
@@ -849,35 +896,34 @@ public final class Client {
     }
 
     private func onVideo(_ d: Data) {
-        d.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-            guard let h = VideoHeader(b), let st = stream, h.stream == st.id else { return }   // superseded stream
-            lock.lock()
-            counters.bytes += b.count
-            lock.unlock()
-            guard wantVideo else {
-                ack(h.stream, h.seq)
-                let now = Clock.nowMs()
-                if !streaming && now - lastStop > 1000 {      // our stop crossed a (re)start: say it again
-                    lastStop = now
-                    socket?.send(text: Msg.stop)
-                }
-                return
+        guard let h = d.withUnsafeBytes({ VideoHeader($0) }), let st = stream, h.stream == st.id else { return }   // superseded stream
+        lock.lock()
+        counters.bytes += d.count
+        lock.unlock()
+        guard wantVideo else {
+            ack(h.stream, h.seq)
+            let now = Clock.nowMs()
+            if !streaming && now - lastStop > 1000 {      // our stop crossed a (re)start: say it again
+                lastStop = now
+                socket?.send(text: Msg.stop)
             }
-            let wasWaiting = decoder.needKey
-            switch decoder.decode(h, payload: UnsafeRawBufferPointer(rebasing: b[VideoHeader.size...])) {
-            case .submitted:
-                if wasWaiting {
-                    lock.lock()
-                    counters.hardware = decoder.isHardwareAccelerated
-                    lock.unlock()
-                }
-            case .skipped:
-                ack(h.stream, h.seq)
-                if decoder.needKey { wantKeyFrame(urgent: false) }
-            case .failed:
-                ack(h.stream, h.seq)
-                decodeFailed()
+            return
+        }
+        let wasWaiting = decoder.needKey
+        var message = d
+        switch decoder.decode(h, message: &message, offset: VideoHeader.size) {
+        case .submitted:
+            if wasWaiting {
+                lock.lock()
+                counters.hardware = decoder.isHardwareAccelerated
+                lock.unlock()
             }
+        case .skipped:
+            ack(h.stream, h.seq)
+            if decoder.needKey { wantKeyFrame(urgent: false) }
+        case .failed:
+            ack(h.stream, h.seq)
+            decodeFailed()
         }
     }
 

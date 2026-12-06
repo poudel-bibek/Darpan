@@ -10,7 +10,7 @@ MAC="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$MAC/.build/libtailscale"
 SRC="$OUT/src"
 
-STAMP="$COMMIT nologs gomaxprocs2 nopaths"
+STAMP="$COMMIT nologs gomaxprocs2 memlimit64 gogc200 nopaths"
 if [ -f "$OUT/libtailscale.a" ] && [ "$(cat "$OUT/commit" 2>/dev/null)" = "$STAMP" ]; then exit 0; fi
 
 GO="$(command -v go || true)"
@@ -28,7 +28,9 @@ cat > "$SRC/darpan_nologs.go" <<'GO'
 package main
 
 import (
+	"os"
 	"runtime"
+	"runtime/debug"
 
 	"tailscale.com/envknob"
 	"tailscale.com/logtail"
@@ -40,6 +42,13 @@ func init() {
 	// One remote-desktop stream needs little parallelism; fewer Ps means far fewer thread
 	// wake-ups per packet (measured).
 	runtime.GOMAXPROCS(2)
+	// Bound Go heap growth and reduce GC wakeups during steady-state streaming.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(64 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(200)
+	}
 }
 GO
 

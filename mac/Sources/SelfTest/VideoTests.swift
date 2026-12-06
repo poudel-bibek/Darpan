@@ -147,6 +147,27 @@ func videoTests() {
         let back = AnnexB.accessUnit(AnnexB.fromAVCC(au.avcc, prepend: [au.sps!, au.pps!]))
         eq(back.avcc, au.avcc, "fromAVCC round trip payload")
         eq(back.sps, au.sps, "fromAVCC round trip SPS")
+
+        // In-place AVCC patching: 4-byte start codes (fast path) with a VIDEO header prefix, plus 3-byte fallback.
+        let fourByte = AnnexB.fromAVCC(au.avcc, prepend: [au.sps!, au.pps!])
+        var framed = videoMessage(fourByte, key: true, stream: 1, seq: 1)
+        let inPlace = AnnexB.accessUnitInPlace(&framed, offset: VideoHeader.size)
+        eq(inPlace.avcc, au.avcc, "in-place 4-byte AVCC payload")
+        eq(inPlace.sps, au.sps, "in-place SPS")
+        eq(inPlace.pps, au.pps, "in-place PPS")
+        eq(inPlace.nalTypes, back.nalTypes, "in-place NAL types")
+
+        var mixed = d
+        let mixedInPlace = AnnexB.accessUnitInPlace(&mixed)
+        eq(mixedInPlace.avcc, au.avcc, "in-place mixed 3/4-byte fallback")
+        eq(mixedInPlace.sps, au.sps, "mixed fallback SPS")
+        eq(mixedInPlace.pps, au.pps, "mixed fallback PPS")
+
+        var audCopy = withAud
+        let audInPlace = AnnexB.accessUnitInPlace(&audCopy)
+        eq(audInPlace.avcc, au2.avcc, "in-place 3-byte AUD fallback")
+        var empty = Data()
+        eq(AnnexB.accessUnitInPlace(&empty).avcc, Data(), "in-place empty")
     }
 
     section("avcC and format description from a real SPS/PPS (1920×1080, High)") {
@@ -290,6 +311,19 @@ func videoTests() {
             guard let last = c.frames.last?.1 else { return }
             let psnr = lumaPSNR(last, png: fixtures.appendingPathComponent("\(name)-last.png"))
             check(psnr > 30, "last picture matches FFmpeg's decode (luma PSNR \(String(format: "%.1f", psnr)) dB)")
+
+            // Exercise the in-place message decode path used by Client.onVideo.
+            let cInPlace = Collector()
+            let decInPlace = H264Decoder { cInPlace.add($0, $1, $2) }
+            let rInPlace: [H264Decoder.Result] = msgs.map { raw in
+                var m = raw
+                let h = m.withUnsafeBytes { VideoHeader($0)! }
+                return decInPlace.decode(h, message: &m, offset: VideoHeader.size)
+            }
+            check(rInPlace.allSatisfy { $0 == .submitted }, "in-place all submitted")
+            decInPlace.invalidate()
+            eq(cInPlace.frames.count, aus.count, "in-place one output per picture")
+            eq(cInPlace.frames.filter { $0.2 != noErr || $0.1 == nil }.count, 0, "in-place no decode errors")
         }
     }
 }

@@ -54,6 +54,7 @@ final class AudioPlayer: AudioSink {
             guard let self, self.buffer.idleMs > 2000 else { return }
             self.stop()
         }
+        t.tolerance = 0.5
         RunLoop.main.add(t, forMode: .common)
         idleTimer = t
     }

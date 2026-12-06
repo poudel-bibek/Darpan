@@ -33,6 +33,7 @@ final class Tailnet: ObservableObject {
     private var lockFD: Int32 = -1                     // queue
     private var pollers = 0
     private var timer: Timer?
+    private var pollInterval: TimeInterval = 0
 
     static var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -115,22 +116,36 @@ final class Tailnet: ObservableObject {
     }
 
     /// Poll the status while a view shows it (connect window, sign-in). Balanced with `unwatch`.
+    /// Polls every 1 s while starting or signing in, then backs off to 10 s once running.
     func watch() {
         #if DEBUG
         if Self.demo { return }
         #endif
         pollers += 1
         refresh()
-        guard timer == nil else { return }
-        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
-        t.tolerance = 0.3
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        updatePollTimer()
     }
 
     func unwatch() {
         pollers = max(0, pollers - 1)
-        if pollers == 0 { timer?.invalidate(); timer = nil }
+        updatePollTimer()
+    }
+
+    private func updatePollTimer() {
+        guard pollers > 0 else {
+            timer?.invalidate()
+            timer = nil
+            pollInterval = 0
+            return
+        }
+        let want: TimeInterval = phase == .running ? 10 : 1
+        guard timer == nil || pollInterval != want else { return }
+        timer?.invalidate()
+        pollInterval = want
+        let t = Timer(timeInterval: want, repeats: true) { [weak self] _ in self?.refresh() }
+        t.tolerance = want * 0.25
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     /// Reads the node's status once (in memory, no network).
@@ -246,18 +261,23 @@ final class Tailnet: ObservableObject {
     }
 
     private func apply(_ s: Status) {
+        let nextPhase: Phase?
         switch s.backendState {
         case "Running":
-            phase = .running
-            UserDefaults.standard.set(true, forKey: "tailnetSignedIn")
+            nextPhase = .running
+            if !UserDefaults.standard.bool(forKey: "tailnetSignedIn") {
+                UserDefaults.standard.set(true, forKey: "tailnetSignedIn")
+            }
         case "NeedsLogin", "NeedsMachineAuth":
-            phase = .needsLogin(url: s.authURL, again: UserDefaults.standard.bool(forKey: "tailnetSignedIn"))
+            nextPhase = .needsLogin(url: s.authURL, again: UserDefaults.standard.bool(forKey: "tailnetSignedIn"))
         case "Starting", "NoState", "":
-            if phase != .running { phase = .starting }
+            nextPhase = phase != .running ? .starting : nil
         default:
-            break
+            nextPhase = nil
         }
-        account = s.account
-        deviceName = s.dnsName
+        if let nextPhase, nextPhase != phase { phase = nextPhase }
+        if s.account != account { account = s.account }
+        if s.dnsName != deviceName { deviceName = s.dnsName }
+        updatePollTimer()
     }
 }
