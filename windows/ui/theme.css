@@ -44,7 +44,11 @@
   --accent-border: rgba(107, 147, 255, 0.36);
 
   --status-good: #6ccb5f;
-  --status-warn: #fce100;
+  --status-good-bg: rgba(108, 203, 95, 0.14);
+  --status-good-border: rgba(108, 203, 95, 0.34);
+  --status-warn: #ffd666;
+  --status-warn-bg: rgba(255, 214, 102, 0.13);
+  --status-warn-border: rgba(255, 214, 102, 0.32);
   --status-error: #ff99a4;
   --status-error-bg: rgba(255, 153, 164, 0.12);
   --status-error-border: rgba(255, 153, 164, 0.32);
@@ -94,8 +98,12 @@
   --accent-soft: rgba(47, 91, 211, 0.11);
   --accent-border: rgba(47, 91, 211, 0.32);
 
-  --status-good: #0f7b0f;
-  --status-warn: #9d5d00;
+  --status-good: #0b6a0b;
+  --status-good-bg: rgba(11, 106, 11, 0.10);
+  --status-good-border: rgba(11, 106, 11, 0.28);
+  --status-warn: #8a4f00;
+  --status-warn-bg: rgba(138, 79, 0, 0.10);
+  --status-warn-border: rgba(138, 79, 0, 0.28);
   --status-error: #c42b1c;
   --status-error-bg: rgba(196, 43, 28, 0.08);
   --status-error-border: rgba(196, 43, 28, 0.26);
@@ -133,7 +141,12 @@
     --accent-text: #ffffff;
     --accent-soft: rgba(47, 91, 211, 0.11);
     --accent-border: rgba(47, 91, 211, 0.32);
-    --status-good: #0f7b0f;
+    --status-good: #0b6a0b;
+    --status-good-bg: rgba(11, 106, 11, 0.10);
+    --status-good-border: rgba(11, 106, 11, 0.28);
+    --status-warn: #8a4f00;
+    --status-warn-bg: rgba(138, 79, 0, 0.10);
+    --status-warn-border: rgba(138, 79, 0, 0.28);
     --status-error: #c42b1c;
     --status-error-bg: rgba(196, 43, 28, 0.08);
     --status-error-border: rgba(196, 43, 28, 0.26);
@@ -366,6 +379,139 @@ input, textarea {
   margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
+}
+
+/* Fluent ToggleSwitch */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 40px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--stroke-control-edge);
+  background: var(--control-fill);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.switch:hover:not(:disabled) {
+  background: var(--control-hover);
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  transition: transform var(--ease), background var(--ease), width var(--ease);
+}
+
+.switch[aria-checked="true"] {
+  background: var(--accent);
+  border-color: transparent;
+}
+
+.switch[aria-checked="true"]:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.switch[aria-checked="true"]::after {
+  transform: translateX(20px);
+  background: var(--accent-text);
+}
+
+.switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Segmented tab bar */
+.segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--layer-alt);
+  border: 1px solid var(--stroke-card);
+}
+
+.seg-tab {
+  position: relative;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+
+.seg-tab:hover:not([aria-selected="true"]) {
+  background: var(--control-hover);
+  color: var(--text-primary);
+}
+
+.seg-tab[aria-selected="true"] {
+  background: var(--card-fill);
+  border-color: var(--stroke-control);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.seg-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 28%;
+  right: 28%;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* Status pills */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke-card);
+  background: var(--layer-alt);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.pill-good {
+  background: var(--status-good-bg);
+  border-color: var(--status-good-border);
+  color: var(--status-good);
+}
+
+.pill-warn {
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn-border);
+  color: var(--status-warn);
+}
+
+.pill-error {
+  background: var(--status-error-bg);
+  border-color: var(--status-error-border);
+  color: var(--status-error);
 }
 
 /* Cards & section labels */

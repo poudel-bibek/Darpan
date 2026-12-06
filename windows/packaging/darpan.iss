@@ -1,35 +1,64 @@
 ; Darpan for Windows — Inno Setup 6 per-user installer (no UAC prompt).
+; Parameterized for both release editions sharing a single AppId so Host-Only upgrades
+; seamlessly in-place to the Full App while preserving Tailscale sign-in, password, and autostart:
+;
+;   Full App  (/DMyEdition=full): Darpan-Setup-{x64,arm64}.exe
+;   Host Only (/DMyEdition=host): Darpan-Host-Setup-{x64,arm64}.exe
+;
 ; Installs to %LOCALAPPDATA%\Programs\Darpan and supports silent in-place updates:
-;   Darpan-Setup.exe /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+;   Darpan-Setup-x64.exe /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+;   Darpan-Host-Setup-x64.exe /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
 ;
 ; Build via windows/build.ps1 or directly:
-;   iscc /DMyAppVersion=1.5.0 /DMyArch=x64 /DStageDir=..\dist\Darpan-x64 /DOutDir=..\dist windows\packaging\darpan.iss
+;   iscc /DMyEdition=full /DMyAppVersion=2.0.0 /DMyArch=x64 /DStageDir=..\..\dist\Darpan-x64 /DOutDir=..\..\dist windows\packaging\darpan.iss
+;   iscc /DMyEdition=host /DMyAppVersion=2.0.0 /DMyArch=x64 /DStageDir=..\..\dist\Darpan-Host-x64 /DOutDir=..\..\dist windows\packaging\darpan.iss
 
+#ifndef MyEdition
+  #define MyEdition "full"
+#endif
+#if MyEdition != "full" && MyEdition != "host"
+  #error "MyEdition must be 'full' or 'host'"
+#endif
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "2.0.0"
 #endif
 #ifndef MyArch
   #define MyArch "x64"
 #endif
+#if MyArch != "x64" && MyArch != "arm64"
+  #error "MyArch must be 'x64' or 'arm64'"
+#endif
 #ifndef StageDir
-  #define StageDir "..\..\dist\Darpan-" + MyArch
+  #if MyEdition == "host"
+    #define StageDir "..\..\dist\Darpan-Host-" + MyArch
+  #else
+    #define StageDir "..\..\dist\Darpan-" + MyArch
+  #endif
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist"
 #endif
 #ifndef OutBaseName
-  #if MyArch == "arm64"
-    #define OutBaseName "Darpan-Setup-arm64"
+  #if MyEdition == "host"
+    #define OutBaseName "Darpan-Host-Setup-" + MyArch
   #else
-    #define OutBaseName "Darpan-Setup"
+    #define OutBaseName "Darpan-Setup-" + MyArch
   #endif
 #endif
 
 [Setup]
+; Shared AppId across Host-Only and Full editions for seamless in-place upgrades
 AppId={{8C9E5A14-4F7D-4D62-9D1C-5E4A9F2D7B61}
+#if MyEdition == "host"
+AppName=Darpan Host
+AppVerName=Darpan Host {#MyAppVersion}
+UninstallDisplayName=Darpan Host
+#else
 AppName=Darpan
-AppVersion={#MyAppVersion}
 AppVerName=Darpan {#MyAppVersion}
+UninstallDisplayName=Darpan
+#endif
+AppVersion={#MyAppVersion}
 AppPublisher=Darpan
 AppPublisherURL=https://github.com/poudel-bibek/Darpan
 AppSupportURL=https://github.com/poudel-bibek/Darpan/issues
@@ -42,8 +71,7 @@ DisableProgramGroupPage=yes
 DisableWelcomePage=no
 WizardStyle=modern
 SetupIconFile=Darpan.ico
-UninstallDisplayIcon={app}\Darpan.exe
-UninstallDisplayName=Darpan
+UninstallDisplayIcon={uninstallexe}
 OutputDir={#OutDir}
 OutputBaseFilename={#OutBaseName}
 Compression=lzma2/ultra64
@@ -58,32 +86,74 @@ ArchitecturesInstallIn64BitMode=x64compatible
 #endif
 ; Clean self-update and uninstall while running
 CloseApplications=force
-CloseApplicationsFilter=Darpan.exe,darpan-net.exe
+CloseApplicationsFilter=Darpan.exe,darpan-host.exe,darpan-net.exe
 RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+#if MyEdition == "host"
+
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "Start Darpan Host automatically when I sign in"; GroupDescription: "Startup:"
 
 [Files]
-Source: "{#StageDir}\Darpan.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\darpan-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\darpan-net.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\LICENSE*"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\Darpan"; Filename: "{app}\Darpan.exe"
-Name: "{autodesktop}\Darpan"; Filename: "{app}\Darpan.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Darpan Host"; Filename: "{app}\darpan-host.exe"; Parameters: "--tray"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DarpanHost"; ValueData: """{app}\darpan-host.exe"" --tray"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\Darpan.exe"; Description: "{cm:LaunchProgram,Darpan}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Description: "Start Darpan Host in the system tray"; Flags: nowait postinstall skipifsilent
+
+#else
+
+[Types]
+Name: "full"; Description: "Full App (Connect & Share)"
+Name: "viewer"; Description: "Viewer Only (Connect to other computers)"
+Name: "host"; Description: "Host Only (Share this PC)"
+
+[Components]
+Name: "viewer"; Description: "Darpan Viewer (connect to Linux, Mac, or Windows computers)"; Types: full viewer
+Name: "host"; Description: "Darpan Host (share this PC privately over Tailscale)"; Types: full host
+Name: "tailnet"; Description: "Built-in Tailscale networking"; Types: full viewer host; Flags: fixed
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Components: viewer; Flags: unchecked
+Name: "autostart"; Description: "Start Darpan Host automatically when I sign in"; GroupDescription: "Startup:"; Components: host; Flags: unchecked
+
+[Files]
+Source: "{#StageDir}\Darpan.exe"; DestDir: "{app}"; Components: viewer; Flags: ignoreversion
+Source: "{#StageDir}\WebView2Loader.dll"; DestDir: "{app}"; Components: viewer; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\darpan-host.exe"; DestDir: "{app}"; Components: host; Flags: ignoreversion
+Source: "{#StageDir}\darpan-net.exe"; DestDir: "{app}"; Components: tailnet; Flags: ignoreversion
+Source: "{#StageDir}\LICENSE*"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+
+[Icons]
+Name: "{autoprograms}\Darpan"; Filename: "{app}\Darpan.exe"; Components: viewer
+Name: "{autodesktop}\Darpan"; Filename: "{app}\Darpan.exe"; Components: viewer; Tasks: desktopicon
+Name: "{autoprograms}\Darpan Host"; Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Components: host and not viewer
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DarpanHost"; ValueData: """{app}\darpan-host.exe"" --tray"; Components: host; Tasks: autostart; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\Darpan.exe"; Description: "{cm:LaunchProgram,Darpan}"; Components: viewer; Flags: nowait postinstall skipifsilent
+Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Description: "Start Darpan Host in the system tray"; Components: host and not viewer; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
   WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2DownloadUrl = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
+
+var
+  WebView2Prompted: Boolean;
+  HostOnlyAutostartApplied: Boolean;
 
 function HasWebView2At(RootKey: Integer; const SubKey: string): Boolean;
 var
@@ -101,15 +171,17 @@ begin
     HasWebView2At(HKEY_CURRENT_USER,  'Software\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid);
 end;
 
-function InitializeSetup(): Boolean;
+function NextButtonClick(CurPageID: Integer): Boolean;
 var
   ErrCode: Integer;
 begin
   Result := True;
-  if (not WizardSilent()) and (not IsWebView2Installed()) then
+  if (CurPageID = wpSelectComponents) and (not WizardSilent()) and (not WebView2Prompted)
+     and WizardIsComponentSelected('viewer') and (not IsWebView2Installed()) then
   begin
+    WebView2Prompted := True;
     if MsgBox(
-      'Darpan uses Microsoft Edge WebView2 Runtime for its Connect and Files dialogs, ' +
+      'Darpan Viewer uses Microsoft Edge WebView2 Runtime for its Connect and Files dialogs, ' +
       'which was not found on this PC.' + #13#10 + #13#10 +
       'Would you like to open the Microsoft WebView2 Runtime download page now? ' +
       '(Installation will continue either way.)',
@@ -119,3 +191,24 @@ begin
     end;
   end;
 end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  I: Integer;
+begin
+  if (CurPageID = wpSelectTasks) and (not HostOnlyAutostartApplied)
+     and WizardIsComponentSelected('host') and (not WizardIsComponentSelected('viewer')) then
+  begin
+    for I := 0 to WizardForm.TasksList.Items.Count - 1 do
+    begin
+      if Pos('Start Darpan Host', WizardForm.TasksList.ItemCaption[I]) > 0 then
+      begin
+        WizardForm.TasksList.Checked[I] := True;
+        HostOnlyAutostartApplied := True;
+        Break;
+      end;
+    end;
+  end;
+end;
+
+#endif

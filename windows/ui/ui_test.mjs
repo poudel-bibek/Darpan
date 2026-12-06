@@ -410,6 +410,233 @@ try {
     }
   }
 
+  // 1c) "Share this PC" host panel (shown ONLY when capabilities.canHost === true)
+  console.log('\nShare this PC tab:');
+  await call('Emulation.setDeviceMetricsOverride', { width: 440, height: 680, deviceScaleFactor: 1, mobile: false }, sid);
+  ok('Share tab hidden when capabilities.canHost omitted/false',
+    await ev(`document.getElementById('modeTabs').hidden && document.getElementById('viewShare').hidden`));
+
+  const hostOffState = {
+    ...runningState,
+    version: '2.0.0',
+    update: null,
+    capabilities: { canHost: true },
+    host: {
+      installed: true,
+      running: false,
+      serveState: 'off',
+      url: '',
+      serveError: '',
+      helpUrl: '',
+      authUrl: '',
+      hasPassword: true,
+      autostart: false,
+      sessions: [],
+    },
+  };
+  await receive(hostOffState);
+  ok('Share tab bar visible when capabilities.canHost is true',
+    await ev(`!document.getElementById('modeTabs').hidden && document.getElementById('viewShare').hidden`));
+
+  await clearSent();
+  await ev(`document.getElementById('tabShare').click()`);
+  ok('clicking Share this PC opens host panel & hides manual toggle',
+    await ev(`!document.getElementById('viewShare').hidden && document.getElementById('viewComputers').hidden && document.getElementById('btnToggleManual').hidden && document.getElementById('hostStatusPill').textContent === 'Off' && document.getElementById('btnHostCopyUrl').hidden`));
+
+  await ev(`document.getElementById('toggleHostRunning').click()`);
+  msgs = await sent();
+  ok('master toggle when off sends host_start', msgs[0]?.t === 'host_start', JSON.stringify(msgs));
+
+  // needs_https & waiting_login states with 1-click help/sign-in link
+  await clearSent();
+  await receive({
+    ...hostOffState,
+    host: {
+      ...hostOffState.host,
+      running: true,
+      serveState: 'needs_https',
+      serveError: 'Enable HTTPS certificates in Tailscale admin.',
+      helpUrl: 'https://login.tailscale.com/admin/dns',
+    },
+  });
+  await ev(`document.getElementById('btnHostNoticeAction').click()`);
+  msgs = await sent();
+  ok('needs_https shows Enable HTTPS pill & sends host_open_url',
+    await ev(`document.getElementById('hostStatusPill').textContent === 'Enable HTTPS'`)
+    && msgs[0]?.t === 'host_open_url' && msgs[0]?.url === 'https://login.tailscale.com/admin/dns',
+    JSON.stringify(msgs));
+
+  await clearSent();
+  await receive({
+    ...hostOffState,
+    host: {
+      ...hostOffState.host,
+      running: true,
+      serveState: 'waiting_login',
+      authUrl: 'https://login.tailscale.com/a/host-example',
+    },
+  });
+  await ev(`document.getElementById('btnHostNoticeAction').click()`);
+  msgs = await sent();
+  ok('waiting_login shows Sign in pill & sends host_open_url',
+    await ev(`document.getElementById('hostStatusPill').textContent === 'Sign in to Tailscale'`)
+    && msgs[0]?.t === 'host_open_url' && msgs[0]?.url === 'https://login.tailscale.com/a/host-example',
+    JSON.stringify(msgs));
+
+  // Running / Sharing state with empty sessions
+  const hostSharingState = {
+    ...hostOffState,
+    host: {
+      ...hostOffState.host,
+      running: true,
+      serveState: 'running',
+      url: 'https://darpan-pc.example.ts.net',
+      hasPassword: true,
+      autostart: false,
+      sessions: [],
+    },
+  };
+  await receive(hostSharingState);
+  ok('Sharing state shows address, masked password & 0% idle empty state',
+    await ev(`
+      document.getElementById('hostStatusPill').textContent === 'Sharing'
+      && document.getElementById('hostUrlValue').textContent === 'https://darpan-pc.example.ts.net'
+      && !document.getElementById('btnHostCopyUrl').hidden
+      && document.getElementById('hostPwValue').textContent.includes('•')
+      && !document.getElementById('hostSessionsEmpty').hidden
+      && document.getElementById('hostSessionsEmpty').textContent.includes('0% idle')
+      && document.getElementById('btnHostKickAll').hidden
+    `));
+
+  await clearSent();
+  await ev(`document.getElementById('toggleHostRunning').click()`);
+  await ev(`document.getElementById('toggleHostAutostart').click()`);
+  await ev(`document.getElementById('btnHostCopyPw').click()`);
+  await ev(`document.getElementById('btnHostGenPw').click()`);
+  msgs = await sent();
+  ok('host controls send host_stop, host_set_autostart, host_copy_password, host_generate_password',
+    msgs.some((m) => m.t === 'host_stop')
+    && msgs.some((m) => m.t === 'host_set_autostart' && m.enabled === true)
+    && msgs.some((m) => m.t === 'host_copy_password')
+    && msgs.some((m) => m.t === 'host_generate_password'),
+    JSON.stringify(msgs));
+
+  // Reveal password round-trip + survives SSE push omitting password + Hide masks it again
+  await clearSent();
+  await ev(`document.getElementById('btnHostReveal').click()`);
+  msgs = await sent();
+  await receive({ ...hostSharingState, host: { ...hostSharingState.host, password: 'amber-river-72' } });
+  const revealedText = await ev(`document.getElementById('hostPwValue').textContent`);
+  await receive(hostSharingState); // SSE tick without password field
+  const stillRevealed = await ev(`document.getElementById('hostPwValue').textContent`);
+  await ev(`document.getElementById('btnHostReveal').click()`);
+  const maskedAgain = await ev(`document.getElementById('hostPwValue').textContent`);
+  ok('host_reveal_password reveals, survives SSE tick, and Hide re-masks',
+    msgs[0]?.t === 'host_reveal_password' && revealedText === 'amber-river-72'
+    && stillRevealed === 'amber-river-72' && maskedAgain.includes('•'),
+    JSON.stringify({ msgs, revealedText, stillRevealed, maskedAgain }));
+
+  // Change password drawer: live validation, SSE draft/focus preservation, & submit
+  await clearSent();
+  await ev(`document.getElementById('btnHostChangePw').click()`);
+  await ev(`(() => {
+    const a = document.getElementById('hostNewPw');
+    const b = document.getElementById('hostConfirmPw');
+    a.value = 'short';
+    a.dispatchEvent(new Event('input'));
+    b.value = '';
+    b.dispatchEvent(new Event('input'));
+  })()`);
+  const shortInvalid = await ev(`document.getElementById('btnHostPwSave').disabled && /8 characters/.test(document.getElementById('hostPwValidation').textContent)`);
+  await ev(`(() => {
+    const a = document.getElementById('hostNewPw');
+    const b = document.getElementById('hostConfirmPw');
+    a.value = 'cedar-brook-9';
+    a.dispatchEvent(new Event('input'));
+    b.value = 'cedar-brook-';
+    b.dispatchEvent(new Event('input'));
+    b.focus();
+    b.setSelectionRange(12, 12);
+  })()`);
+  const mismatchInvalid = await ev(`document.getElementById('btnHostPwSave').disabled && /match/i.test(document.getElementById('hostPwValidation').textContent)`);
+  await receive(hostSharingState); // incoming SSE state push while typing
+  const hostDraft = await ev(`(() => {
+    const a = document.getElementById('hostNewPw');
+    const b = document.getElementById('hostConfirmPw');
+    return { a: a.value, b: b.value, focused: document.activeElement === b, sel: b.selectionStart };
+  })()`);
+  ok('change password validates live & preserves draft/focus across SSE pushes',
+    shortInvalid && mismatchInvalid && hostDraft.a === 'cedar-brook-9' && hostDraft.b === 'cedar-brook-' && hostDraft.focused && hostDraft.sel === 12,
+    JSON.stringify({ shortInvalid, mismatchInvalid, hostDraft }));
+
+  await ev(`(() => {
+    const b = document.getElementById('hostConfirmPw');
+    b.value = 'cedar-brook-9';
+    b.dispatchEvent(new Event('input'));
+    document.getElementById('hostPwDrawer').requestSubmit();
+  })()`);
+  msgs = await sent();
+  ok('valid password submit sends host_set_password & closes drawer',
+    msgs[0]?.t === 'host_set_password' && msgs[0]?.password === 'cedar-brook-9'
+    && await ev(`document.getElementById('hostPwDrawer').hidden && document.getElementById('hostNewPw').value === ''`),
+    JSON.stringify(msgs));
+
+  // Active sessions rendering, tabular-nums, per-viewer kick, & Disconnect all
+  const hostActiveState = {
+    ...hostSharingState,
+    host: {
+      ...hostSharingState.host,
+      autostart: true,
+      sessions: [
+        { sid: 's1', client: 'MacBook Pro', user: 'alex@example.com', source: '192.0.2.10', watching: true, fps: 60, kbps: 14200 },
+        { sid: 's2', client: 'Chrome on iPad', user: 'alex@example.com', source: '192.0.2.11', watching: false, fps: 0, kbps: 0 },
+      ],
+    },
+  };
+  await clearSent();
+  await receive(hostActiveState);
+  const sessOk = await ev(`(() => {
+    const items = document.querySelectorAll('#hostSessionsList .session-item');
+    const sub = items[0]?.querySelector('.session-sub');
+    const tabular = sub ? getComputedStyle(sub).fontVariantNumeric.includes('tabular-nums') : false;
+    return {
+      count: items.length,
+      text0: sub?.textContent || '',
+      text1: items[1]?.querySelector('.session-sub')?.textContent || '',
+      tabular,
+      kickAllShown: !document.getElementById('btnHostKickAll').hidden,
+    };
+  })()`);
+  await ev(`document.querySelector('[data-kick-sid="s1"]').click()`);
+  await ev(`document.getElementById('btnHostKickAll').click()`);
+  msgs = await sent();
+  ok('active sessions render tabular metrics & send host_kick (single & all)',
+    sessOk.count === 2 && /60 fps/.test(sessOk.text0) && /14\.2 Mbit\/s/.test(sessOk.text0)
+    && /paused/.test(sessOk.text1) && sessOk.tabular && sessOk.kickAllShown
+    && msgs[0]?.t === 'host_kick' && msgs[0]?.sid === 's1'
+    && msgs[1]?.t === 'host_kick' && msgs[1]?.sid === null,
+    JSON.stringify({ sessOk, msgs }));
+
+  // Share tab layout & contrast across Dark/Light & 100%/150% DPR
+  for (const theme of ['dark', 'light']) {
+    for (const dpr of [1, 1.5]) {
+      await call('Emulation.setDeviceMetricsOverride', { width: 440, height: 700, deviceScaleFactor: dpr, mobile: false }, sid);
+      await receive({ ...hostActiveState, theme });
+      await sleep(160);
+      await maybeShot(`share-${theme}-${dpr}x`);
+      const layout = await ev(`(() => {
+        const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+        const cTitle = (${measureContrastExpr})('.setting-title');
+        const cSub = (${measureContrastExpr})('.setting-sub');
+        const cPill = (${measureContrastExpr})('#hostStatusPill');
+        return { overflow, cTitle, cSub, cPill };
+      })()`);
+      ok(`share layout & contrast (${theme} ${dpr * 100}% DPR)`,
+        !layout.overflow && layout.cTitle >= 7 && layout.cSub >= 4.5 && layout.cPill >= 4.5,
+        JSON.stringify(layout));
+    }
+  }
+
   // =========================================================================
   // PART 2: Dual-Pane Files Dialog (files.html)
   // =========================================================================

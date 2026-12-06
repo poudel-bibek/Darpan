@@ -12,6 +12,25 @@
     tailnet: { state: 'starting', authUrl: '', account: '', device: '' },
     computers: [],
     update: null,
+    capabilities: { canHost: false },
+    activeTab: 'connect', // 'connect' | 'share'
+    host: {
+      installed: false,
+      running: false,
+      serveState: 'off',
+      url: '',
+      serveError: '',
+      helpUrl: '',
+      authUrl: '',
+      hasPassword: false,
+      autostart: false,
+      sessions: [],
+    },
+    hostPasswordRevealed: false,
+    hostRevealedPassword: '',
+    hostPwDrawerOpen: false,
+    hostCopyTimer: null,
+    hostPwCopyTimer: null,
     manual: false,
     remember: true,
     passwordOrigin: null,
@@ -84,7 +103,7 @@
   function renderError() {
     const bar = $('errorBar');
     const txt = $('errorText');
-    if (!state.error || !state.error.message) {
+    if (state.activeTab === 'share' || !state.error || !state.error.message) {
       bar.hidden = true;
       txt.textContent = '';
       return;
@@ -586,6 +605,202 @@
     $('btnMenu').setAttribute('aria-expanded', String(state.menuOpen));
   }
 
+  function validateHostPassword(a, b) {
+    if (!a && !b) return { valid: false, tone: '', text: '' };
+    if (a.length < 8) {
+      return { valid: false, tone: '', text: `Use at least 8 characters (${8 - a.length} more)` };
+    }
+    if (!b) return { valid: false, tone: '', text: 'Repeat the password to confirm' };
+    if (a !== b) return { valid: false, tone: 'invalid', text: 'The passwords don\u2019t match' };
+    return { valid: true, tone: 'valid', text: 'Passwords match' };
+  }
+
+  function syncHostPwValidation() {
+    const res = validateHostPassword($('hostNewPw').value, $('hostConfirmPw').value);
+    const el = $('hostPwValidation');
+    el.textContent = res.text;
+    el.className = 'pw-validation' + (res.tone ? ' ' + res.tone : '');
+    $('btnHostPwSave').disabled = !res.valid;
+    return res.valid;
+  }
+
+  function formatSessionSub(s) {
+    const parts = [];
+    const who = s.user || s.source || '';
+    if (who) parts.push(who);
+    if (s.watching === false) {
+      parts.push('paused');
+    } else {
+      if (typeof s.fps === 'number' && s.fps > 0) parts.push(`${Math.round(s.fps)} fps`);
+      if (typeof s.kbps === 'number' && s.kbps > 0) {
+        parts.push(s.kbps >= 1000 ? `${(s.kbps / 1000).toFixed(1)} Mbit/s` : `${Math.round(s.kbps)} kbps`);
+      }
+    }
+    return parts.join(' \u00b7 ') || 'Connected';
+  }
+
+  function renderHost() {
+    const h = state.host;
+    const st = String(h.serveState || (h.running ? 'running' : 'off')).toLowerCase();
+
+    $('toggleHostRunning').setAttribute('aria-checked', String(!!h.running));
+
+    const pill = $('hostStatusPill');
+    const sub = $('hostMasterSub');
+    const notice = $('hostNotice');
+    const noticeText = $('hostNoticeText');
+    const noticeBtn = $('btnHostNoticeAction');
+    notice.className = 'share-notice';
+    notice.hidden = true;
+    noticeBtn.hidden = true;
+    noticeBtn.dataset.openUrl = '';
+    noticeBtn.dataset.action = '';
+
+    if (!h.running) {
+      pill.textContent = 'Off';
+      pill.className = 'pill';
+      sub.textContent = 'Turn on to use this PC from another device.';
+      if (h.serveError) {
+        notice.className = 'share-notice is-error';
+        noticeText.textContent = h.serveError;
+        notice.hidden = false;
+      }
+    } else if (st === 'waiting_login' || st === 'needs_login') {
+      pill.textContent = 'Sign in to Tailscale';
+      pill.className = 'pill pill-warn';
+      sub.textContent = 'Sign in to Tailscale to publish this PC\u2019s private address.';
+      noticeText.textContent = 'Finish signing in with Tailscale; Darpan carries on by itself.';
+      noticeBtn.textContent = 'Sign in';
+      noticeBtn.dataset.openUrl = h.authUrl || state.tailnet?.authUrl || '';
+      noticeBtn.dataset.action = 'signin';
+      noticeBtn.hidden = false;
+      notice.hidden = false;
+    } else if (st === 'needs_https') {
+      pill.textContent = 'Enable HTTPS';
+      pill.className = 'pill pill-warn';
+      sub.textContent = 'Tailscale asks once to enable HTTPS for your devices.';
+      noticeText.textContent = h.serveError || 'Turn on HTTPS in Tailscale once; Darpan finishes by itself.';
+      noticeBtn.textContent = 'Enable HTTPS';
+      noticeBtn.dataset.openUrl = h.helpUrl || 'https://login.tailscale.com/admin/dns';
+      noticeBtn.dataset.action = 'https';
+      noticeBtn.hidden = false;
+      notice.hidden = false;
+    } else if (st === 'starting') {
+      pill.textContent = 'Starting\u2026';
+      pill.className = 'pill';
+      sub.textContent = 'Publishing this PC\u2019s private address\u2026';
+    } else if (st === 'error') {
+      pill.textContent = 'Error';
+      pill.className = 'pill pill-error';
+      sub.textContent = 'Sharing ran into a problem.';
+      notice.className = 'share-notice is-error';
+      noticeText.textContent = h.serveError || 'Could not start sharing on this PC.';
+      if (h.helpUrl) {
+        noticeBtn.textContent = 'Open help';
+        noticeBtn.dataset.openUrl = h.helpUrl;
+        noticeBtn.dataset.action = 'help';
+        noticeBtn.hidden = false;
+      }
+      notice.hidden = false;
+    } else {
+      pill.textContent = 'Sharing';
+      pill.className = 'pill pill-good';
+      sub.textContent = 'Private over Tailscale \u00b7 0% idle';
+    }
+
+    const urlEl = $('hostUrlValue');
+    const copyUrlBtn = $('btnHostCopyUrl');
+    if (h.url) {
+      urlEl.textContent = h.url;
+      urlEl.title = h.url;
+      urlEl.classList.remove('muted');
+      copyUrlBtn.hidden = false;
+      copyUrlBtn.disabled = false;
+    } else {
+      urlEl.textContent = '\u2014';
+      urlEl.title = '';
+      urlEl.classList.add('muted');
+      copyUrlBtn.hidden = true;
+      copyUrlBtn.disabled = true;
+    }
+
+    const pwEl = $('hostPwValue');
+    const revealBtn = $('btnHostReveal');
+    const copyPwBtn = $('btnHostCopyPw');
+    const hasPw = Boolean(h.hasPassword || state.hostRevealedPassword);
+    if (state.hostPasswordRevealed && state.hostRevealedPassword) {
+      pwEl.textContent = state.hostRevealedPassword;
+      pwEl.classList.remove('muted');
+      revealBtn.textContent = 'Hide';
+    } else if (hasPw) {
+      pwEl.textContent = '\u2022'.repeat(12);
+      pwEl.classList.remove('muted');
+      revealBtn.textContent = 'Reveal';
+    } else {
+      pwEl.textContent = 'Not set';
+      pwEl.classList.add('muted');
+      revealBtn.textContent = 'Reveal';
+    }
+    revealBtn.disabled = !hasPw;
+    copyPwBtn.disabled = !hasPw;
+
+    $('btnHostChangePw').setAttribute('aria-expanded', String(state.hostPwDrawerOpen));
+    $('hostPwDrawer').hidden = !state.hostPwDrawerOpen;
+    if (state.hostPwDrawerOpen) syncHostPwValidation();
+
+    $('toggleHostAutostart').setAttribute('aria-checked', String(!!h.autostart));
+
+    const sessions = Array.isArray(h.sessions) ? h.sessions : [];
+    $('btnHostKickAll').hidden = sessions.length === 0;
+    $('hostSessionsEmpty').hidden = sessions.length > 0;
+    const sList = $('hostSessionsList');
+    sList.hidden = sessions.length === 0;
+    sList.textContent = '';
+
+    for (const s of sessions) {
+      const row = document.createElement('div');
+      row.className = 'session-item';
+      row.setAttribute('role', 'listitem');
+      row.dataset.sid = String(s.sid ?? '');
+
+      const main = document.createElement('div');
+      main.className = 'session-main';
+
+      const dot = document.createElement('span');
+      dot.className = 'status-dot' + (s.watching === false ? '' : ' online');
+      dot.setAttribute('aria-hidden', 'true');
+      main.appendChild(dot);
+
+      const meta = document.createElement('div');
+      meta.className = 'session-meta';
+
+      const name = document.createElement('span');
+      name.className = 'session-name';
+      name.textContent = s.client || 'Unknown device';
+      meta.appendChild(name);
+
+      const info = document.createElement('span');
+      info.className = 'session-sub tabular';
+      info.textContent = formatSessionSub(s);
+      meta.appendChild(info);
+
+      main.appendChild(meta);
+      row.appendChild(main);
+
+      const kick = document.createElement('button');
+      kick.type = 'button';
+      kick.className = 'btn btn-sm';
+      kick.textContent = 'Disconnect';
+      kick.dataset.kickSid = String(s.sid ?? '');
+      kick.addEventListener('click', () => {
+        DarpanBridge.send({ t: 'host_kick', sid: s.sid });
+      });
+      row.appendChild(kick);
+
+      sList.appendChild(row);
+    }
+  }
+
   function render() {
     DarpanBridge.applyTheme(state.theme);
     $('versionLabel').textContent = state.version ? `v${state.version}` : '';
@@ -598,23 +813,38 @@
       account.hidden = true;
     }
 
+    const canHost = Boolean(state.capabilities?.canHost);
+    if (!canHost) state.activeTab = 'connect';
+    const isShare = canHost && state.activeTab === 'share';
+
+    $('modeTabs').hidden = !canHost;
+    $('tabConnect').setAttribute('aria-selected', String(!isShare));
+    $('tabShare').setAttribute('aria-selected', String(isShare));
+    $('brandSub').textContent = isShare
+      ? 'Use this PC from Mac, Windows or any browser.'
+      : 'Your Linux desktop, on this PC.';
+
     const isTailnet = state.network === 'tailnet';
     const running = tailnetStatusKind() === 'running';
-    const showManual = !isTailnet || state.manual;
-    const showSignin = isTailnet && !running && !state.manual;
-    const showComputers = isTailnet && running && !state.manual;
+    const showManual = !isShare && (!isTailnet || state.manual);
+    const showSignin = !isShare && isTailnet && !running && !state.manual;
+    const showComputers = !isShare && isTailnet && running && !state.manual;
+
+    $('tabConnect').setAttribute('aria-controls', showManual ? 'viewManual' : showSignin ? 'viewSignin' : 'viewComputers');
 
     $('viewSignin').hidden = !showSignin;
     $('viewComputers').hidden = !showComputers;
     $('viewManual').hidden = !showManual;
+    $('viewShare').hidden = !isShare;
 
     const toggle = $('btnToggleManual');
-    toggle.hidden = !isTailnet;
+    toggle.hidden = isShare || !isTailnet;
     toggle.textContent = state.manual ? 'Your computers' : 'Other address…';
 
     if (showSignin) renderSignin();
     if (showComputers) renderComputers();
     if (showManual) renderManualMeta();
+    if (isShare) renderHost();
     renderError();
     renderUpdate();
     renderMenu();
@@ -717,6 +947,128 @@
     DarpanBridge.send({ t: 'check_update' });
   });
 
+  // Mode tab switching
+  function selectTab(tab) {
+    if (tab === 'share' && !state.capabilities?.canHost) return;
+    if (state.activeTab === tab) return;
+    state.activeTab = tab;
+    render();
+  }
+
+  $('tabConnect').addEventListener('click', () => selectTab('connect'));
+  $('tabShare').addEventListener('click', () => selectTab('share'));
+  $('modeTabs').addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      const next = state.activeTab === 'connect' ? 'share' : 'connect';
+      selectTab(next);
+      $(next === 'share' ? 'tabShare' : 'tabConnect').focus();
+    }
+  });
+
+  // Share this PC event bindings
+  $('toggleHostRunning').addEventListener('click', () => {
+    DarpanBridge.send({ t: state.host.running ? 'host_stop' : 'host_start' });
+  });
+
+  $('btnHostNoticeAction').addEventListener('click', () => {
+    const btn = $('btnHostNoticeAction');
+    const url = btn.dataset.openUrl;
+    if (url) {
+      DarpanBridge.send({ t: 'host_open_url', url });
+    } else if (btn.dataset.action === 'signin') {
+      DarpanBridge.send({ t: 'tailnet_login' });
+    }
+  });
+
+  $('btnHostCopyUrl').addEventListener('click', () => {
+    const url = state.host.url;
+    if (!url) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).catch(() => {});
+    }
+    const btn = $('btnHostCopyUrl');
+    btn.textContent = 'Copied';
+    if (state.hostCopyTimer) clearTimeout(state.hostCopyTimer);
+    state.hostCopyTimer = setTimeout(() => {
+      state.hostCopyTimer = null;
+      btn.textContent = 'Copy';
+    }, 1500);
+  });
+
+  $('btnHostReveal').addEventListener('click', () => {
+    if (state.hostPasswordRevealed && state.hostRevealedPassword) {
+      state.hostPasswordRevealed = false;
+      state.hostRevealedPassword = '';
+      renderHost();
+      return;
+    }
+    state.hostPasswordRevealed = true;
+    DarpanBridge.send({ t: 'host_reveal_password' });
+  });
+
+  $('btnHostCopyPw').addEventListener('click', () => {
+    DarpanBridge.send({ t: 'host_copy_password' });
+    const btn = $('btnHostCopyPw');
+    btn.textContent = 'Copied';
+    if (state.hostPwCopyTimer) clearTimeout(state.hostPwCopyTimer);
+    state.hostPwCopyTimer = setTimeout(() => {
+      state.hostPwCopyTimer = null;
+      btn.textContent = 'Copy';
+    }, 1500);
+  });
+
+  $('btnHostGenPw').addEventListener('click', () => {
+    state.hostPasswordRevealed = false;
+    state.hostRevealedPassword = '';
+    renderHost();
+    DarpanBridge.send({ t: 'host_generate_password' });
+  });
+
+  function closeHostPwDrawer() {
+    state.hostPwDrawerOpen = false;
+    $('hostNewPw').value = '';
+    $('hostConfirmPw').value = '';
+    syncHostPwValidation();
+    renderHost();
+  }
+
+  $('btnHostChangePw').addEventListener('click', () => {
+    if (state.hostPwDrawerOpen) {
+      closeHostPwDrawer();
+      return;
+    }
+    state.hostPwDrawerOpen = true;
+    renderHost();
+    $('hostNewPw').focus();
+  });
+
+  $('btnHostPwCancel').addEventListener('click', () => {
+    closeHostPwDrawer();
+    $('btnHostChangePw').focus();
+  });
+
+  $('hostNewPw').addEventListener('input', syncHostPwValidation);
+  $('hostConfirmPw').addEventListener('input', syncHostPwValidation);
+
+  $('hostPwDrawer').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (!syncHostPwValidation()) return;
+    const pw = $('hostNewPw').value;
+    state.hostPasswordRevealed = false;
+    state.hostRevealedPassword = '';
+    DarpanBridge.send({ t: 'host_set_password', password: pw });
+    closeHostPwDrawer();
+  });
+
+  $('toggleHostAutostart').addEventListener('click', () => {
+    DarpanBridge.send({ t: 'host_set_autostart', enabled: !state.host.autostart });
+  });
+
+  $('btnHostKickAll').addEventListener('click', () => {
+    DarpanBridge.send({ t: 'host_kick', sid: null });
+  });
+
   document.addEventListener('click', (ev) => {
     if (state.menuOpen && !$('settingsMenu').contains(ev.target) && ev.target !== $('btnMenu')) {
       state.menuOpen = false;
@@ -730,6 +1082,9 @@
         state.menuOpen = false;
         renderMenu();
         $('btnMenu').focus();
+      } else if (state.activeTab === 'share' && state.hostPwDrawerOpen) {
+        closeHostPwDrawer();
+        $('btnHostChangePw').focus();
       } else if (state.passwordOrigin || state.renameOrigin) {
         state.passwordOrigin = null;
         state.renameOrigin = null;
@@ -766,6 +1121,37 @@
         if (state.renameOrigin && !findComputer(state.renameOrigin)) state.renameOrigin = null;
       }
       if ('update' in msg) state.update = msg.update;
+      if (msg.capabilities && typeof msg.capabilities === 'object') {
+        state.capabilities = { canHost: Boolean(msg.capabilities.canHost) };
+        if (!state.capabilities.canHost) state.activeTab = 'connect';
+      }
+      if (msg.host && typeof msg.host === 'object') {
+        const h = msg.host;
+        state.host = {
+          installed: Boolean(h.installed),
+          running: Boolean(h.running),
+          serveState: typeof h.serveState === 'string' ? h.serveState : (h.running ? 'running' : 'off'),
+          url: typeof h.url === 'string' ? h.url : '',
+          serveError: typeof h.serveError === 'string' ? h.serveError : '',
+          helpUrl: typeof h.helpUrl === 'string' ? h.helpUrl : '',
+          authUrl: typeof h.authUrl === 'string' ? h.authUrl : '',
+          hasPassword: Boolean(h.hasPassword),
+          autostart: Boolean(h.autostart),
+          sessions: Array.isArray(h.sessions) ? h.sessions : [],
+        };
+        if ('password' in h) {
+          if (typeof h.password === 'string' && h.password.length > 0) {
+            state.hostRevealedPassword = h.password;
+            state.hostPasswordRevealed = true;
+          } else {
+            state.hostRevealedPassword = '';
+            state.hostPasswordRevealed = false;
+          }
+        } else if (!state.host.hasPassword) {
+          state.hostRevealedPassword = '';
+          state.hostPasswordRevealed = false;
+        }
+      }
       render();
     } else if (msg.t === 'connect_error') {
       if (msg.message === '') {
