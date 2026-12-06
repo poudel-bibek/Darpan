@@ -751,6 +751,8 @@ struct ViewerController {
     render_thread: Option<std::thread::JoinHandle<()>>,
     last_fit_sent: Option<Fit>,
     files_access: Option<FilesAccess>,
+    pending_drops: Vec<Vec<PathBuf>>,
+    open_files_on_access: bool,
 }
 
 fn open_viewer_window(
@@ -913,6 +915,8 @@ fn open_viewer_window(
         render_thread,
         last_fit_sent: None,
         files_access: None,
+        pending_drops: Vec::new(),
+        open_files_on_access: false,
     }));
 
     unsafe {
@@ -1588,7 +1592,7 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
                     overlay_dirty = true;
                 }
                 ViewerUiEvent::Cursor(cu) => {
-                    if cu.id < 0 {
+                    if cu.id <= 0 {
                         v.cursors.set_hidden(true);
                     } else if let Some(png) = cu.png {
                         v.cursors.put_png(cu.id as u64, cu.hot_x, cu.hot_y, &png);
@@ -1604,7 +1608,15 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
                 }
                 ViewerUiEvent::Files(access) => {
                     v.files_access = Some(access.clone());
-                    files_to_open = Some((v.origin.clone(), v.host_short_name.clone(), access));
+                    let open_dialog = v.open_files_on_access;
+                    v.open_files_on_access = false;
+                    let queued: Vec<Vec<PathBuf>> = v.pending_drops.drain(..).collect();
+                    for batch in queued {
+                        spawn_drop_upload(app, &v.origin, access.clone(), batch);
+                    }
+                    if open_dialog {
+                        files_to_open = Some((v.origin.clone(), v.host_short_name.clone(), access));
+                    }
                 }
                 ViewerUiEvent::Stats(stats) => {
                     v.overlay_state.stats = Some(stats);
@@ -1636,27 +1648,9 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
         // Upload any files dragged from Explorer onto the viewer directly to remote inbox.
         for batch in dropped_files {
             if let Some(access) = v.files_access.clone() {
-                let origin = v.origin.clone();
-                let socks = if app.borrow().settings.network == NetworkMode::Tailnet {
-                    app.borrow().tailnet.socks_config()
-                } else {
-                    None
-                };
-                let client = app.borrow().http.clone();
-                let rt = app.borrow().rt.handle().clone();
-                std::thread::spawn(move || {
-                    let mut rfs = HttpRemoteFs {
-                        origin,
-                        token: access.token,
-                        socks,
-                        client,
-                        rt,
-                    };
-                    let mut xfers = Transfers::new();
-                    xfers.enqueue_send(&batch, &access.inbox);
-                    xfers.run_all(&mut rfs, |_, _| (Conflict::KeepBoth, true));
-                });
+                spawn_drop_upload(app, &v.origin, access, batch);
             } else {
+                v.pending_drops.push(batch);
                 let _ = v.session_tx.send(SessionCmd::SendText(Msg::FS.to_string()));
             }
         }
@@ -1680,6 +1674,36 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
     if let Some((origin, host_name, access)) = files_to_open {
         let _ = open_files_window(app, origin, host_name, access);
     }
+}
+
+fn spawn_drop_upload(
+    app: &Rc<RefCell<SharedApp>>,
+    origin: &str,
+    access: FilesAccess,
+    batch: Vec<PathBuf>,
+) {
+    let origin = origin.to_string();
+    let (socks, client, rt) = {
+        let a = app.borrow();
+        let socks = if a.settings.network == NetworkMode::Tailnet {
+            a.tailnet.socks_config()
+        } else {
+            None
+        };
+        (socks, a.http.clone(), a.rt.handle().clone())
+    };
+    std::thread::spawn(move || {
+        let mut rfs = HttpRemoteFs {
+            origin,
+            token: access.token,
+            socks,
+            client,
+            rt,
+        };
+        let mut xfers = Transfers::new();
+        xfers.enqueue_send(&batch, &access.inbox);
+        xfers.run_all(&mut rfs, |_, _| (Conflict::KeepBoth, true));
+    });
 }
 
 fn failure_message(f: &Failure) -> String {
@@ -1726,6 +1750,7 @@ fn handle_overlay_action(
             }
             OverlayAction::OpenFiles => {
                 v.overlay_state.popover = PopoverKind::None;
+                v.open_files_on_access = true;
                 let _ = v.session_tx.send(SessionCmd::SendText(Msg::FS.to_string()));
             }
             OverlayAction::ToggleSound => {
@@ -2316,6 +2341,7 @@ unsafe extern "system" fn viewer_wnd_proc(
 // ============================================================================
 
 enum FilesWorkerEvent {
+    RemoteListed(darpan_core::files::Listing),
     Snapshot(Vec<darpan_core::files::TransferItem>),
     AskConflict {
         transfer_id: u64,
@@ -2522,7 +2548,7 @@ fn refresh_remote_files(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
     let Some(ctrl_rc) = app.borrow().files_windows.get(&(hwnd.0 as isize)).cloned() else {
         return;
     };
-    let (origin, token, path, socks, client, rt) = {
+    let (origin, token, path, socks, client, rt, worker_tx) = {
         let c = ctrl_rc.borrow();
         let a = app.borrow();
         let socks = if a.settings.network == NetworkMode::Tailnet {
@@ -2537,24 +2563,32 @@ fn refresh_remote_files(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
             socks,
             a.http.clone(),
             a.rt.handle().clone(),
+            c.worker_tx.clone(),
         )
     };
-    let mut rfs = HttpRemoteFs {
-        origin,
-        token,
-        socks,
-        client,
-        rt,
-    };
-    if let Ok(listing) = rfs.list(&path, false) {
-        let mut c = ctrl_rc.borrow_mut();
-        c.remote_path = listing.path;
-        c.remote_entries = listing.entries;
-        push_files_state(&c);
-    } else {
-        let c = ctrl_rc.borrow();
-        push_files_state(&c);
-    }
+    // Dispatch remote /fs/list asynchronously off the Win32 UI thread.
+    let hwnd_raw = hwnd.0 as isize;
+    let rt_spawn = rt.clone();
+    rt_spawn.spawn_blocking(move || {
+        let mut rfs = HttpRemoteFs {
+            origin,
+            token,
+            socks,
+            client,
+            rt,
+        };
+        if let Ok(listing) = rfs.list(&path, false) {
+            let _ = worker_tx.send(FilesWorkerEvent::RemoteListed(listing));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_DARPAN_FILES_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    });
 }
 
 fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
@@ -2581,6 +2615,12 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
     let mut need_remote_refresh = false;
     for ev in worker_events {
         match ev {
+            FilesWorkerEvent::RemoteListed(listing) => {
+                let mut c = ctrl_rc.borrow_mut();
+                c.remote_path = listing.path;
+                c.remote_entries = listing.entries;
+                push_files_state(&c);
+            }
             FilesWorkerEvent::Snapshot(items) => {
                 let mut c = ctrl_rc.borrow_mut();
                 for it in items {
@@ -2664,7 +2704,8 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                     c.local_entries = read_local_entries(&cur);
                     push_files_state(&c);
                 } else if side == "remote" && !path.is_empty() {
-                    let (origin, token, socks, client, rt) = {
+                    let mkdir_path = path.to_string();
+                    let (origin, token, list_path, socks, client, rt, worker_tx) = {
                         let c = ctrl_rc.borrow();
                         let a = app.borrow();
                         let socks = if a.settings.network == NetworkMode::Tailnet {
@@ -2675,20 +2716,36 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                         (
                             c.origin.clone(),
                             c.access.token.clone(),
+                            c.remote_path.clone(),
                             socks,
                             a.http.clone(),
                             a.rt.handle().clone(),
+                            c.worker_tx.clone(),
                         )
                     };
-                    let mut rfs = HttpRemoteFs {
-                        origin,
-                        token,
-                        socks,
-                        client,
-                        rt,
-                    };
-                    let _ = rfs.mkdir(path);
-                    refresh_remote_files(app, hwnd);
+                    let hwnd_raw = hwnd.0 as isize;
+                    let rt_spawn = rt.clone();
+                    rt_spawn.spawn_blocking(move || {
+                        let mut rfs = HttpRemoteFs {
+                            origin,
+                            token,
+                            socks,
+                            client,
+                            rt,
+                        };
+                        let _ = rfs.mkdir(&mkdir_path);
+                        if let Ok(listing) = rfs.list(&list_path, false) {
+                            let _ = worker_tx.send(FilesWorkerEvent::RemoteListed(listing));
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut _)),
+                                    WM_DARPAN_FILES_WAKE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    });
                 }
             }
             "transfer" => {
@@ -2791,16 +2848,37 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                             })
                             .collect::<Vec<_>>()
                     };
-                    let _ = worker_tx.send(FilesWorkerEvent::Snapshot(remap(q.items())));
+                    let remapped_items = remap(q.items());
+                    // Capture exact (name, remapped_id) pairs in FIFO run_all order so AskConflict
+                    // always reports the exact transferId of the conflicting item.
+                    let item_ids: Vec<(String, u64)> = remapped_items
+                        .iter()
+                        .map(|it| (it.name.clone(), it.id))
+                        .collect();
+                    let _ = worker_tx.send(FilesWorkerEvent::Snapshot(remapped_items));
                     wake();
 
                     let dest_base = dest_dir.clone();
-                    let mut ask_idx = 0u64;
+                    let mut scan_pos = 0usize;
                     q.run_all(&mut rfs, |name, _is_folder| {
                         if let Some(preset) = default_conflict {
                             return (preset, false);
                         }
-                        ask_idx += 1;
+                        let matched_id = item_ids[scan_pos..]
+                            .iter()
+                            .position(|(n, _)| n == name)
+                            .map(|rel| {
+                                let idx = scan_pos + rel;
+                                scan_pos = idx + 1;
+                                item_ids[idx].1
+                            })
+                            .or_else(|| {
+                                item_ids
+                                    .iter()
+                                    .find(|(n, _)| n == name)
+                                    .map(|(_, id)| *id)
+                            })
+                            .unwrap_or(id_offset + 1);
                         let (tx, rx) = mpsc::channel();
                         let dest_path = if dest_base.ends_with('/') || dest_base.ends_with('\\') {
                             format!("{dest_base}{name}")
@@ -2810,7 +2888,7 @@ fn handle_files_ipc(app: &Rc<RefCell<SharedApp>>, hwnd: HWND) {
                             format!("{dest_base}\\{name}")
                         };
                         let _ = worker_tx.send(FilesWorkerEvent::AskConflict {
-                            transfer_id: id_offset + ask_idx,
+                            transfer_id: matched_id,
                             name: name.to_string(),
                             dest_path,
                             reply: tx,

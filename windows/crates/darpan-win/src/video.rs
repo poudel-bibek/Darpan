@@ -5,7 +5,7 @@ use std::ptr;
 
 use darpan_core::annexb;
 use darpan_core::input::{Point2D, Rect2D, ScaleMode, Size2D, VideoGeometry};
-use windows::core::{Interface, GUID, PCSTR};
+use windows::core::{Interface, GUID, HRESULT, PCSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -30,9 +30,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
@@ -51,6 +51,14 @@ use windows::Win32::System::Variant::VARIANT;
 
 /// Microsoft H.264 Video Decoder MFT CLSID (`{62CE7E72-4C71-4D20-B15D-452831A87D9D}`).
 const CLSID_CMSH264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+
+/// `REGDB_E_CLASSNOTREG` (`0x80040154`) returned on Windows Server without `Server-Media-Foundation`.
+pub const REGDB_E_CLASSNOTREG: HRESULT = HRESULT(0x8004_0154_u32 as i32);
+
+/// Returns true when a Media Foundation decoder error indicates `msmpeg2vdec.dll` is not registered.
+pub fn is_mf_class_not_registered(err: &str) -> bool {
+    err.contains("0x80040154") || err.contains("REGDB_E_CLASSNOTREG")
+}
 
 const NV12_SHADER_HLSL: &str = r#"
 cbuffer CropParams : register(b0) {
@@ -210,13 +218,19 @@ impl D3dContext {
             }
         }
 
-        let adapter_name = query_adapter_name(&device).unwrap_or_else(|| {
-            if is_warp {
-                "Microsoft Basic Render Driver (WARP)".to_string()
-            } else {
-                "Direct3D 11 Hardware Adapter".to_string()
-            }
+        let (adapter_name, adapter_is_software) = query_adapter_info(&device).unwrap_or_else(|| {
+            (
+                if is_warp {
+                    "Microsoft Basic Render Driver (WARP)".to_string()
+                } else {
+                    "Direct3D 11 Hardware Adapter".to_string()
+                },
+                is_warp,
+            )
         });
+        if adapter_is_software {
+            is_warp = true;
+        }
 
         let vs_blob = compile_hlsl(NV12_SHADER_HLSL, "vs_main\0", "vs_5_0\0")?;
         let ps_blob = compile_hlsl(NV12_SHADER_HLSL, "ps_main\0", "ps_5_0\0")?;
@@ -672,16 +686,28 @@ fn compile_hlsl(src: &str, entry: &str, target: &str) -> Result<ID3DBlob, String
     blob.ok_or_else(|| "D3DCompile returned null blob".to_string())
 }
 
-fn query_adapter_name(device: &ID3D11Device) -> Option<String> {
+fn query_adapter_info(device: &ID3D11Device) -> Option<(String, bool)> {
     let dxgi_dev: IDXGIDevice = device.cast().ok()?;
     let adapter = unsafe { dxgi_dev.GetAdapter().ok()? };
+    if let Ok(adapter1) = adapter.cast::<IDXGIAdapter1>() {
+        if let Ok(desc1) = unsafe { adapter1.GetDesc1() } {
+            let len = desc1
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc1.Description.len());
+            let name = String::from_utf16_lossy(&desc1.Description[..len]);
+            let is_sw = (desc1.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+            return Some((name, is_sw));
+        }
+    }
     let desc = unsafe { adapter.GetDesc().ok()? };
     let len = desc
         .Description
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(desc.Description.len());
-    Some(String::from_utf16_lossy(&desc.Description[..len]))
+    Some((String::from_utf16_lossy(&desc.Description[..len]), false))
 }
 
 pub enum FrameStorage {
@@ -729,7 +755,13 @@ impl H264Decoder {
         let mft: IMFTransform = unsafe {
             CoCreateInstance(&CLSID_CMSH264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)
         }
-        .map_err(|e| format!("CoCreateInstance(CMSH264DecoderMFT): {e}"))?;
+        .map_err(|e| {
+            if e.code() == REGDB_E_CLASSNOTREG {
+                format!("CoCreateInstance(CMSH264DecoderMFT): REGDB_E_CLASSNOTREG (0x80040154): {e}")
+            } else {
+                format!("CoCreateInstance(CMSH264DecoderMFT): {e}")
+            }
+        })?;
 
         let mut dxgi_mgr: Option<IMFDXGIDeviceManager> = None;
         let mut hardware = false;
@@ -769,13 +801,14 @@ impl H264Decoder {
         }
 
         // Enable low-latency decoding via both MFT attributes and ICodecAPI.
+        // Per Microsoft Learn, the H.264 decoder expects VT_UI4 (1u32) for CODECAPI_AVLowLatencyMode.
         if let Ok(attrs) = unsafe { mft.GetAttributes() } {
             unsafe {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
         }
         if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-            let v = VARIANT::from(true);
+            let v = VARIANT::from(1u32);
             unsafe {
                 let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &v);
             }
@@ -1192,13 +1225,47 @@ pub fn luma_psnr_bgra_vs_rgba(w: u32, h: u32, bgra: &[u8], ref_rgba: &[u8]) -> f
     }
 }
 
+/// Builds a synthetic BT.709 limited-range NV12 frame (`w x h`, even dimensions) and verifies
+/// the D3D11 HLSL NV12→BGRA shader conversion + readback accuracy independent of Media Foundation.
+pub fn synthetic_bt709_nv12_frame(w: u32, h: u32, y_val: u8, u_val: u8, v_val: u8) -> DecodedFrame {
+    let cw = (w.max(16) + 1) & !1;
+    let ch = (h.max(16) + 1) & !1;
+    let y_plane = vec![y_val; (cw * ch) as usize];
+    let mut uv_plane = vec![0u8; (cw * (ch / 2)) as usize];
+    for pair in uv_plane.chunks_exact_mut(2) {
+        pair[0] = u_val;
+        pair[1] = v_val;
+    }
+    DecodedFrame {
+        width: cw,
+        height: ch,
+        crop_x: 0,
+        crop_y: 0,
+        hardware: false,
+        storage: FrameStorage::CpuNv12 {
+            y_plane,
+            uv_plane,
+            coded_w: cw,
+            coded_h: ch,
+        },
+    }
+}
+
 /// Helper to probe DXGI + Media Foundation availability for `--doctor`.
-pub fn doctor_video_summary() -> (String, bool, bool) {
+pub fn doctor_video_summary() -> (String, bool, String) {
     match D3dContext::new(false) {
         Ok(d3d) => {
-            let mf_ok = H264Decoder::new(Some(&d3d), 640, 360).is_ok();
-            (d3d.adapter_name, !d3d.is_warp, mf_ok)
+            let mf_status = match H264Decoder::new(Some(&d3d), 640, 360) {
+                Ok(dec) if dec.hardware => "H.264 NV12 decoder ready (hardware DXVA)".to_string(),
+                Ok(_) => "H.264 NV12 decoder ready (software MFT)".to_string(),
+                Err(e) if is_mf_class_not_registered(&e) => {
+                    "unavailable (REGDB_E_CLASSNOTREG — Server-Media-Foundation not installed)"
+                        .to_string()
+                }
+                Err(e) => format!("unavailable ({e})"),
+            };
+            (d3d.adapter_name, !d3d.is_warp, mf_status)
         }
-        Err(e) => (format!("unavailable ({e})"), false, false),
+        Err(e) => (format!("unavailable ({e})"), false, "unavailable".to_string()),
     }
 }

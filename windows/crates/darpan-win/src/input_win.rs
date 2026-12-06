@@ -402,7 +402,10 @@ fn create_cursor_from_png(png_bytes: &[u8], hx: i32, hy: i32) -> Option<HCURSOR>
             return None;
         }
         ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
-        let hbm_mask = CreateBitmap(w as i32, h as i32, 1, 1, None);
+        // Zeroed 1-bpp WORD-aligned AND-mask so 32-bpp alpha cursors never read uninitialized bits.
+        let mask_stride = ((w as usize).div_ceil(16)) * 2;
+        let mask_bits = vec![0u8; mask_stride * (h as usize)];
+        let hbm_mask = CreateBitmap(w as i32, h as i32, 1, 1, Some(mask_bits.as_ptr().cast()));
         let icon_info = ICONINFO {
             fIcon: false.into(),
             xHotspot: hx.clamp(0, (w as i32) - 1) as u32,

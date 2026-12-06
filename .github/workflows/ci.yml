@@ -213,9 +213,11 @@ jobs:
           - arch: x64
             rust_target: x86_64-pc-windows-msvc
             runner: windows-latest
+            allow_missing_mf: '1'
           - arch: arm64
             rust_target: aarch64-pc-windows-msvc
             runner: windows-11-arm
+            allow_missing_mf: '0'
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -258,6 +260,8 @@ jobs:
 
       - name: Build release Darpan.exe, run --self-test, check path leaks, and package
         shell: pwsh
+        env:
+          DARPAN_ALLOW_MISSING_MF: ${{ matrix.allow_missing_mf }}
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File windows/build.ps1 -Arch ${{ matrix.arch }}
 
       - name: Run Darpan.exe --doctor
@@ -272,6 +276,7 @@ jobs:
       - name: Loopback E2E (fake_host.py <-> darpan-win.exe)
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
+          DARPAN_ALLOW_MISSING_MF: ${{ matrix.allow_missing_mf }}
         run: |
           python - <<'PY'
           import os, re, subprocess, sys

@@ -3,19 +3,22 @@
 //! repo fixtures, Direct2D/DirectWrite overlay rendering, and pure-Rust Opus + WASAPI/NullSink.
 
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use darpan_core::annexb;
-use darpan_core::audio::{AudioHeader, JitterBuffer, OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
+use darpan_core::audio::{AudioHeader, OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
 
-use crate::audio_out::{probe_wasapi_endpoint, AudioSink, NullSink, OpusFrameDecoder};
+use crate::audio_out::{probe_wasapi_endpoint, AudioQueue, AudioSink, NullSink, OpusFrameDecoder};
 use crate::overlays::OverlayRenderer;
 use crate::settings::windows_os_version;
 use crate::tailnet::find_sidecar_exe;
 use crate::updater;
-use crate::video::{doctor_video_summary, luma_psnr_bgra_vs_rgba, D3dContext, H264Decoder};
+use crate::video::{
+    doctor_video_summary, is_mf_class_not_registered, luma_psnr_bgra_vs_rgba,
+    synthetic_bt709_nv12_frame, D3dContext, H264Decoder,
+};
 use crate::webview_ui::probe_webview2_version;
 
 const FIXTURE_VULKAN_H264: &[u8] =
@@ -31,7 +34,7 @@ const FIXTURE_NONREF_PNG: &[u8] =
 const OPUS_TEST_PKT_B64: &str =
     "9KsD9nZ/rYYY71SGHjRuPAsLXt+LvFi0NZKjhKaM8y6fDesLAp0jqTNDppKESsRfIRjId/2mKpIWeZ+Z/4G5";
 
-pub fn run_self_test() -> Result<(), String> {
+pub fn run_self_test(allow_missing_mf: bool) -> Result<(), String> {
     println!(
         "Darpan for Windows v{} --self-test ({})",
         updater::current_version(),
@@ -42,37 +45,63 @@ pub fn run_self_test() -> Result<(), String> {
     test_audio_pipeline()?;
     println!("  [PASS] audio: mousiki Opus 10 ms stereo decode + JitterBuffer + WASAPI/NullSink");
 
-    // 2) D3D11 device (HW or WARP) + BT.709 NV12->BGRA HLSL shader compilation.
+    // 2) D3D11 device (HW or WARP) + BT.709 NV12->BGRA HLSL shader math check.
     let mut d3d = D3dContext::new(false)?;
+    test_nv12_shader(&mut d3d)?;
     println!(
         "  [PASS] d3d11: {} ({}) + BT.709 NV12->BGRA shader",
         d3d.adapter_name,
         if d3d.is_warp { "WARP" } else { "hardware" }
     );
 
-    // 3) Real Media Foundation H.264 decode + D3D11 shader readback + PSNR > 30 dB on both 4:2:0 fixtures.
-    let psnr_vulkan = test_h264_fixture(
-        &mut d3d,
-        "vulkan-640x360",
-        FIXTURE_VULKAN_H264,
-        FIXTURE_VULKAN_PNG,
-    )?;
-    println!("  [PASS] mf+d3d11: vulkan-640x360 luma PSNR = {psnr_vulkan:.2} dB (> 30.0 dB)");
-
-    let psnr_nonref = test_h264_fixture(
-        &mut d3d,
-        "nonref-thin-line-640x360",
-        FIXTURE_NONREF_H264,
-        FIXTURE_NONREF_PNG,
-    )?;
-    println!("  [PASS] mf+d3d11: nonref-thin-line-640x360 luma PSNR = {psnr_nonref:.2} dB (> 30.0 dB)");
-
-    // 4) Direct2D + DirectWrite offscreen overlay draw + hit-test check.
+    // 3) Direct2D + DirectWrite offscreen overlay draw + hit-test check.
     let mut ov = OverlayRenderer::new(&d3d.device)?;
     ov.self_test_draw(&d3d.device)?;
     println!("  [PASS] direct2d: toolbar + Display popover offscreen render & hit zones");
 
+    // 4) Real Media Foundation H.264 decode + D3D11 shader readback + PSNR > 30 dB on both 4:2:0 fixtures.
+    match test_h264_fixture(
+        &mut d3d,
+        "vulkan-640x360",
+        FIXTURE_VULKAN_H264,
+        FIXTURE_VULKAN_PNG,
+    ) {
+        Ok(psnr_vulkan) => {
+            println!("  [PASS] mf+d3d11: vulkan-640x360 luma PSNR = {psnr_vulkan:.2} dB (> 30.0 dB)");
+            let psnr_nonref = test_h264_fixture(
+                &mut d3d,
+                "nonref-thin-line-640x360",
+                FIXTURE_NONREF_H264,
+                FIXTURE_NONREF_PNG,
+            )?;
+            println!(
+                "  [PASS] mf+d3d11: nonref-thin-line-640x360 luma PSNR = {psnr_nonref:.2} dB (> 30.0 dB)"
+            );
+        }
+        Err(e) if allow_missing_mf && is_mf_class_not_registered(&e) => {
+            println!(
+                "  [SKIP] mf+d3d11: CLSID_CMSH264DecoderMFT not registered (REGDB_E_CLASSNOTREG; allowed via --allow-missing-mf)"
+            );
+        }
+        Err(e) => return Err(e),
+    }
+
     println!("Darpan --self-test: ALL PASSED");
+    Ok(())
+}
+
+fn test_nv12_shader(d3d: &mut D3dContext) -> Result<(), String> {
+    // BT.709 limited-range neutral white (Y=235, U=128, V=128 -> R=255, G=255, B=255)
+    // and mid-gray (Y=126, U=128, V=128 -> ~128).
+    let white = synthetic_bt709_nv12_frame(64, 64, 235, 128, 128);
+    let (w, h, bgra) = d3d.render_frame_to_bgra(&white)?;
+    if w != 64 || h != 64 || bgra.len() != 64 * 64 * 4 {
+        return Err(format!("unexpected shader readback size {w}x{h}"));
+    }
+    let px = &bgra[(32 * 64 + 32) * 4..][..4];
+    if px[0] < 252 || px[1] < 252 || px[2] < 252 {
+        return Err(format!("BT.709 white shader mismatch: BGRA={px:?}"));
+    }
     Ok(())
 }
 
@@ -81,7 +110,7 @@ fn test_audio_pipeline() -> Result<(), String> {
         .decode(OPUS_TEST_PKT_B64)
         .map_err(|e| format!("decode test opus base64: {e}"))?;
     let mut dec = OpusFrameDecoder::new()?;
-    let jb = Arc::new(Mutex::new(JitterBuffer::new(OPUS_SAMPLE_RATE as f64)));
+    let queue = AudioQueue::new(OPUS_SAMPLE_RATE as f64);
 
     // Push 5 packets (50 ms) to satisfy 40 ms priming threshold.
     for seq in 1..=5u32 {
@@ -91,19 +120,14 @@ fn test_audio_pipeline() -> Result<(), String> {
             0
         };
         let wire = AudioHeader::new(flags, seq, (seq as u64) * 10_000).frame(&payload);
-        let ok = jb
-            .lock()
-            .map_err(|_| "jb lock".to_string())?
-            .pipe_with(|buf| dec.push_wire_packet(&wire, (seq as f64) * 10.0, buf));
+        let ok = queue.push_with(|buf| dec.push_wire_packet(&wire, (seq as f64) * 10.0, buf));
         if !ok {
             return Err(format!("Opus packet {seq} failed to decode"));
         }
     }
 
     let mut pcm = vec![0.0f32; OPUS_FRAME_SAMPLES * OPUS_CHANNELS];
-    jb.lock()
-        .map_err(|_| "jb lock".to_string())?
-        .pull_interleaved(&mut pcm);
+    queue.pull_interleaved(&mut pcm);
     let energy: f32 = pcm.iter().map(|s| s * s).sum();
     if energy <= 1e-4 {
         return Err(format!("decoded Opus audio energy too low ({energy})"));
@@ -111,21 +135,11 @@ fn test_audio_pipeline() -> Result<(), String> {
 
     // Verify NullSink start/stop and headless WASAPI probe don't error.
     let mut sink = NullSink::new();
-    sink.start(Arc::clone(&jb))?;
+    sink.start(Arc::clone(&queue))?;
     std::thread::sleep(std::time::Duration::from_millis(25));
     sink.stop();
     let _ = probe_wasapi_endpoint();
     Ok(())
-}
-
-trait PipeExt {
-    fn pipe_with<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R;
-}
-
-impl PipeExt for JitterBuffer {
-    fn pipe_with<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        f(self)
-    }
 }
 
 fn test_h264_fixture(
@@ -233,7 +247,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
 pub fn run_doctor() {
     let os = windows_os_version();
-    let (adapter, hw_gpu, mf_ok) = doctor_video_summary();
+    let (adapter, hw_gpu, mf_status) = doctor_video_summary();
     let (has_audio, audio_desc) = probe_wasapi_endpoint();
     let wv2 = probe_webview2_version().unwrap_or_else(|| "not installed".to_string());
     let sidecar = find_sidecar_exe()
@@ -247,10 +261,7 @@ pub fn run_doctor() {
         adapter,
         if hw_gpu { "hardware" } else { "WARP fallback" }
     );
-    println!(
-        "  Media Foundation: {}",
-        if mf_ok { "H.264 NV12 decoder ready" } else { "unavailable" }
-    );
+    println!("  Media Foundation: {mf_status}");
     println!(
         "  WASAPI audio:     {} ({})",
         if has_audio { "ready" } else { "fallback" },

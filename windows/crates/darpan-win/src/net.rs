@@ -307,9 +307,11 @@ impl HttpClient {
             .map_err(|_| "http semaphore closed".to_string())?;
         tokio::time::timeout(timeout, async move {
             let mut current = url_str.to_string();
+            let mut active_bearer = bearer;
             for _ in 0..5 {
                 let (mut reader, status, headers) =
-                    send_request_head(method, &current, bearer, extra_headers, None, socks).await?;
+                    send_request_head(method, &current, active_bearer, extra_headers, None, socks)
+                        .await?;
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
                     if let Some(loc) = headers.get("location") {
                         let base = Url::parse(&current).map_err(|e| e.to_string())?;
@@ -318,6 +320,9 @@ impl HttpClient {
                             && !HostAddress::is_loopback(next.host_str().unwrap_or(""))
                         {
                             return Err("refusing redirect to non-HTTPS URL".to_string());
+                        }
+                        if !same_origin(&base, &next) {
+                            active_bearer = None;
                         }
                         current = next.to_string();
                         continue;
@@ -362,11 +367,12 @@ impl HttpClient {
         }
 
         let mut current = url_str.to_string();
+        let mut active_bearer = bearer;
         let (mut reader, status, headers) = {
             let mut res = None;
             for _ in 0..5 {
                 let opened =
-                    send_request_head("GET", &current, bearer, &extra, None, socks).await;
+                    send_request_head("GET", &current, active_bearer, &extra, None, socks).await;
                 match opened {
                     Ok((_r, st, hdrs)) if matches!(st, 301 | 302 | 303 | 307 | 308) => {
                         if let Some(loc) = hdrs.get("location") {
@@ -375,6 +381,9 @@ impl HttpClient {
                                     if next.scheme() == "https"
                                         || HostAddress::is_loopback(next.host_str().unwrap_or(""))
                                     {
+                                        if !same_origin(&base, &next) {
+                                            active_bearer = None;
+                                        }
                                         current = next.to_string();
                                         continue;
                                     }
@@ -542,22 +551,23 @@ impl HttpClient {
 
         let mut buf = vec![0u8; 64 * 1024];
         let mut sent = 0u64;
+        let mut write_failed = false;
         loop {
             let n = f.read(&mut buf).map_err(|e| FSError::Local(e.to_string()))?;
             if n == 0 {
                 break;
             }
-            stream
-                .write_all(&buf[..n])
-                .await
-                .map_err(|_| FSError::Network)?;
+            if stream.write_all(&buf[..n]).await.is_err() {
+                // Host may close early after sending e.g. `409 exists`; try reading response first.
+                write_failed = true;
+                break;
+            }
             sent += n as u64;
             on_progress(sent);
         }
-        stream
-            .flush()
-            .await
-            .map_err(|_| FSError::Network)?;
+        if !write_failed {
+            let _ = stream.flush().await;
+        }
 
         let mut reader = BufReader::new(stream);
         let (status, headers) = read_response_head(&mut reader)
@@ -566,8 +576,19 @@ impl HttpClient {
         let body = read_http_body(&mut reader, &headers)
             .await
             .map_err(|_| FSError::Network)?;
+        if write_failed && (200..300).contains(&status) {
+            return Err(FSError::Network);
+        }
         Ok(HttpResponse { status, body })
     }
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 fn parse_http_url(parsed: &Url) -> Result<(String, u16, bool, String, String), String> {

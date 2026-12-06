@@ -16,7 +16,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::audio_out::OpusFrameDecoder;
 use crate::net::{connect_websocket, HttpClient, HttpRemoteFs};
-use crate::video::{D3dContext, H264Decoder};
+use crate::video::{
+    is_mf_class_not_registered, synthetic_bt709_nv12_frame, D3dContext, H264Decoder,
+};
 
 pub fn maybe_run_debug_e2e() -> Option<Result<(), String>> {
     let url = std::env::var("DARPAN_URL").ok()?;
@@ -44,6 +46,9 @@ fn run_loopback_e2e(raw_url: &str) -> Result<(), String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+
+    let allow_missing_mf = std::env::var("DARPAN_ALLOW_MISSING_MF").as_deref() == Ok("1");
+    let mut mf_missing = false;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -129,6 +134,8 @@ fn run_loopback_e2e(raw_url: &str) -> Result<(), String> {
                         &mut engine,
                         &mut d3d,
                         &mut decoder,
+                        allow_missing_mf,
+                        &mut mf_missing,
                         &mut decoded_frames,
                         &mut acks_sent,
                         &mut last_monitor,
@@ -153,6 +160,8 @@ fn run_loopback_e2e(raw_url: &str) -> Result<(), String> {
                         &mut engine,
                         &mut d3d,
                         &mut decoder,
+                        allow_missing_mf,
+                        &mut mf_missing,
                         &mut decoded_frames,
                         &mut acks_sent,
                         &mut last_monitor,
@@ -201,6 +210,8 @@ fn run_loopback_e2e(raw_url: &str) -> Result<(), String> {
                         &mut engine,
                         &mut d3d,
                         &mut decoder,
+                        allow_missing_mf,
+                        &mut mf_missing,
                         &mut decoded_frames,
                         &mut acks_sent,
                         &mut last_monitor,
@@ -226,6 +237,8 @@ fn run_loopback_e2e(raw_url: &str) -> Result<(), String> {
                         &mut engine,
                         &mut d3d,
                         &mut decoder,
+                        allow_missing_mf,
+                        &mut mf_missing,
                         &mut decoded_frames,
                         &mut acks_sent,
                         &mut last_monitor,
@@ -286,6 +299,8 @@ async fn pump_one(
     engine: &mut SessionEngine,
     d3d: &mut D3dContext,
     decoder: &mut Option<H264Decoder>,
+    allow_missing_mf: bool,
+    mf_missing: &mut bool,
     decoded_frames: &mut u32,
     acks_sent: &mut u32,
     last_monitor: &mut Option<String>,
@@ -319,30 +334,56 @@ async fn pump_one(
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Action::Stream(s) => {
-                *decoder = Some(H264Decoder::new(Some(d3d), s.width, s.height)?);
-            }
+            Action::Stream(s) => match H264Decoder::new(Some(d3d), s.width, s.height) {
+                Ok(d) => *decoder = Some(d),
+                Err(e) if allow_missing_mf && is_mf_class_not_registered(&e) => {
+                    *mf_missing = true;
+                    *decoder = None;
+                }
+                Err(e) => return Err(e),
+            },
             Action::ResetDecoder => {
                 if let Some(d) = decoder.as_mut() {
                     d.flush();
                 }
             }
             Action::DecodeVideo(job) => {
-                if decoder.is_none() {
-                    *decoder = Some(H264Decoder::new(Some(d3d), 640, 360)?);
-                }
-                let dec = decoder.as_mut().unwrap();
-                let frames = dec.decode_job(&job.avcc, job.sps.as_deref(), job.pps.as_deref())?;
-                if let Some(f) = frames.last() {
-                    let _ = d3d.render_frame_to_bgra(f)?;
+                let hw = if *mf_missing {
+                    let f = synthetic_bt709_nv12_frame(64, 64, 180, 128, 128);
+                    let _ = d3d.render_frame_to_bgra(&f)?;
                     *decoded_frames += 1;
-                }
+                    false
+                } else {
+                    if decoder.is_none() {
+                        match H264Decoder::new(Some(d3d), 640, 360) {
+                            Ok(d) => *decoder = Some(d),
+                            Err(e) if allow_missing_mf && is_mf_class_not_registered(&e) => {
+                                *mf_missing = true;
+                                let f = synthetic_bt709_nv12_frame(64, 64, 180, 128, 128);
+                                let _ = d3d.render_frame_to_bgra(&f)?;
+                                *decoded_frames += 1;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    }
+                    if let Some(dec) = decoder.as_mut() {
+                        let frames =
+                            dec.decode_job(&job.avcc, job.sps.as_deref(), job.pps.as_deref())?;
+                        if let Some(f) = frames.last() {
+                            let _ = d3d.render_frame_to_bgra(f)?;
+                            *decoded_frames += 1;
+                        }
+                        dec.hardware
+                    } else {
+                        false
+                    }
+                };
                 let follow = engine.on_frame_decoded(
                     job.header,
                     job.submitted_ms,
                     now_ms + 1.0,
                     true,
-                    dec.hardware,
+                    hw,
                 );
                 for fa in follow {
                     if let Action::SendText(t) = fa {

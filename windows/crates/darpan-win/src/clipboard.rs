@@ -6,13 +6,15 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
 struct PrivacyFormats {
@@ -94,12 +96,15 @@ fn is_sensitive_clipboard_open() -> bool {
         }
         if fmts.can_history != 0 && IsClipboardFormatAvailable(fmts.can_history).is_ok() {
             if let Ok(handle) = GetClipboardData(fmts.can_history) {
-                let ptr_val = GlobalLock(HGLOBAL(handle.0));
-                if !ptr_val.is_null() {
-                    let allow = *(ptr_val as *const u32);
-                    let _ = GlobalUnlock(HGLOBAL(handle.0));
-                    if allow == 0 {
-                        return true;
+                let hglob = HGLOBAL(handle.0);
+                if GlobalSize(hglob) >= std::mem::size_of::<u32>() {
+                    let ptr_val = GlobalLock(hglob);
+                    if !ptr_val.is_null() {
+                        let allow = *(ptr_val as *const u32);
+                        let _ = GlobalUnlock(hglob);
+                        if allow == 0 {
+                            return true;
+                        }
                     }
                 }
             }
@@ -156,11 +161,17 @@ fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
             };
             let locked = GlobalLock(hmem) as *mut u16;
             if locked.is_null() {
+                let _ = GlobalFree(Some(hmem));
                 return false;
             }
             ptr::copy_nonoverlapping(wide.as_ptr(), locked, wide.len());
             let _ = GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok()
+            if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
+                true
+            } else {
+                let _ = GlobalFree(Some(hmem));
+                false
+            }
         })();
         let _ = CloseClipboard();
         ok

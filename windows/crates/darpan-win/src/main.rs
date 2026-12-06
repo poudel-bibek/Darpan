@@ -40,8 +40,8 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -74,51 +74,55 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let _mf = video::MediaFoundationGuard::startup();
+    // OleInitialize (STA + OLE) is required for RegisterDragDrop (IDropTarget) and WebView2.
+    let ole_ok = unsafe { OleInitialize(None).is_ok() };
 
-    let exit_code = if args.iter().any(|a| a == "--self-test") {
-        match self_test::run_self_test() {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("Darpan --self-test FAILED: {e}");
-                1
-            }
-        }
-    } else if args.iter().any(|a| a == "--doctor") {
-        self_test::run_doctor();
-        0
-    } else {
-        #[cfg(debug_assertions)]
-        if let Some(res) = debug_hooks::maybe_run_debug_e2e() {
-            match res {
-                Ok(()) => {
-                    if com_ok {
-                        unsafe { CoUninitialize() };
-                    }
-                    return;
+    let exit_code = {
+        // Scope MediaFoundationGuard so MFShutdown() always runs BEFORE OleUninitialize()
+        // on every code path (including --self-test, --doctor, debug E2E, and errors).
+        let _mf = video::MediaFoundationGuard::startup();
+
+        if args.iter().any(|a| a == "--self-test") {
+            let allow_missing_mf = args.iter().any(|a| a == "--allow-missing-mf")
+                || std::env::var("DARPAN_ALLOW_MISSING_MF").as_deref() == Ok("1");
+            match self_test::run_self_test(allow_missing_mf) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Darpan --self-test FAILED: {e}");
+                    1
                 }
+            }
+        } else if args.iter().any(|a| a == "--doctor") {
+            self_test::run_doctor();
+            0
+        } else {
+            #[cfg(debug_assertions)]
+            let debug_exit: Option<i32> = debug_hooks::maybe_run_debug_e2e().map(|res| match res {
+                Ok(()) => 0,
                 Err(e) => {
                     eprintln!("Darpan debug E2E FAILED: {e}");
-                    if com_ok {
-                        unsafe { CoUninitialize() };
-                    }
-                    std::process::exit(1);
+                    1
                 }
-            }
-        }
+            });
+            #[cfg(not(debug_assertions))]
+            let debug_exit: Option<i32> = None;
 
-        match window::run_gui_app() {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("Darpan exited with error: {e}");
-                1
+            if let Some(code) = debug_exit {
+                code
+            } else {
+                match window::run_gui_app() {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("Darpan exited with error: {e}");
+                        1
+                    }
+                }
             }
         }
     };
 
-    if com_ok {
-        unsafe { CoUninitialize() };
+    if ole_ok {
+        unsafe { OleUninitialize() };
     }
     if exit_code != 0 {
         std::process::exit(exit_code);

@@ -2,8 +2,7 @@
 //! event-driven shared-mode WASAPI audio output with automatic `NullSink` fallback on headless VMs.
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use darpan_core::audio::{
@@ -16,8 +15,6 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-
-const E_NOTFOUND: HRESULT = HRESULT(0x8007_0490_u32 as i32);
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -33,46 +30,123 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::net::{connect_websocket, Socks5Config};
 
+const E_NOTFOUND: HRESULT = HRESULT(0x8007_0490_u32 as i32);
+const AUDCLNT_E_SERVICE_NOT_RUNNING: HRESULT = HRESULT(0x8889_0010_u32 as i32);
+
+fn is_no_audio_hresult(hr: HRESULT) -> bool {
+    hr == E_NOTFOUND || hr == AUDCLNT_E_SERVICE_NOT_RUNNING
+}
+
+/// Shared audio queue synchronized via a `Condvar` (0 Hz idle wait) with a single monotonic epoch.
+pub struct AudioQueue {
+    inner: Mutex<AudioQueueInner>,
+    wake: Condvar,
+    pub epoch: Instant,
+}
+
+struct AudioQueueInner {
+    jb: JitterBuffer,
+    stopped: bool,
+}
+
+impl AudioQueue {
+    pub fn new(sample_rate: f64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(AudioQueueInner {
+                jb: JitterBuffer::new(sample_rate),
+                stopped: false,
+            }),
+            wake: Condvar::new(),
+            epoch: Instant::now(),
+        })
+    }
+
+    pub fn now_ms(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub fn push_with(&self, f: impl FnOnce(&mut JitterBuffer) -> bool) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        let pushed = f(&mut g.jb);
+        if pushed {
+            self.wake.notify_all();
+        }
+        pushed
+    }
+
+    pub fn pull_interleaved(&self, out: &mut [f32]) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.jb.pull_interleaved(out);
+        }
+    }
+
+    pub fn signal_stop(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.stopped = true;
+            self.wake.notify_all();
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.inner.lock().map(|g| g.stopped).unwrap_or(true)
+    }
+
+    /// Blocks at 0 Hz until audio data arrives or `signal_stop()` is called.
+    /// Returns `false` if stopped.
+    fn wait_for_audio(&self) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        while !g.stopped && g.jb.stats().depth <= 0.0 {
+            let Ok(next) = self.wake.wait(g) else {
+                return false;
+            };
+            g = next;
+        }
+        !g.stopped
+    }
+}
+
 /// Pluggable audio render backend (`WasapiSink` in desktop use, `NullSink` when no device exists).
 pub trait AudioSink: Send {
-    fn start(&mut self, jitter: Arc<Mutex<JitterBuffer>>) -> Result<(), String>;
+    fn start(&mut self, queue: Arc<AudioQueue>) -> Result<(), String>;
     fn stop(&mut self);
 }
 
 /// No-op sink for headless CI runners or systems without an audio output endpoint.
 pub struct NullSink {
-    stop_flag: Arc<AtomicBool>,
+    queue: Option<Arc<AudioQueue>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl NullSink {
     pub fn new() -> Self {
         Self {
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            queue: None,
             handle: None,
         }
     }
 }
 
 impl AudioSink for NullSink {
-    fn start(&mut self, jitter: Arc<Mutex<JitterBuffer>>) -> Result<(), String> {
+    fn start(&mut self, queue: Arc<AudioQueue>) -> Result<(), String> {
         self.stop();
-        self.stop_flag.store(false, Ordering::SeqCst);
-        let flag = Arc::clone(&self.stop_flag);
+        self.queue = Some(Arc::clone(&queue));
         self.handle = Some(std::thread::spawn(move || {
             let mut scratch = vec![0.0f32; OPUS_FRAME_SAMPLES * OPUS_CHANNELS];
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(10));
-                if let Ok(mut jb) = jitter.lock() {
-                    jb.pull_interleaved(&mut scratch);
-                }
+            while queue.wait_for_audio() {
+                drain_null_until_idle(&queue, &mut scratch);
             }
         }));
         Ok(())
     }
 
     fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(q) = self.queue.take() {
+            q.signal_stop();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -85,35 +159,36 @@ impl Drop for NullSink {
     }
 }
 
-/// Event-driven shared-mode WASAPI render sink that sleeps on `SetEventHandle` and
-/// releases the endpoint after 2 seconds of silence to maintain zero idle wakeups.
+/// Event-driven shared-mode WASAPI render sink that sleeps on a `Condvar` at 0 Hz when silent,
+/// renders via `SetEventHandle`, and releases the endpoint after 2 seconds of silence.
 pub struct WasapiSink {
-    stop_flag: Arc<AtomicBool>,
+    queue: Option<Arc<AudioQueue>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WasapiSink {
     pub fn new() -> Self {
         Self {
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            queue: None,
             handle: None,
         }
     }
 }
 
 impl AudioSink for WasapiSink {
-    fn start(&mut self, jitter: Arc<Mutex<JitterBuffer>>) -> Result<(), String> {
+    fn start(&mut self, queue: Arc<AudioQueue>) -> Result<(), String> {
         self.stop();
-        self.stop_flag.store(false, Ordering::SeqCst);
-        let flag = Arc::clone(&self.stop_flag);
+        self.queue = Some(Arc::clone(&queue));
         self.handle = Some(std::thread::spawn(move || {
-            let _ = run_wasapi_loop(jitter, flag);
+            let _ = run_wasapi_loop(queue);
         }));
         Ok(())
     }
 
     fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(q) = self.queue.take() {
+            q.signal_stop();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -126,40 +201,32 @@ impl Drop for WasapiSink {
     }
 }
 
-fn run_wasapi_loop(jitter: Arc<Mutex<JitterBuffer>>, stop: Arc<AtomicBool>) -> Result<(), String> {
+fn run_wasapi_loop(queue: Arc<AudioQueue>) -> Result<(), String> {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-    let res = run_wasapi_inner(jitter, stop);
+    let res = run_wasapi_inner(queue);
     if com_ok {
         unsafe { CoUninitialize() };
     }
     res
 }
 
-fn run_wasapi_inner(jitter: Arc<Mutex<JitterBuffer>>, stop: Arc<AtomicBool>) -> Result<(), String> {
-    let epoch = Instant::now();
-    // Stay idle until audio actually arrives, then open WASAPI on demand and release after 2 s silence.
-    while !stop.load(Ordering::Relaxed) {
-        let active = jitter
-            .lock()
-            .map(|jb| jb.stats().depth > 0.0)
-            .unwrap_or(false);
-        if !active {
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
-        }
+fn run_wasapi_inner(queue: Arc<AudioQueue>) -> Result<(), String> {
+    let mut null_scratch = vec![0.0f32; OPUS_FRAME_SAMPLES * OPUS_CHANNELS];
 
+    // Sleep at 0 Hz on Condvar until audio actually arrives; release endpoint after 2 s silence.
+    while queue.wait_for_audio() {
         let enumerator: IMMDeviceEnumerator =
             match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
                 Ok(e) => e,
                 Err(_) => {
-                    drain_null_until_idle(&jitter, &stop);
+                    drain_null_until_idle(&queue, &mut null_scratch);
                     continue;
                 }
             };
         let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
             Ok(d) => d,
-            Err(e) if e.code() == E_NOTFOUND => {
-                drain_null_until_idle(&jitter, &stop);
+            Err(e) if is_no_audio_hresult(e.code()) => {
+                drain_null_until_idle(&queue, &mut null_scratch);
                 continue;
             }
             Err(_) => {
@@ -208,7 +275,7 @@ fn run_wasapi_inner(jitter: Arc<Mutex<JitterBuffer>>, stop: Arc<AtomicBool>) -> 
         }
         .is_err()
         {
-            drain_null_until_idle(&jitter, &stop);
+            drain_null_until_idle(&queue, &mut null_scratch);
             continue;
         }
 
@@ -217,14 +284,18 @@ fn run_wasapi_inner(jitter: Arc<Mutex<JitterBuffer>>, stop: Arc<AtomicBool>) -> 
             Err(_) => continue,
         };
         if unsafe { client.SetEventHandle(event) }.is_err() {
-            unsafe { let _ = CloseHandle(event); }
+            unsafe {
+                let _ = CloseHandle(event);
+            }
             continue;
         }
         let buf_frames = unsafe { client.GetBufferSize() }.unwrap_or(1440);
         let render: IAudioRenderClient = match unsafe { client.GetService() } {
             Ok(r) => r,
             Err(_) => {
-                unsafe { let _ = CloseHandle(event); }
+                unsafe {
+                    let _ = CloseHandle(event);
+                }
                 continue;
             }
         };
@@ -237,18 +308,21 @@ fn run_wasapi_inner(jitter: Arc<Mutex<JitterBuffer>>, stop: Arc<AtomicBool>) -> 
             }
         }
         if unsafe { client.Start() }.is_err() {
-            unsafe { let _ = CloseHandle(event); }
+            unsafe {
+                let _ = CloseHandle(event);
+            }
             continue;
         }
 
         let mut scratch = vec![0.0f32; (buf_frames as usize) * OPUS_CHANNELS];
-        while !stop.load(Ordering::Relaxed) {
+        while !queue.is_stopped() {
             let wait = unsafe { WaitForSingleObject(event, 100) };
             if wait != WAIT_OBJECT_0 {
-                let now_ms = epoch.elapsed().as_secs_f64() * 1000.0;
-                let idle = jitter
+                let now_ms = queue.now_ms();
+                let idle = queue
+                    .inner
                     .lock()
-                    .map(|jb| jb.idle_ms(now_ms) > 2000.0)
+                    .map(|g| g.jb.idle_ms(now_ms) > 2000.0)
                     .unwrap_or(true);
                 if idle {
                     break;
@@ -267,10 +341,10 @@ fn run_wasapi_inner(jitter: Arc<Mutex<JitterBuffer>>, stop: Arc<AtomicBool>) -> 
             if scratch.len() < sample_count {
                 scratch.resize(sample_count, 0.0);
             }
-            let now_ms = epoch.elapsed().as_secs_f64() * 1000.0;
-            let should_sleep = if let Ok(mut jb) = jitter.lock() {
-                jb.pull_interleaved(&mut scratch[..sample_count]);
-                jb.idle_ms(now_ms) > 2000.0 && jb.stats().depth <= 0.0
+            let now_ms = queue.now_ms();
+            let should_sleep = if let Ok(mut g) = queue.inner.lock() {
+                g.jb.pull_interleaved(&mut scratch[..sample_count]);
+                g.jb.idle_ms(now_ms) > 2000.0 && g.jb.stats().depth <= 0.0
             } else {
                 true
             };
@@ -302,15 +376,15 @@ fn run_wasapi_inner(jitter: Arc<Mutex<JitterBuffer>>, stop: Arc<AtomicBool>) -> 
     Ok(())
 }
 
-fn drain_null_until_idle(jitter: &Arc<Mutex<JitterBuffer>>, stop: &Arc<AtomicBool>) {
-    let mut scratch = vec![0.0f32; OPUS_FRAME_SAMPLES * OPUS_CHANNELS];
-    while !stop.load(Ordering::Relaxed) {
+fn drain_null_until_idle(queue: &Arc<AudioQueue>, scratch: &mut [f32]) {
+    while !queue.is_stopped() {
         std::thread::sleep(Duration::from_millis(10));
-        let empty = jitter
+        let empty = queue
+            .inner
             .lock()
-            .map(|mut jb| {
-                jb.pull_interleaved(&mut scratch);
-                jb.stats().depth <= 0.0
+            .map(|mut g| {
+                g.jb.pull_interleaved(scratch);
+                g.jb.stats().depth <= 0.0
             })
             .unwrap_or(true);
         if empty {
@@ -393,13 +467,13 @@ impl AudioSession {
         socks: Option<Socks5Config>,
         use_null_sink: bool,
     ) -> Self {
-        let jitter = Arc::new(Mutex::new(JitterBuffer::new(OPUS_SAMPLE_RATE as f64)));
+        let queue = AudioQueue::new(OPUS_SAMPLE_RATE as f64);
         let mut sink: Box<dyn AudioSink> = if use_null_sink {
             Box::new(NullSink::new())
         } else {
             Box::new(WasapiSink::new())
         };
-        let _ = sink.start(Arc::clone(&jitter));
+        let _ = sink.start(Arc::clone(&queue));
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         rt.spawn(async move {
@@ -413,7 +487,6 @@ impl AudioSession {
             if ws.send(Message::Text(auth.into())).await.is_err() {
                 return;
             }
-            let epoch = Instant::now();
             loop {
                 tokio::select! {
                     _ = &mut cancel_rx => {
@@ -423,10 +496,9 @@ impl AudioSession {
                     msg = ws.next() => {
                         match msg {
                             Some(Ok(Message::Binary(bin))) => {
-                                let now_ms = epoch.elapsed().as_secs_f64() * 1000.0;
-                                if let Ok(mut jb) = jitter.lock() {
-                                    dec.push_wire_packet(&bin, now_ms, &mut jb);
-                                }
+                                // Use the single shared queue epoch so WASAPI idle_ms is exact.
+                                let now_ms = queue.now_ms();
+                                queue.push_with(|jb| dec.push_wire_packet(&bin, now_ms, jb));
                             }
                             Some(Ok(Message::Text(_))) | Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
                             _ => break,
@@ -460,14 +532,19 @@ impl Drop for AudioSession {
 pub fn probe_wasapi_endpoint() -> (bool, String) {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let result = (|| -> (bool, String) {
-        let Ok(en) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }) else {
-            return (false, "IMMDeviceEnumerator unavailable (NullSink fallback)".to_string());
+        let Ok(en) = (unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        }) else {
+            return (
+                false,
+                "IMMDeviceEnumerator unavailable (NullSink fallback)".to_string(),
+            );
         };
         match unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) } {
             Ok(_) => (true, "default WASAPI render endpoint present".to_string()),
-            Err(e) if e.code() == E_NOTFOUND => (
+            Err(e) if is_no_audio_hresult(e.code()) => (
                 false,
-                "no audio render device present (NullSink fallback active)".to_string(),
+                "no audio render device/service present (NullSink fallback active)".to_string(),
             ),
             Err(e) => (false, format!("WASAPI probe error ({e}); NullSink fallback")),
         }
