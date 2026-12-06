@@ -33,7 +33,7 @@ const procs = [], dirs = [];
 // gets SIGKILL: headless, it can ignore SIGINT and outlive the test.
 const cleanup = () => {
   for (const p of procs.splice(0).reverse()) { try { p.kill(p.signal || 'SIGINT'); } catch {} }
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  for (const d of dirs.splice(0)) { try { rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {} }
 };
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(2));
