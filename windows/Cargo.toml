@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/darpan-core",
     "crates/darpan-win",
+    "crates/darpan-host",
 ]
 
 [workspace.package]
