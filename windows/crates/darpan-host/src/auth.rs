@@ -320,18 +320,55 @@ fn decode_stored_password(p: &PersistedAuth) -> Option<String> {
     }
 }
 
-/// Writes `bytes` atomically to `path` and restricts access to the current user only
-/// (Windows protected current-user DACL; Unix `0600`).
+/// Writes `bytes` atomically to `path` with restricted permissions applied BEFORE writing any
+/// secret bytes (Windows protected current-user DACL on handle before write; Unix `0o600` open).
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
     let tmp = path.with_extension(format!("tmp-{}", crate::hex_encode(&random_bytes::<6>())));
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(e) = restrict_file_to_current_user(&tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
     }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | WRITE_DAC)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        if let Err(e) = restrict_handle_to_current_user(f.as_raw_handle()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+    }
+
     if let Err(e) = fs::rename(&tmp, path) {
         // On Windows, rename over an existing file can fail with AlreadyExists; replace cleanly.
         #[cfg(windows)]
@@ -361,86 +398,132 @@ pub fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::{
-        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, SET_ACCESS, SE_FILE_OBJECT,
-        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
-    };
-    use windows::Win32::Security::{
-        GetTokenInformation, TokenUser, ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows_core::{PCWSTR, PWSTR};
+struct CurrentUserAcl {
+    acl_ptr: *mut windows::Win32::Security::ACL,
+}
 
-    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+#[cfg(windows)]
+impl CurrentUserAcl {
+    fn build() -> Result<Self, String> {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+        use windows::Win32::Security::Authorization::{
+            SetEntriesInAclW, EXPLICIT_ACCESS_W, SET_ACCESS, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+            TRUSTEE_W,
+        };
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenUser, ACE_FLAGS, ACL, TOKEN_QUERY, TOKEN_USER,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows_core::PWSTR;
 
-    let mut token = HANDLE::default();
-    unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-            .map_err(|e| format!("OpenProcessToken: {e}"))?;
-    }
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
+        const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+        let mut token = HANDLE::default();
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+                .map_err(|e| format!("OpenProcessToken: {e}"))?;
         }
-    }
-    let _guard = HandleGuard(token);
-
-    let mut needed: u32 = 0;
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-    if needed == 0 {
-        return Err("GetTokenInformation returned 0 length".into());
-    }
-    let mut buf = vec![0u8; needed as usize];
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            needed,
-            &mut needed,
-        )
-        .map_err(|e| format!("GetTokenInformation(TokenUser): {e}"))?;
-    }
-    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    let sid = token_user.User.Sid;
-
-    let ea = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_ALL_ACCESS,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: ACE_FLAGS(0),
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: core::ptr::null_mut(),
-            MultipleTrusteeOperation: Default::default(),
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: PWSTR(sid.0 as *mut u16),
-        },
-    };
-
-    let mut acl_ptr: *mut ACL = core::ptr::null_mut();
-    let err = unsafe { SetEntriesInAclW(Some(&[ea]), None, &mut acl_ptr) };
-    if err != ERROR_SUCCESS {
-        return Err(format!("SetEntriesInAclW failed: {err:?}"));
-    }
-    struct AclGuard(*mut ACL);
-    impl Drop for AclGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
                 unsafe {
-                    let _ = LocalFree(Some(HLOCAL(self.0 as *mut core::ffi::c_void)));
+                    let _ = CloseHandle(self.0);
                 }
             }
         }
-    }
-    let _acl_guard = AclGuard(acl_ptr);
+        let _guard = HandleGuard(token);
 
+        let mut needed: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return Err("GetTokenInformation returned 0 length".into());
+        }
+        // 8-byte aligned storage for TOKEN_USER (avoids unaligned pointer dereference UB).
+        let mut aligned_buf = vec![0u64; (needed as usize).div_ceil(8)];
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(aligned_buf.as_mut_ptr() as *mut core::ffi::c_void),
+                needed,
+                &mut needed,
+            )
+            .map_err(|e| format!("GetTokenInformation(TokenUser): {e}"))?;
+        }
+        let token_user = unsafe { &*(aligned_buf.as_ptr() as *const TOKEN_USER) };
+        let sid = token_user.User.Sid;
+
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: ACE_FLAGS(0),
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: core::ptr::null_mut(),
+                MultipleTrusteeOperation: Default::default(),
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: PWSTR(sid.0 as *mut u16),
+            },
+        };
+
+        let mut acl_ptr: *mut ACL = core::ptr::null_mut();
+        let err = unsafe { SetEntriesInAclW(Some(&[ea]), None, &mut acl_ptr) };
+        if err != ERROR_SUCCESS || acl_ptr.is_null() {
+            return Err(format!("SetEntriesInAclW failed: {err:?}"));
+        }
+        Ok(Self { acl_ptr })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CurrentUserAcl {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        if !self.acl_ptr.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.acl_ptr as *mut core::ffi::c_void)));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restrict_handle_to_current_user(raw_handle: *mut core::ffi::c_void) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+    use windows::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let acl = CurrentUserAcl::build()?;
+    let err = unsafe {
+        SetSecurityInfo(
+            HANDLE(raw_handle),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(acl.acl_ptr),
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(format!("SetSecurityInfo failed: {err:?}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_core::PCWSTR;
+
+    let acl = CurrentUserAcl::build()?;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
     let err = unsafe {
@@ -450,7 +533,7 @@ pub fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
             None,
-            Some(acl_ptr),
+            Some(acl.acl_ptr),
             None,
         )
     };
@@ -461,8 +544,31 @@ pub fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+struct LocalBlobGuard {
+    ptr: *mut u8,
+    len: usize,
+    zero_on_drop: bool,
+}
+
+#[cfg(windows)]
+impl Drop for LocalBlobGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        if !self.ptr.is_null() {
+            unsafe {
+                if self.zero_on_drop {
+                    for i in 0..self.len {
+                        core::ptr::write_volatile(self.ptr.add(i), 0);
+                    }
+                }
+                let _ = LocalFree(Some(HLOCAL(self.ptr as *mut core::ffi::c_void)));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -484,16 +590,21 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
             &mut output,
         )
         .map_err(|e| format!("CryptProtectData: {e}"))?;
+        let _guard = LocalBlobGuard {
+            ptr: output.pbData,
+            len: output.cbData as usize,
+            zero_on_drop: false,
+        };
+        if output.pbData.is_null() {
+            return Err("CryptProtectData returned null buffer".into());
+        }
         let slice = core::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let out = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
-        Ok(out)
+        Ok(slice.to_vec())
     }
 }
 
 #[cfg(windows)]
 fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -514,10 +625,16 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
             &mut output,
         )
         .map_err(|e| format!("CryptUnprotectData: {e}"))?;
+        let _guard = LocalBlobGuard {
+            ptr: output.pbData,
+            len: output.cbData as usize,
+            zero_on_drop: true,
+        };
+        if output.pbData.is_null() {
+            return Err("CryptUnprotectData returned null buffer".into());
+        }
         let slice = core::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let out = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
-        Ok(out)
+        Ok(slice.to_vec())
     }
 }
 

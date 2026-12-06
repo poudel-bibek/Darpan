@@ -12,18 +12,22 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
     use windows::Win32::System::RemoteDesktop::{
         WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
     };
-    use windows::Win32::UI::Accessibility::{
-        SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
-    };
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
         NOTIFYICONDATAW,
@@ -60,20 +64,41 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
     static TRAY_HUB_PTR: AtomicUsize = AtomicUsize::new(0);
     static SHARING_PAUSED: AtomicBool = AtomicBool::new(false);
 
+    struct TrayState {
+        hub: Arc<HostHub>,
+        live_hwnd: Arc<Mutex<Option<usize>>>,
+        hook: HWINEVENTHOOK,
+        nid: NOTIFYICONDATAW,
+    }
+
     fn to_wide(s: &str) -> Vec<u16> {
         let mut v: Vec<u16> = OsStr::new(s).encode_wide().collect();
         v.push(0);
         v
     }
 
-    fn copy_text_to_clipboard(text: &str) {
-        use windows::Win32::Foundation::{GlobalFree, HANDLE};
-        use windows::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-        };
-        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-        use windows::Win32::System::Ole::CF_UNICODETEXT;
+    unsafe fn set_u32_clipboard_format(name: PCWSTR, value: u32) -> bool {
+        let fmt = RegisterClipboardFormatW(name);
+        if fmt == 0 {
+            return false;
+        }
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+            let dst = GlobalLock(hmem) as *mut u32;
+            if !dst.is_null() {
+                *dst = value;
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_ok() {
+                    return true;
+                }
+                let _ = GlobalFree(Some(hmem));
+            } else {
+                let _ = GlobalFree(Some(hmem));
+            }
+        }
+        false
+    }
 
+    fn write_clipboard(text: &str, secret: bool) {
         let utf16 = to_wide(text);
         unsafe {
             if OpenClipboard(None).is_err() {
@@ -87,6 +112,23 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                     let _ = GlobalUnlock(hmem);
                     if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_err() {
                         let _ = GlobalFree(Some(hmem));
+                    } else if secret {
+                        // Prevent ClipboardHub broadcast to remote viewers AND exclude from
+                        // Windows Clipboard History (Win+V) and Cloud Clipboard (#129 P1 #1).
+                        // Fail closed by clearing the clipboard if the privacy markers cannot be set.
+                        let ok_exclude = set_u32_clipboard_format(
+                            w!("ExcludeClipboardContentFromMonitorProcessing"),
+                            1,
+                        );
+                        let ok_hist =
+                            set_u32_clipboard_format(w!("CanIncludeInClipboardHistory"), 0);
+                        let _ = set_u32_clipboard_format(
+                            w!("CanUploadClipboardContentToCloudClipboard"),
+                            0,
+                        );
+                        if !(ok_exclude && ok_hist) {
+                            let _ = EmptyClipboard();
+                        }
                     }
                 } else {
                     let _ = GlobalFree(Some(hmem));
@@ -127,7 +169,6 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             return;
         }
         let hub = &*ptr;
-        // Probe whether interactive input desktop is accessible (fails on WinSta0\Winlogon / UAC).
         match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001)) {
             Ok(desk) => {
                 let _ = CloseDesktop(desk);
@@ -199,18 +240,18 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostHub;
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
         match msg {
             WM_TRAY_ICON => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
-                if (ev == WM_RBUTTONUP || ev == WM_LBUTTONUP) && !ptr.is_null() {
-                    show_menu(hwnd, &*ptr);
+                if (ev == WM_RBUTTONUP || ev == WM_LBUTTONUP) && !state_ptr.is_null() {
+                    show_menu(hwnd, &(*state_ptr).hub);
                 }
                 LRESULT(0)
             }
             WM_WTSSESSION_CHANGE => {
-                if !ptr.is_null() {
-                    let hub = &*ptr;
+                if !state_ptr.is_null() {
+                    let hub = &(*state_ptr).hub;
                     match wparam.0 {
                         WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => hub.set_desktop_locked(true),
                         WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_SESSION_DESKTOP_READY => {
@@ -222,24 +263,26 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 LRESULT(0)
             }
             WM_COMMAND => {
-                if !ptr.is_null() {
-                    let hub = &*ptr;
+                if !state_ptr.is_null() {
+                    let hub = &(*state_ptr).hub;
                     match wparam.0 & 0xFFFF {
                         ID_COPY_ADDR => {
                             let addr = hub
                                 .serve_url()
                                 .unwrap_or_else(|| format!("http://127.0.0.1:{}", hub.listening_port()));
-                            copy_text_to_clipboard(&addr);
+                            write_clipboard(&addr, false);
                         }
                         ID_COPY_PW => {
-                            if let Some(pw) = hub.auth.lock().unwrap().visible_password().map(str::to_string) {
-                                copy_text_to_clipboard(&pw);
+                            if let Some(pw) =
+                                hub.auth.lock().unwrap().visible_password().map(str::to_string)
+                            {
+                                write_clipboard(&pw, true);
                             }
                         }
                         ID_GEN_PW => {
                             if let Ok(pw) = hub.auth.lock().unwrap().generate() {
                                 hub.kick(None, "password changed");
-                                copy_text_to_clipboard(&pw);
+                                write_clipboard(&pw, true);
                                 hub.notify_ctl();
                             }
                         }
@@ -280,6 +323,18 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // Clean up tray icon, WTS notification, and WinEventHook while HWND is still valid.
+                if !state_ptr.is_null() {
+                    let st = &*state_ptr;
+                    *st.live_hwnd.lock().unwrap() = None;
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &st.nid);
+                    if !st.hook.is_invalid() {
+                        let _ = UnhookWinEvent(st.hook);
+                    }
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                    TRAY_HUB_PTR.store(0, Ordering::Release);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -315,11 +370,6 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             return;
         };
 
-        let hub_ptr = Arc::into_raw(Arc::clone(&hub));
-        TRAY_HUB_PTR.store(hub_ptr as usize, Ordering::Release);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, hub_ptr as isize);
-
-        // Register lock-screen / console disconnect notifications + UAC desktop switch hook.
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let hook = SetWinEventHook(
             EVENT_SYSTEM_DESKTOPSWITCH,
@@ -331,7 +381,6 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             WINEVENT_OUTOFCONTEXT,
         );
 
-        // Add Shell_NotifyIconW tray icon.
         let mut tip = [0u16; 128];
         for (i, u) in "Darpan Host".encode_utf16().enumerate().take(127) {
             tip[i] = u;
@@ -349,33 +398,41 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         };
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-        // Forward async shutdown signal to WM_CLOSE so GetMessageW exits cleanly.
-        let hwnd_raw = hwnd.0 as usize;
+        let live_hwnd = Arc::new(Mutex::new(Some(hwnd.0 as usize)));
+        let state = Box::new(TrayState {
+            hub: Arc::clone(&hub),
+            live_hwnd: Arc::clone(&live_hwnd),
+            hook,
+            nid,
+        });
+        TRAY_HUB_PTR.store(Arc::as_ptr(&state.hub) as usize, Ordering::Release);
+        let state_ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+
+        // Forward async shutdown signal to WM_CLOSE only while HWND is still alive.
         let mut shut_rx = hub.subscribe_shutdown();
+        let live_clone = Arc::clone(&live_hwnd);
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
             if let Ok(rt) = rt {
                 let _ = rt.block_on(shut_rx.recv());
-                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let guard = live_clone.lock().unwrap();
+                if let Some(raw) = *guard {
+                    let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
             }
         });
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        if !hook.is_invalid() {
-            let _ = UnhookWinEvent(hook);
-        }
-        let _ = WTSUnRegisterSessionNotification(hwnd);
-        TRAY_HUB_PTR.store(0, Ordering::Release);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        drop(Arc::from_raw(hub_ptr));
+        // Safety: WM_DESTROY cleared GWLP_USERDATA & TRAY_HUB_PTR before PostQuitMessage.
+        drop(Box::from_raw(state_ptr));
     }
 }
 

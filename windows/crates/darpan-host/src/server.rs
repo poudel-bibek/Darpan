@@ -132,7 +132,8 @@ fn is_allowed_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Validates browser `Origin` header (`linux/darpan/web.py:204-211`). Native clients send none.
+/// Validates browser `Origin` header against `Host` (`darpan-net` preserves `Host`).
+/// Native clients send no `Origin`.
 pub fn origin_allowed(headers: &HashMap<String, String>) -> bool {
     let Some(origin) = headers.get("origin") else {
         return true;
@@ -147,14 +148,9 @@ pub fn origin_allowed(headers: &HashMap<String, String>) -> bool {
         Some(p) => format!("{}:{p}", host.to_ascii_lowercase()),
         None => host.to_ascii_lowercase(),
     };
-    for key in ["host", "x-forwarded-host"] {
-        if let Some(h) = headers.get(key) {
-            if h.trim().to_ascii_lowercase() == netloc {
-                return true;
-            }
-        }
-    }
-    false
+    headers
+        .get("host")
+        .is_some_and(|h| h.trim().to_ascii_lowercase() == netloc)
 }
 
 /// Binds the protocol HTTP/WebSocket server on `bind_addr` (e.g. `127.0.0.1:47470` or `:0`).
@@ -439,13 +435,20 @@ async fn upgrade_websocket(
     }
 
     let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(darpan_core::protocol::MAX_BINARY_MESSAGE);
-    cfg.max_frame_size = Some(darpan_core::protocol::MAX_BINARY_MESSAGE);
+    if path == "/audio" {
+        // Clients only send a tiny {"t":"auth","token":"..."} frame on /audio.
+        cfg.max_message_size = Some(4096);
+        cfg.max_frame_size = Some(4096);
+    } else {
+        // Inbound client->host messages are <= 2 MiB (1 MiB clip / 256 KiB FILE_CHUNK).
+        cfg.max_message_size = Some(darpan_core::protocol::MAX_TEXT_MESSAGE);
+        cfg.max_frame_size = Some(darpan_core::protocol::MAX_TEXT_MESSAGE);
+    }
 
     let prefixed = PrefixedStream::new(stream, prefix);
     let ws = WebSocketStream::from_raw_socket(prefixed, Role::Server, Some(cfg)).await;
     if path == "/audio" {
-        hub.handle_audio_ws(ws).await;
+        hub.handle_audio_ws(ws, peer_ip, headers).await;
     } else {
         hub.handle_ws(ws, peer_ip, headers).await;
     }

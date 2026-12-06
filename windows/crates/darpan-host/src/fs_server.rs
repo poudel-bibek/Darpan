@@ -27,9 +27,12 @@ pub const IO_CHUNK: usize = 256 * 1024;
 pub const IO_STALL: Duration = Duration::from_secs(60);
 
 const RESERVED_WIN_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+    "LPT7", "LPT8", "LPT9",
 ];
+
+const MAX_RENAME_ATTEMPTS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsHttpError {
@@ -43,22 +46,30 @@ impl FsHttpError {
     }
 }
 
-/// Validates a single path segment against Windows/POSIX traversal, ADS (`:`), control chars,
-/// trailing dot/space, and reserved DOS device names (`CON`, `NUL`, `COM1`, ...).
+/// Validates a single path segment against Windows/POSIX traversal, ADS (`:`), illegal Win32
+/// chars, control chars, trailing dot/space, and reserved DOS device names (`CON`, `CON .txt`,
+/// `CONIN$`, `NUL`, `COM1`, ...).
 pub fn validate_segment(seg: &str) -> Result<(), FsHttpError> {
     if seg.is_empty() || seg == "." || seg == ".." {
         return Err(FsHttpError::new(400, "invalid"));
     }
-    if seg.contains('\\') || seg.contains('/') || seg.contains(':') || seg.contains('\0') {
-        return Err(FsHttpError::new(400, "invalid"));
-    }
-    if seg.chars().any(|c| (c as u32) < 0x20 || c == '\x7F') {
+    if seg.chars().any(|c| {
+        matches!(c, '\\' | '/' | ':' | '\0' | '<' | '>' | '"' | '|' | '?' | '*')
+            || (c as u32) < 0x20
+            || c == '\x7F'
+    }) {
         return Err(FsHttpError::new(400, "invalid"));
     }
     if seg.ends_with('.') || seg.ends_with(' ') {
         return Err(FsHttpError::new(400, "invalid"));
     }
-    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+    // Windows strips trailing spaces from the stem before `.` when matching DOS device names.
+    let stem = seg
+        .split('.')
+        .next()
+        .unwrap_or(seg)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     if RESERVED_WIN_NAMES.contains(&stem.as_str()) {
         return Err(FsHttpError::new(400, "invalid"));
     }
@@ -313,6 +324,8 @@ struct FsState {
     tokens: HashMap<String, String>,
     /// session id -> Bearer token.
     session_tokens: HashMap<String, String>,
+    /// session id -> cancellation watch sender signaled on `forget(sid)` to abort active transfers.
+    session_cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
     /// Single-use ticket -> metadata.
     tickets: HashMap<String, Ticket>,
     /// Concurrent active `/fs/` request count per session.
@@ -345,8 +358,10 @@ impl FsService {
             tok.clone()
         } else {
             let tok = B64URL.encode(random_bytes::<32>());
+            let (cancel_tx, _) = tokio::sync::watch::channel(false);
             st.tokens.insert(tok.clone(), sid.to_string());
             st.session_tokens.insert(sid.to_string(), tok.clone());
+            st.session_cancels.insert(sid.to_string(), cancel_tx);
             tok
         };
         drop(st);
@@ -359,17 +374,23 @@ impl FsService {
         })
     }
 
-    /// Invalidates all tokens and download tickets belonging to `sid`.
+    /// Invalidates all tokens and download tickets belonging to `sid` and aborts active transfers.
     pub fn forget(&self, sid: &str) {
         let mut st = self.state.lock().unwrap();
         if let Some(tok) = st.session_tokens.remove(sid) {
             st.tokens.remove(&tok);
         }
+        if let Some(cancel_tx) = st.session_cancels.remove(sid) {
+            let _ = cancel_tx.send(true);
+        }
         st.tickets.retain(|_, v| v.sid != sid);
         st.active.remove(sid);
     }
 
-    fn verify_bearer(&self, auth_header: Option<&str>) -> Result<String, FsHttpError> {
+    fn verify_bearer(
+        &self,
+        auth_header: Option<&str>,
+    ) -> Result<(String, tokio::sync::watch::Receiver<bool>), FsHttpError> {
         let raw = auth_header.ok_or(FsHttpError::new(401, "token"))?;
         let (scheme, tok) = raw
             .split_once(' ')
@@ -378,13 +399,23 @@ impl FsService {
             return Err(FsHttpError::new(401, "token"));
         }
         let st = self.state.lock().unwrap();
-        st.tokens
+        let sid = st
+            .tokens
             .get(tok.trim())
             .cloned()
-            .ok_or(FsHttpError::new(401, "token"))
+            .ok_or(FsHttpError::new(401, "token"))?;
+        let cancel_rx = st
+            .session_cancels
+            .get(&sid)
+            .map(|tx| tx.subscribe())
+            .ok_or(FsHttpError::new(401, "token"))?;
+        Ok((sid, cancel_rx))
     }
 
-    fn take_ticket(&self, ticket_id: &str) -> Result<(String, String), FsHttpError> {
+    fn take_ticket(
+        &self,
+        ticket_id: &str,
+    ) -> Result<(String, String, tokio::sync::watch::Receiver<bool>), FsHttpError> {
         let mut st = self.state.lock().unwrap();
         let now = now_s();
         let Some(t) = st.tickets.remove(ticket_id) else {
@@ -393,7 +424,12 @@ impl FsService {
         if t.expiry < now || !st.session_tokens.contains_key(&t.sid) {
             return Err(FsHttpError::new(401, "token"));
         }
-        Ok((t.sid, t.posix_path))
+        let cancel_rx = st
+            .session_cancels
+            .get(&t.sid)
+            .map(|tx| tx.subscribe())
+            .ok_or(FsHttpError::new(401, "token"))?;
+        Ok((t.sid, t.posix_path, cancel_rx))
     }
 
     fn issue_ticket(&self, sid: &str, posix_path: String) -> Result<String, FsHttpError> {
@@ -487,17 +523,18 @@ impl FsService {
             }
             let q = parse_query(query)?;
             let attach = method == "GET" && path == "/fs/file" && q.contains_key("ticket");
-            let (sid, req_path) = if attach {
+            let (sid, req_path, mut cancel_rx) = if attach {
                 let ticket = q.get("ticket").map(String::as_str).unwrap_or("");
                 self.take_ticket(ticket)?
             } else {
-                let sid = self.verify_bearer(headers.get("authorization").map(String::as_str))?;
+                let (sid, rx) =
+                    self.verify_bearer(headers.get("authorization").map(String::as_str))?;
                 let p = q
                     .get("path")
                     .cloned()
                     .ok_or(FsHttpError::new(400, "invalid"))?;
                 let canon = canonical_posix(&p)?;
-                (sid, canon)
+                (sid, canon, rx)
             };
 
             if method != "PUT" && body_len > 0 {
@@ -541,15 +578,28 @@ impl FsService {
                         return Err(FsHttpError::new(400, "invalid"));
                     }
                     let final_posix = self
-                        .handle_put(stream, &req_path, mode, body_len as u64)
+                        .handle_put(stream, &req_path, mode, body_len as u64, &mut cancel_rx)
                         .await?;
                     consumed = true;
                     write_json(stream, 201, &serde_json::json!({ "path": final_posix }), keep, &[])
                         .await;
                 }
                 ("GET" | "HEAD", "/fs/file") => {
-                    self.handle_get(stream, &req_path, method == "HEAD", headers, attach, keep)
+                    let completed = self
+                        .handle_get(
+                            stream,
+                            &req_path,
+                            method == "HEAD",
+                            headers,
+                            attach,
+                            keep,
+                            &mut cancel_rx,
+                        )
                         .await?;
+                    if !completed {
+                        // Headers already sent; close connection so HTTP/1.1 keep-alive never desyncs.
+                        keep = false;
+                    }
                 }
                 ("POST", "/fs/mkdir") => {
                     let (os_path, canon) = self.backend.resolve(&req_path)?;
@@ -606,10 +656,14 @@ impl FsService {
         headers: &HashMap<String, String>,
         attach: bool,
         keep: bool,
-    ) -> Result<(), FsHttpError>
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<bool, FsHttpError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if *cancel_rx.borrow() {
+            return Err(FsHttpError::new(401, "token"));
+        }
         let (os_path, canon) = self.backend.resolve(posix_path)?;
         let meta = tokio::task::spawn_blocking({
             let p = os_path.clone();
@@ -648,7 +702,7 @@ impl FsService {
                             &[&cr],
                         )
                         .await;
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }
@@ -674,15 +728,23 @@ impl FsService {
             fields.push(content_disposition(base));
         }
         let head = format_head(status, &fields, keep);
-        let _ = stream.write_all(&head).await;
+        if !matches!(
+            tokio::time::timeout(IO_STALL, stream.write_all(&head)).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(false);
+        }
         if head_only || content_len == 0 {
-            return Ok(());
+            return Ok(true);
         }
 
         let mut remaining = content_len;
         let mut offset = start;
         let file = Arc::new(Mutex::new(meta.file));
         while remaining > 0 {
+            if *cancel_rx.borrow() {
+                return Ok(false);
+            }
             let to_read = remaining.min(IO_CHUNK as u64) as usize;
             let f_clone = Arc::clone(&file);
             let read_res = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
@@ -695,21 +757,24 @@ impl FsService {
             })
             .await;
             let Ok(Ok(chunk)) = read_res else {
-                break;
+                return Ok(false);
             };
             if chunk.is_empty() {
-                break;
+                // File shrank mid-transfer: abort and force connection close (no HTTP/1.1 desync).
+                return Ok(false);
             }
-            if tokio::time::timeout(IO_STALL, stream.write_all(&chunk))
-                .await
-                .is_err()
-            {
-                break;
+            let write_ok = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => false,
+                res = tokio::time::timeout(IO_STALL, stream.write_all(&chunk)) => matches!(res, Ok(Ok(()))),
+            };
+            if !write_ok {
+                return Ok(false);
             }
             offset += chunk.len() as u64;
             remaining -= chunk.len() as u64;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn handle_put<S>(
@@ -718,10 +783,14 @@ impl FsService {
         posix_path: &str,
         mode: &str,
         total_bytes: u64,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<String, FsHttpError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if *cancel_rx.borrow() {
+            return Err(FsHttpError::new(401, "token"));
+        }
         let (os_path, canon) = self.backend.resolve(posix_path)?;
         // Must have a filename (cannot PUT directly onto `/C`).
         let Some((drive, segs)) = parse_posix_win_path(&canon)? else {
@@ -747,12 +816,19 @@ impl FsService {
         let mut left = total_bytes;
         let write_result: Result<(), FsHttpError> = async {
             while left > 0 {
+                if *cancel_rx.borrow() {
+                    return Err(FsHttpError::new(401, "token"));
+                }
                 let want = left.min(IO_CHUNK as u64) as usize;
                 let mut buf = vec![0u8; want];
                 let mut filled = 0usize;
                 while filled < want {
-                    let n = tokio::time::timeout(IO_STALL, stream.read(&mut buf[filled..]))
-                        .await
+                    let read_out = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => return Err(FsHttpError::new(401, "token")),
+                        r = tokio::time::timeout(IO_STALL, stream.read(&mut buf[filled..])) => r,
+                    };
+                    let n = read_out
                         .map_err(|_| FsHttpError::new(408, "timeout"))?
                         .map_err(|_| FsHttpError::new(400, "invalid"))?;
                     if n == 0 {
@@ -771,6 +847,9 @@ impl FsService {
                 .await
                 .map_err(|_| FsHttpError::new(500, "failed"))??;
                 left -= want as u64;
+            }
+            if *cancel_rx.borrow() {
+                return Err(FsHttpError::new(401, "token"));
             }
             Ok(())
         }
@@ -923,19 +1002,30 @@ fn place_upload(tmp: &Path, target: &Path, mode: &str) -> Result<String, FsHttpE
 
     let (base, ext) = split_ext(orig_name);
     let mut cand_name = orig_name.to_string();
-    let mut n = 0usize;
-    loop {
+    for n in 0..=MAX_RENAME_ATTEMPTS {
         let cand_path = parent.join(&cand_name);
-        if !cand_path.exists() {
+        if fs::symlink_metadata(&cand_path).is_err() {
             match fs::hard_link(tmp, &cand_path) {
                 Ok(()) => {
                     let _ = fs::remove_file(tmp);
                     return Ok(cand_name);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => {
-                    if !cand_path.exists() && fs::rename(tmp, &cand_path).is_ok() {
-                        return Ok(cand_name);
+                Err(e) => {
+                    // Fallback to rename ONLY when hard links are unsupported (e.g. FAT/ExFAT).
+                    let unsupported = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                    );
+                    if !unsupported {
+                        return Err(map_io_err(e));
+                    }
+                    if fs::symlink_metadata(&cand_path).is_err() {
+                        match fs::rename(tmp, &cand_path) {
+                            Ok(()) => return Ok(cand_name),
+                            Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e2) => return Err(map_io_err(e2)),
+                        }
                     }
                 }
             }
@@ -943,9 +1033,9 @@ fn place_upload(tmp: &Path, target: &Path, mode: &str) -> Result<String, FsHttpE
         if mode == "fail" {
             return Err(FsHttpError::new(409, "exists"));
         }
-        n += 1;
-        cand_name = format!("{base} ({n}){ext}");
+        cand_name = format!("{base} ({}){ext}", n + 1);
     }
+    Err(FsHttpError::new(409, "exists"))
 }
 
 fn entry_from_path(name: String, path: &Path) -> FsEntry {
@@ -1270,7 +1360,11 @@ pub fn sanitize_fput_name(raw: &str) -> String {
         .next()
         .unwrap_or("file")
         .chars()
-        .filter(|c| (*c as u32) >= 0x20 && *c != '\x7F' && *c != ':' && *c != '/' && *c != '\\')
+        .filter(|c| {
+            (*c as u32) >= 0x20
+                && *c != '\x7F'
+                && !matches!(*c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
         .collect::<String>();
     let mut name = base.trim().trim_end_matches(['.', ' ']).to_string();
     while name.len() > 200 {
@@ -1464,6 +1558,121 @@ mod tests {
             let _ = t.await;
             assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 401"));
         });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_dos_device_names_with_spaces_and_win32_illegal_chars() {
+        for bad in [
+            "CON .txt",
+            "NUL .dat",
+            "PRN   .log",
+            "COM1 .txt",
+            "LPT9 .bin",
+            "CONIN$",
+            "CONOUT$",
+            "CLOCK$",
+            "bad<name>.txt",
+            "bad>name.txt",
+            "bad|pipe.txt",
+            "bad?q.txt",
+            "bad*star.txt",
+            "bad\"quote.txt",
+        ] {
+            assert!(validate_segment(bad).is_err(), "expected rejection for {bad:?}");
+        }
+        assert_eq!(sanitize_fput_name("CON .txt"), "file");
+        assert_eq!(sanitize_fput_name("CONIN$"), "file");
+        assert_eq!(sanitize_fput_name("a<b>c|d?.txt"), "abcd.txt");
+    }
+
+    #[tokio::test]
+    async fn forget_cancels_active_upload_and_broken_pipe_forces_keep_false() {
+        let root = std::env::temp_dir().join(format!(
+            "darpan-fs-cancel-test-{}",
+            crate::hex_encode(&random_bytes::<6>())
+        ));
+        let home = root.join("Work").join("tester");
+        fs::create_dir_all(&home).unwrap();
+        let big = home.join("big.bin");
+        fs::write(&big, vec![0x42u8; 512 * 1024]).unwrap();
+
+        let mut drives = HashMap::new();
+        drives.insert('C', root.clone());
+        let backend = FsBackend::VirtualDrives {
+            drives,
+            home: "/C/Work/tester".into(),
+            inbox: "/C/Work/tester".into(),
+        };
+        let svc = Arc::new(FsService::new(backend));
+        let hello = svc.hello("sid-cancel");
+        let token = hello["token"].as_str().unwrap().to_string();
+
+        // 1) Broken pipe during GET must return keep = false (no HTTP/1.1 framing desync).
+        let (mut client, mut server) = tokio::io::duplex(2048);
+        let mut gh = HashMap::new();
+        gh.insert("authorization".into(), format!("Bearer {token}"));
+        gh.insert("connection".into(), "keep-alive".into());
+        let svc_c = Arc::clone(&svc);
+        let t = tokio::spawn(async move {
+            svc_c
+                .handle_http(
+                    &mut server,
+                    "GET",
+                    "/fs/file",
+                    "path=%2FC%2FWork%2Ftester%2Fbig.bin",
+                    &gh,
+                    true,
+                )
+                .await
+        });
+        // Read only a small prefix and immediately drop the client to trigger BrokenPipe.
+        let mut head = [0u8; 256];
+        let _ = client.read(&mut head).await;
+        drop(client);
+        let keep = tokio::time::timeout(Duration::from_secs(3), t)
+            .await
+            .expect("handle_get should finish promptly on broken pipe")
+            .unwrap();
+        assert!(!keep, "broken pipe mid-GET must set keep=false");
+
+        // 2) Active PUT upload is cancelled and its .part temp file removed on FsService::forget(sid).
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let mut ph = HashMap::new();
+        ph.insert("authorization".into(), format!("Bearer {token}"));
+        ph.insert("content-length".into(), "1048576".into());
+        ph.insert("connection".into(), "close".into());
+        let svc_c = Arc::clone(&svc);
+        let t = tokio::spawn(async move {
+            svc_c
+                .handle_http(
+                    &mut server,
+                    "PUT",
+                    "/fs/file",
+                    "path=%2FC%2FWork%2Ftester%2Fcancelled.bin&exists=overwrite",
+                    &ph,
+                    true,
+                )
+                .await
+        });
+        // Write only a partial chunk, then revoke session via forget("sid-cancel").
+        client.write_all(&vec![0x11u8; 4096]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        svc.forget("sid-cancel");
+        let keep_put = tokio::time::timeout(Duration::from_secs(3), t)
+            .await
+            .expect("PUT should abort promptly on forget()")
+            .unwrap();
+        assert!(!keep_put);
+        drop(client);
+        assert!(!home.join("cancelled.bin").exists());
+        let leftover_parts: Vec<_> = fs::read_dir(&home)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty(), "leftover .part files: {leftover_parts:?}");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -5,7 +5,7 @@
 
 #[cfg(windows)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use darpan_core::protocol::MAX_CLIPBOARD_BYTES;
@@ -18,26 +18,32 @@ pub struct ClipboardEvent {
     pub origin_sid: Option<String>,
 }
 
+struct ClipboardRuntime {
+    active_sessions: usize,
+    #[cfg(windows)]
+    listener_stop: Option<WindowsClipboardGuard>,
+}
+
 /// Coordinates host OS clipboard watching (0 Hz idle when 0 viewers connected) and broadcast.
 pub struct ClipboardHub {
-    active_sessions: AtomicUsize,
+    runtime: Mutex<ClipboardRuntime>,
     tx: broadcast::Sender<ClipboardEvent>,
     last_text: Mutex<String>,
     own_seq: Arc<AtomicU32>,
-    #[cfg(windows)]
-    listener_stop: Mutex<Option<WindowsClipboardGuard>>,
 }
 
 impl ClipboardHub {
     pub fn new() -> Arc<Self> {
         let (tx, _) = broadcast::channel(16);
         Arc::new(Self {
-            active_sessions: AtomicUsize::new(0),
+            runtime: Mutex::new(ClipboardRuntime {
+                active_sessions: 0,
+                #[cfg(windows)]
+                listener_stop: None,
+            }),
             tx,
             last_text: Mutex::new(String::new()),
             own_seq: Arc::new(AtomicU32::new(0)),
-            #[cfg(windows)]
-            listener_stop: Mutex::new(None),
         })
     }
 
@@ -56,29 +62,34 @@ impl ClipboardHub {
         self.last_text.lock().unwrap().clone()
     }
 
-    /// Increments active viewer count and starts the OS clipboard listener on 0 -> 1.
+    /// Increments active viewer count and starts the OS clipboard listener atomically on 0 -> 1.
     pub fn retain(self: &Arc<Self>) {
-        let prev = self.active_sessions.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
-            #[cfg(windows)]
-            {
-                let mut guard = self.listener_stop.lock().unwrap();
-                if guard.is_none() {
-                    *guard = start_windows_clipboard_listener(Arc::clone(self));
-                }
-            }
+        let mut rt = self.runtime.lock().unwrap();
+        rt.active_sessions = rt.active_sessions.saturating_add(1);
+        #[cfg(windows)]
+        if rt.active_sessions > 0 && rt.listener_stop.is_none() {
+            rt.listener_stop = start_windows_clipboard_listener(Arc::clone(self));
         }
     }
 
-    /// Decrements active viewer count and stops the OS clipboard listener on 1 -> 0 (0 Hz idle).
+    /// Decrements active viewer count and stops the OS clipboard listener atomically on 1 -> 0.
     pub fn release(&self) {
-        let prev = self.active_sessions.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            #[cfg(windows)]
-            {
-                let mut guard = self.listener_stop.lock().unwrap();
-                *guard = None;
+        #[cfg(windows)]
+        let stop_guard = {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.active_sessions = rt.active_sessions.saturating_sub(1);
+            if rt.active_sessions == 0 {
+                rt.listener_stop.take()
+            } else {
+                None
             }
+        };
+        #[cfg(windows)]
+        drop(stop_guard);
+        #[cfg(not(windows))]
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.active_sessions = rt.active_sessions.saturating_sub(1);
         }
     }
 
@@ -228,6 +239,7 @@ fn start_windows_clipboard_listener(hub: Arc<ClipboardHub>) -> Option<WindowsCli
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = RemoveClipboardFormatListener(hwnd);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -277,7 +289,7 @@ fn start_windows_clipboard_listener(hub: Arc<ClipboardHub>) -> Option<WindowsCli
             let _ = ready_tx.send(hwnd.0 as usize);
 
             let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -285,8 +297,6 @@ fn start_windows_clipboard_listener(hub: Arc<ClipboardHub>) -> Option<WindowsCli
             }
 
             unsafe {
-                let _ = RemoveClipboardFormatListener(hwnd);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Arc::from_raw(hub_ptr));
             }
         })

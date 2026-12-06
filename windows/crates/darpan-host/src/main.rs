@@ -3,11 +3,14 @@
 //! `--password <pw>`, `--synthetic`, `--set-password`, `--self-test`, `--allow-missing-mf`,
 //! `--doctor`, `--version`.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use darpan_host::auth::AuthStore;
 use darpan_host::control::{spawn_tailnet_supervisor, start_control_server};
@@ -83,6 +86,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--help" | "-h" => {
                 print_help();
+                let _ = io::stdout().flush();
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -115,6 +119,26 @@ fn print_help() {
 }
 
 #[cfg(windows)]
+fn attach_parent_console_if_needed() {
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    // In release `windows_subsystem = "windows"` builds, only attach to a parent console when
+    // stdout is not already redirected (preserving pipes/files used by CI and scripts).
+    unsafe {
+        let has_stdout = GetStdHandle(STD_OUTPUT_HANDLE)
+            .ok()
+            .is_some_and(|h| !h.is_invalid() && !h.0.is_null());
+        if !has_stdout {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_needed() {}
+
+#[cfg(windows)]
 fn enable_dpi_awareness() {
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -143,46 +167,75 @@ fn run_set_password(dir: &PathBuf) -> Result<(), String> {
         store.set_password(trimmed, true)?;
         println!("Saved host password.");
     }
+    let _ = io::stdout().flush();
     Ok(())
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_cli = raw_args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--self-test"
+                | "--doctor"
+                | "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+                | "--headless"
+                | "--set-password"
+        )
+    });
+    if is_cli {
+        attach_parent_console_if_needed();
+    }
+
     enable_dpi_awareness();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
+            attach_parent_console_if_needed();
             eprintln!("error: {e}");
+            let _ = io::stderr().flush();
             return ExitCode::from(2);
         }
     };
 
     if args.version {
         println!("darpan-host {HOST_VERSION}");
+        let _ = io::stdout().flush();
         return ExitCode::SUCCESS;
     }
     if args.doctor {
         run_doctor();
+        let _ = io::stdout().flush();
         return ExitCode::SUCCESS;
     }
     if args.self_test {
-        return match run_self_test(args.allow_missing_mf) {
+        let code = match run_self_test(args.allow_missing_mf) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("self-test failed: {e}");
                 ExitCode::FAILURE
             }
         };
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        return code;
     }
 
     let dir = args.data_dir.unwrap_or_else(data_dir);
     if args.set_password {
-        return match run_set_password(&dir) {
+        let code = match run_set_password(&dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::FAILURE
             }
         };
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        return code;
     }
 
     let auth_store = if let Some(ref pw) = args.password {
@@ -233,17 +286,19 @@ fn main() -> ExitCode {
             Some(dir.join("host-ctl.json"))
         };
         let ctl_handle = start_control_server(Arc::clone(&hub), ctl_file).await?;
-        if !args.no_tailnet {
-            spawn_tailnet_supervisor(Arc::clone(&hub), bound_addr.port());
-        }
+        let tailnet_handle = if !args.no_tailnet {
+            Some(spawn_tailnet_supervisor(Arc::clone(&hub), bound_addr.port()))
+        } else {
+            None
+        };
         let hub_srv = Arc::clone(&hub);
-        tokio::spawn(async move {
+        let server_handle = tokio::spawn(async move {
             serve_protocol(listener, hub_srv).await;
         });
-        Ok::<_, io::Error>((bound_addr, ctl_handle))
+        Ok::<_, io::Error>((bound_addr, ctl_handle, tailnet_handle, server_handle))
     });
 
-    let (bound_addr, _ctl_handle) = match startup {
+    let (bound_addr, _ctl_handle, tailnet_handle, server_handle) = match startup {
         Ok(v) => v,
         Err(e) => {
             eprintln!("failed to start darpan-host: {e}");
@@ -257,6 +312,7 @@ fn main() -> ExitCode {
             "{{\"listening\":\"http://{bound_addr}\",\"ctl\":\"http://{}\"}}",
             _ctl_handle.addr
         );
+        let _ = io::stdout().flush();
         let hub_sig = Arc::clone(&hub);
         rt.block_on(async move {
             let mut shut = hub_sig.subscribe_shutdown();
@@ -269,7 +325,22 @@ fn main() -> ExitCode {
         });
     } else {
         run_tray_loop(Arc::clone(&hub));
+        // Ensure shutdown is broadcast even if tray exited via WM_ENDSESSION/WM_QUIT directly.
+        hub.request_shutdown("tray exiting");
     }
+
+    // Wait cleanly for tailnet `/serve/stop` + child exit, protocol server loop exit,
+    // and active session teardown (4004 close + input release + temp upload cleanup).
+    rt.block_on(async {
+        if let Some(th) = tailnet_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(3), th).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while hub.session_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
 
     ExitCode::SUCCESS
 }

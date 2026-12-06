@@ -263,7 +263,7 @@ pub fn normalize_virtual_desktop(
 /// Converts protocol wheel deltas (`PROTOCOL.md` §5: `dy > 0` scrolls down, `dx > 0` scrolls right,
 /// 120 = one notch) into Win32 `(hwheel_data, vwheel_data)` where vertical sign is inverted.
 pub fn win32_wheel_deltas(dx: i32, dy: i32) -> (i32, i32) {
-    (dx.clamp(-4800, 4800), (-dy).clamp(-4800, 4800))
+    (dx.clamp(-4800, 4800), dy.saturating_neg().clamp(-4800, 4800))
 }
 
 /// Per-session held key & button tracker so `rel` and disconnect never leave stuck modifiers.

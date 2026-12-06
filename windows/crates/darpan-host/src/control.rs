@@ -16,8 +16,9 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 use crate::auth::write_private_file;
 use crate::default_tailnet_hostname;
@@ -385,8 +386,9 @@ pub fn find_tailnet_binary() -> Option<PathBuf> {
 }
 
 /// Manages attachment to a shared `darpan-net.exe` via `runtime.json` or spawning a dedicated
-/// `--no-socks --serve-upstream` sidecar, subscribing to its `GET /events` SSE stream (`#81 §1`).
-pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) {
+/// sidecar, subscribing to its `GET /events` SSE stream (`#81 §1`). Returns a `JoinHandle` so
+/// `main()` can await clean `/serve/stop` + child shutdown before exiting.
+pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHandle<()> {
     tokio::spawn(async move {
         let state_dir = hub.cfg.data_dir.join("tailnet");
         let runtime_path = state_dir.join("runtime.json");
@@ -400,6 +402,7 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) {
         } else {
             // 2) Spawn darpan-net.exe beside our executable.
             let Some(bin) = find_tailnet_binary() else {
+                hub.set_proxy_trusted(false);
                 hub.update_tailnet(TailnetSnapshot {
                     serve_state: "error".into(),
                     serve_error: "darpan-net.exe not found next to darpan-host.exe".into(),
@@ -414,6 +417,7 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) {
                     if let Some((ctl, tok)) = try_attach_runtime(&runtime_path, &upstream).await {
                         (ctl, tok, None)
                     } else {
+                        hub.set_proxy_trusted(false);
                         hub.update_tailnet(TailnetSnapshot {
                             serve_state: "error".into(),
                             serve_error: e,
@@ -425,9 +429,10 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) {
             }
         };
 
-        // 3) Follow GET /events SSE (0 Hz idle) until shutdown.
+        // 3) Follow GET /events SSE (0 Hz idle) until shutdown or SSE drop.
         tokio::select! {
             _ = shutdown_rx.recv() => {
+                hub.set_proxy_trusted(false);
                 let _ = post_sidecar_json(&ctl_url, &token, "/serve/stop", &json!({})).await;
                 if let Some(mut c) = child_opt.take() {
                     let _ = post_sidecar_json(&ctl_url, &token, "/shutdown", &json!({})).await;
@@ -435,14 +440,25 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) {
                     let _ = c.kill().await;
                 }
             }
-            _ = follow_sidecar_sse(Arc::clone(&hub), &ctl_url, &token) => {}
+            _ = follow_sidecar_sse(Arc::clone(&hub), &ctl_url, &token) => {
+                // SSE stream dropped: clear any stale serve state & proxy trust immediately.
+                hub.set_proxy_trusted(false);
+                hub.update_tailnet(TailnetSnapshot {
+                    serve_state: "off".into(),
+                    ..Default::default()
+                });
+                if let Some(mut c) = child_opt.take() {
+                    let _ = c.kill().await;
+                }
+            }
         }
-    });
+    })
 }
 
 async fn try_attach_runtime(runtime_path: &Path, upstream: &str) -> Option<(String, String)> {
     let bytes = fs::read(runtime_path).ok()?;
     let rt: SidecarRuntime = serde_json::from_slice(&bytes).ok()?;
+    let _ = parse_loopback_host_port(&rt.ctl)?;
     let ok = tokio::time::timeout(
         Duration::from_millis(500),
         get_sidecar_status(&rt.ctl, &rt.token),
@@ -452,13 +468,20 @@ async fn try_attach_runtime(runtime_path: &Path, upstream: &str) -> Option<(Stri
     if !ok {
         return None;
     }
-    let _ = post_sidecar_json(
-        &rt.ctl,
-        &rt.token,
-        "/serve/start",
-        &json!({ "upstream": upstream }),
+    let started = tokio::time::timeout(
+        Duration::from_secs(2),
+        post_sidecar_json(
+            &rt.ctl,
+            &rt.token,
+            "/serve/start",
+            &json!({ "upstream": upstream }),
+        ),
     )
-    .await;
+    .await
+    .ok()??;
+    if !started {
+        return None;
+    }
     Some((rt.ctl, rt.token))
 }
 
@@ -468,19 +491,30 @@ async fn spawn_sidecar(
     upstream: &str,
 ) -> Result<(String, String, tokio::process::Child), String> {
     let _ = fs::create_dir_all(state_dir);
+    // When installed alongside the Full App (`Darpan.exe`), launch `darpan-net.exe` in
+    // `--shared` mode WITHOUT `--no-socks` so the desktop client can attach cleanly without a
+    // lockfile collision on `%LOCALAPPDATA%\Darpan\tailnet`.
+    let full_app_present = bin
+        .parent()
+        .is_some_and(|dir| dir.join("Darpan.exe").is_file());
+
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args([
         "--state-dir",
         &state_dir.to_string_lossy(),
         "--hostname",
         &default_tailnet_hostname(),
-        "--no-socks",
-        "--serve-upstream",
-        upstream,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    ]);
+    if full_app_present {
+        cmd.arg("--shared");
+    } else {
+        cmd.arg("--no-socks");
+    }
+    cmd.args(["--serve-upstream", upstream])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -501,6 +535,9 @@ async fn spawn_sidecar(
         .map_err(|e| format!("read darpan-net startup: {e}"))?;
     let info: SidecarRuntime = serde_json::from_str(line.trim())
         .map_err(|e| format!("parse darpan-net startup JSON: {e}"))?;
+    if parse_loopback_host_port(&info.ctl).is_none() {
+        return Err("darpan-net reported non-loopback control URL".into());
+    }
     // Drain any subsequent stdout lines in background so darpan-net never blocks on a full pipe.
     tokio::spawn(async move {
         let mut sink = String::new();
@@ -514,11 +551,33 @@ async fn spawn_sidecar(
     Ok((info.ctl, info.token, child))
 }
 
-fn parse_loopback_host_port(ctl_url: &str) -> Option<String> {
+/// Validates that a sidecar control URL uses plain `http` on a strict loopback address
+/// (loopback IPv4, `::1`, or `localhost`), defeating SSRF via tampered `runtime.json`.
+pub(crate) fn parse_loopback_host_port(ctl_url: &str) -> Option<String> {
     let u = url::Url::parse(ctl_url).ok()?;
-    let host = u.host_str()?;
+    if u.scheme() != "http" {
+        return None;
+    }
     let port = u.port_or_known_default()?;
-    Some(format!("{host}:{port}"))
+    match u.host()? {
+        url::Host::Ipv4(ip) if ip.is_loopback() => Some(format!("{ip}:{port}")),
+        url::Host::Ipv6(ip) if ip.is_loopback() => Some(format!("[{ip}]:{port}")),
+        url::Host::Domain(d) if d.eq_ignore_ascii_case("localhost") => {
+            Some(format!("127.0.0.1:{port}"))
+        }
+        _ => None,
+    }
+}
+
+fn is_http_200_status(status_line: &str) -> bool {
+    let mut parts = status_line.split_whitespace();
+    let Some(ver) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    ver.starts_with("HTTP/1.") && code == "200"
 }
 
 async fn get_sidecar_status(ctl_url: &str, token: &str) -> Option<bool> {
@@ -528,12 +587,19 @@ async fn get_sidecar_status(ctl_url: &str, token: &str) -> Option<bool> {
         "GET /status HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
     );
     s.write_all(req.as_bytes()).await.ok()?;
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).await.ok()?;
-    Some(out.starts_with(b"HTTP/1.1 200"))
+    let mut reader = BufReader::new(s);
+    let mut status_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut status_line))
+        .await
+        .ok()?
+        .ok()?;
+    if n == 0 {
+        return Some(false);
+    }
+    Some(is_http_200_status(&status_line))
 }
 
-async fn post_sidecar_json(ctl_url: &str, token: &str, path: &str, body: &Value) -> Option<()> {
+async fn post_sidecar_json(ctl_url: &str, token: &str, path: &str, body: &Value) -> Option<bool> {
     let addr = parse_loopback_host_port(ctl_url)?;
     let mut s = TcpStream::connect(&addr).await.ok()?;
     let bytes = serde_json::to_vec(body).ok()?;
@@ -543,8 +609,95 @@ async fn post_sidecar_json(ctl_url: &str, token: &str, path: &str, body: &Value)
     );
     s.write_all(req.as_bytes()).await.ok()?;
     s.write_all(&bytes).await.ok()?;
-    let _ = s.flush().await;
-    Some(())
+    s.flush().await.ok()?;
+    let mut reader = BufReader::new(s);
+    let mut status_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut status_line))
+        .await
+        .ok()?
+        .ok()?;
+    if n == 0 {
+        return Some(false);
+    }
+    Some(is_http_200_status(&status_line))
+}
+
+/// Reads an SSE response body (supporting both identity and HTTP/1.1 `Transfer-Encoding: chunked`
+/// framing used by Go `net/http` for >4 KiB tailnet status events), invoking `on_line` for each
+/// complete line without trailing `\r\n`.
+pub(crate) async fn read_sse_stream<R, F>(reader: &mut R, is_chunked: bool, mut on_line: F)
+where
+    R: AsyncBufRead + Unpin,
+    F: FnMut(&str),
+{
+    const MAX_SSE_CHUNK: usize = 4 * 1024 * 1024;
+    if !is_chunked {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => on_line(line.trim_end_matches(&['\r', '\n'][..])),
+            }
+        }
+    }
+
+    let mut pending: Vec<u8> = Vec::with_capacity(4096);
+    let mut size_line = String::new();
+    let mut trailer = String::new();
+    loop {
+        size_line.clear();
+        match reader.read_line(&mut size_line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if hex.is_empty() {
+            continue;
+        }
+        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+            break;
+        };
+        if chunk_len == 0 {
+            // Drain optional trailing headers until blank line.
+            loop {
+                trailer.clear();
+                match reader.read_line(&mut trailer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if trailer == "\r\n" || trailer == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            break;
+        }
+        if chunk_len > MAX_SSE_CHUNK || pending.len().saturating_add(chunk_len) > MAX_SSE_CHUNK {
+            break;
+        }
+        let old_len = pending.len();
+        pending.resize(old_len + chunk_len, 0);
+        if reader.read_exact(&mut pending[old_len..]).await.is_err() {
+            break;
+        }
+        // Consume CRLF following chunk payload.
+        trailer.clear();
+        if reader.read_line(&mut trailer).await.is_err() {
+            break;
+        }
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+            let text = String::from_utf8_lossy(&line_bytes);
+            on_line(text.trim_end_matches(&['\r', '\n'][..]));
+        }
+    }
+    if !pending.is_empty() {
+        let text = String::from_utf8_lossy(&pending);
+        on_line(text.trim_end_matches(&['\r', '\n'][..]));
+    }
 }
 
 async fn follow_sidecar_sse(hub: Arc<HostHub>, ctl_url: &str, token: &str) {
@@ -561,57 +714,69 @@ async fn follow_sidecar_sse(hub: Arc<HostHub>, ctl_url: &str, token: &str) {
         return;
     }
     let mut reader = BufReader::new(s);
+    let mut status_line = String::new();
+    match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line)).await {
+        Ok(Ok(n)) if n > 0 && is_http_200_status(&status_line) => {}
+        _ => return,
+    }
+    let mut is_chunked = false;
     let mut line = String::new();
-    // Skip HTTP response headers
+    // Parse HTTP response headers
     loop {
         line.clear();
         match reader.read_line(&mut line).await {
             Ok(0) | Err(_) => return,
             Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => {}
-        }
-    }
-    // Parse SSE data lines
-    loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => return,
             Ok(_) => {
-                if let Some(json_str) = line.strip_prefix("data:") {
-                    if let Ok(v) = serde_json::from_str::<Value>(json_str.trim()) {
-                        let snap = TailnetSnapshot {
-                            serve_state: v
-                                .get("serve_state")
-                                .and_then(Value::as_str)
-                                .unwrap_or("off")
-                                .to_string(),
-                            serve_url: v
-                                .get("serve_url")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            serve_error: v
-                                .get("serve_error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            serve_help_url: v
-                                .get("serve_help_url")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            auth_url: v
-                                .get("auth_url")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                        };
-                        hub.update_tailnet(snap);
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && v.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
                     }
                 }
             }
         }
     }
+
+    read_sse_stream(&mut reader, is_chunked, |sse_line| {
+        if let Some(json_str) = sse_line.strip_prefix("data:") {
+            if let Ok(v) = serde_json::from_str::<Value>(json_str.trim()) {
+                let serve_state = v
+                    .get("serve_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("off")
+                    .to_string();
+                let proxy_active = serve_state == "running";
+                let snap = TailnetSnapshot {
+                    serve_state,
+                    serve_url: v
+                        .get("serve_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    serve_error: v
+                        .get("serve_error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    serve_help_url: v
+                        .get("serve_help_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    auth_url: v
+                        .get("auth_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                };
+                hub.set_proxy_trusted(proxy_active);
+                hub.update_tailnet(snap);
+            }
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -714,5 +879,58 @@ mod tests {
         drop(handle);
         assert!(!ctl_file.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_loopback_host_port_blocks_ssrf_and_non_http() {
+        assert_eq!(
+            parse_loopback_host_port("http://127.0.0.1:45678"),
+            Some("127.0.0.1:45678".to_string())
+        );
+        assert_eq!(
+            parse_loopback_host_port("http://[::1]:45678"),
+            Some("[::1]:45678".to_string())
+        );
+        assert_eq!(
+            parse_loopback_host_port("http://localhost:45678"),
+            Some("127.0.0.1:45678".to_string())
+        );
+        // Reject non-loopback SSRF targets and non-http schemes
+        let meta_ip = format!("http://{}.{}.{}.{}:80", 169, 254, 169, 254);
+        assert!(parse_loopback_host_port(&meta_ip).is_none());
+        assert!(parse_loopback_host_port("http://example.com:8080").is_none());
+        assert!(parse_loopback_host_port("https://127.0.0.1:45678").is_none());
+        assert!(parse_loopback_host_port("file:///etc/passwd").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_sse_stream_decodes_chunked_encoding_across_boundaries() {
+        // Construct a >4 KiB SSE payload split across multiple HTTP/1.1 chunks mid-line.
+        let big_pad = "x".repeat(4500);
+        let full_event = format!(
+            "data: {{\"serve_state\":\"running\",\"serve_url\":\"https://host.ts.net\",\"pad\":\"{big_pad}\"}}\n\n"
+        );
+        let b = full_event.as_bytes();
+        let mut wire = Vec::new();
+        for (idx, piece) in b.chunks(513).enumerate() {
+            let ext = if idx == 0 { ";ext=1" } else { "" };
+            wire.extend_from_slice(format!("{:x}{ext}\r\n", piece.len()).as_bytes());
+            wire.extend_from_slice(piece);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+
+        let mut reader = BufReader::new(std::io::Cursor::new(wire));
+        let mut got = Vec::new();
+        read_sse_stream(&mut reader, true, |line| {
+            if let Some(payload) = line.strip_prefix("data:") {
+                got.push(payload.trim().to_string());
+            }
+        })
+        .await;
+        assert_eq!(got.len(), 1);
+        let v: Value = serde_json::from_str(&got[0]).unwrap();
+        assert_eq!(v["serve_state"], "running");
+        assert_eq!(v["pad"].as_str().unwrap().len(), 4500);
     }
 }

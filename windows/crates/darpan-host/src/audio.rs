@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(windows))]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -188,6 +191,8 @@ struct WorkerControl {
     stop: Arc<AtomicBool>,
     #[cfg(windows)]
     stop_evt: Option<Arc<WinEventHandle>>,
+    #[cfg(not(windows))]
+    stop_cv: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[cfg(windows)]
@@ -195,10 +200,10 @@ struct WinEventHandle(usize);
 
 #[cfg(windows)]
 impl WinEventHandle {
-    fn create() -> Option<Arc<Self>> {
+    fn create(manual_reset: bool) -> Option<Arc<Self>> {
         use windows::Win32::System::Threading::CreateEventW;
         use windows_core::PCWSTR;
-        let h = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        let h = unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }.ok()?;
         Some(Arc::new(Self(h.0 as usize)))
     }
 
@@ -226,12 +231,43 @@ impl Drop for WinEventHandle {
     }
 }
 
+#[cfg(windows)]
+struct ComGuard(bool);
+
+#[cfg(windows)]
+impl ComGuard {
+    fn init_mta() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Com::CoUninitialize;
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 impl WorkerControl {
     fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
         #[cfg(windows)]
         if let Some(ref e) = self.stop_evt {
             e.signal();
+        }
+        #[cfg(not(windows))]
+        {
+            let (lock, cv) = &*self.stop_cv;
+            let mut stopped = lock.lock().unwrap();
+            *stopped = true;
+            cv.notify_all();
         }
     }
 }
@@ -247,6 +283,9 @@ struct AudioHubState {
 pub struct AudioHub {
     synthetic: bool,
     pre_skip: u32,
+    /// Serializes worker teardown/startup so two WASAPI threads never overlap.
+    /// Lock order is strictly `worker_join` -> `state` (and `state` is always dropped before `join()`).
+    worker_join: Mutex<Option<JoinHandle<()>>>,
     state: Mutex<AudioHubState>,
 }
 
@@ -256,6 +295,7 @@ impl AudioHub {
         Arc::new(Self {
             synthetic,
             pre_skip,
+            worker_join: Mutex::new(None),
             state: Mutex::new(AudioHubState {
                 tokens: HashMap::new(),
                 subscribers: HashMap::new(),
@@ -298,65 +338,113 @@ impl AudioHub {
         self: &Arc<Self>,
         token: &str,
     ) -> Option<(u64, String, mpsc::Receiver<Vec<u8>>)> {
-        let mut st = self.state.lock().unwrap();
-        let now = now_s();
-        let tok = st.tokens.remove(token)?;
-        if tok.expiry < now {
-            return None;
-        }
-        // Bounded channel (~32 KiB max buffered: 64 packets × ~200-500 B).
-        let (tx, rx) = mpsc::channel(64);
-        let id = st.next_sub_id;
-        st.next_sub_id += 1;
-        let was_empty = st.subscribers.is_empty();
-        st.subscribers.insert(
-            id,
-            AudioSubscriber {
-                sid: tok.sid.clone(),
-                tx,
-                needs_first: true,
-            },
-        );
-        if was_empty && st.worker.is_none() {
-            let stop = Arc::new(AtomicBool::new(false));
-            #[cfg(windows)]
-            let stop_evt = WinEventHandle::create();
-            let ctrl = WorkerControl {
-                stop: Arc::clone(&stop),
+        let mut wj = self.worker_join.lock().unwrap();
+        let (id, sid, rx, need_spawn) = {
+            let mut st = self.state.lock().unwrap();
+            let now = now_s();
+            let tok = st.tokens.remove(token)?;
+            if tok.expiry < now {
+                return None;
+            }
+            // Bounded channel (~32 KiB max buffered: 64 packets × ~200-500 B).
+            let (tx, rx) = mpsc::channel(64);
+            let id = st.next_sub_id;
+            st.next_sub_id += 1;
+            st.subscribers.insert(
+                id,
+                AudioSubscriber {
+                    sid: tok.sid.clone(),
+                    tx,
+                    needs_first: true,
+                },
+            );
+            let need_spawn = st.worker.is_none();
+            (id, tok.sid, rx, need_spawn)
+        };
+
+        if need_spawn {
+            // Join any previously retiring worker before spawning a fresh WASAPI thread.
+            if let Some(prev) = wj.take() {
+                if prev.thread().id() != std::thread::current().id() {
+                    let _ = prev.join();
+                }
+            }
+            let mut st = self.state.lock().unwrap();
+            if !st.subscribers.is_empty() && st.worker.is_none() {
+                let stop = Arc::new(AtomicBool::new(false));
                 #[cfg(windows)]
-                stop_evt: stop_evt.clone(),
-            };
-            st.worker = Some(ctrl);
-            let hub = Arc::clone(self);
-            let _ = std::thread::Builder::new()
-                .name("darpan-audio".into())
-                .spawn(move || {
+                let stop_evt = WinEventHandle::create(true);
+                #[cfg(not(windows))]
+                let stop_cv = Arc::new((Mutex::new(false), Condvar::new()));
+                let ctrl = WorkerControl {
+                    stop: Arc::clone(&stop),
                     #[cfg(windows)]
-                    run_audio_capture_loop(hub, stop, stop_evt);
+                    stop_evt: stop_evt.clone(),
                     #[cfg(not(windows))]
-                    run_audio_capture_loop(hub, stop);
-                });
+                    stop_cv: Arc::clone(&stop_cv),
+                };
+                let hub = Arc::clone(self);
+                let spawn_res = std::thread::Builder::new()
+                    .name("darpan-audio".into())
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        run_audio_capture_loop(hub, stop, stop_evt);
+                        #[cfg(not(windows))]
+                        run_audio_capture_loop(hub, stop, stop_cv);
+                    });
+                match spawn_res {
+                    Ok(handle) => {
+                        st.worker = Some(ctrl);
+                        *wj = Some(handle);
+                    }
+                    Err(_) => {
+                        st.worker = None;
+                    }
+                }
+            }
         }
-        Some((id, tok.sid, rx))
+        Some((id, sid, rx))
     }
 
     pub fn unsubscribe(&self, sub_id: u64) {
-        let mut st = self.state.lock().unwrap();
-        st.subscribers.remove(&sub_id);
-        if st.subscribers.is_empty() {
-            if let Some(w) = st.worker.take() {
-                w.signal_stop();
+        let mut wj = self.worker_join.lock().unwrap();
+        let stop_ctrl = {
+            let mut st = self.state.lock().unwrap();
+            st.subscribers.remove(&sub_id);
+            if st.subscribers.is_empty() {
+                st.worker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = stop_ctrl {
+            w.signal_stop();
+            if let Some(handle) = wj.take() {
+                if handle.thread().id() != std::thread::current().id() {
+                    let _ = handle.join();
+                }
             }
         }
     }
 
     pub fn forget_session(&self, sid: &str) {
-        let mut st = self.state.lock().unwrap();
-        st.tokens.retain(|_, v| v.sid != sid);
-        st.subscribers.retain(|_, sub| sub.sid != sid);
-        if st.subscribers.is_empty() {
-            if let Some(w) = st.worker.take() {
-                w.signal_stop();
+        let mut wj = self.worker_join.lock().unwrap();
+        let stop_ctrl = {
+            let mut st = self.state.lock().unwrap();
+            st.tokens.retain(|_, v| v.sid != sid);
+            st.subscribers.retain(|_, sub| sub.sid != sid);
+            if st.subscribers.is_empty() {
+                st.worker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = stop_ctrl {
+            w.signal_stop();
+            if let Some(handle) = wj.take() {
+                if handle.thread().id() != std::thread::current().id() {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -391,6 +479,23 @@ impl AudioHub {
     }
 }
 
+impl Drop for AudioHub {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(w) = st.worker.take() {
+                w.signal_stop();
+            }
+        }
+        if let Ok(mut wj) = self.worker_join.lock() {
+            if let Some(handle) = wj.take() {
+                if handle.thread().id() != std::thread::current().id() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn run_audio_capture_loop(
     hub: Arc<AudioHub>,
@@ -410,10 +515,16 @@ fn run_audio_capture_loop(
 }
 
 #[cfg(not(windows))]
-fn run_audio_capture_loop(hub: Arc<AudioHub>, stop: Arc<AtomicBool>) {
+fn run_audio_capture_loop(
+    hub: Arc<AudioHub>,
+    stop: Arc<AtomicBool>,
+    stop_cv: Arc<(Mutex<bool>, Condvar)>,
+) {
     let _ = hub.synthetic;
-    while !stop.load(Ordering::Acquire) {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    let (lock, cv) = &*stop_cv;
+    let mut stopped = lock.lock().unwrap();
+    while !*stopped && !stop.load(Ordering::Acquire) {
+        stopped = cv.wait(stopped).unwrap();
     }
 }
 
@@ -424,30 +535,178 @@ pub fn probe_wasapi_loopback() -> String {
         use windows::Win32::Media::Audio::{
             eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
         };
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+        // `_com` is declared first so every COM interface drops strictly BEFORE `CoUninitialize()`.
+        let _com = ComGuard::init_mta();
+        let res = unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .and_then(|en| en.GetDefaultAudioEndpoint(eRender, eConsole))
         };
-        unsafe {
-            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let res = CoCreateInstance::<_, IMMDeviceEnumerator>(
-                &MMDeviceEnumerator,
-                None,
-                CLSCTX_ALL,
-            )
-            .and_then(|en| en.GetDefaultAudioEndpoint(eRender, eConsole));
-            let msg = match res {
-                Ok(_) => "WASAPI default render endpoint available (loopback ready)".to_string(),
-                Err(e) => format!("no WASAPI default render endpoint ({e})"),
-            };
-            if com_ok {
-                CoUninitialize();
-            }
-            msg
+        match res {
+            Ok(_) => "WASAPI default render endpoint available (loopback ready)".to_string(),
+            Err(e) => format!("no WASAPI default render endpoint ({e})"),
         }
     }
     #[cfg(not(windows))]
     {
         "non-Windows platform (WASAPI inactive)".to_string()
+    }
+}
+
+/// Sample layout decoded by the fallback (non-AUTOCONVERTPCM) WASAPI mix path.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PcmSampleFormat {
+    F32,
+    I16,
+    I24Packed,
+    I32,
+}
+
+#[cfg(any(windows, test))]
+impl PcmSampleFormat {
+    pub(crate) fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::F32 | Self::I32 => 4,
+            Self::I24Packed => 3,
+            Self::I16 => 2,
+        }
+    }
+}
+
+/// Accumulates sub-10 ms silent frame counts with exact rational arithmetic so
+/// short silent bursts advance `OpusHostEncoder::slot` without drift or truncation loss.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct SilentSlotTracker {
+    accum_num: u64,
+}
+
+#[cfg(any(windows, test))]
+impl SilentSlotTracker {
+    pub(crate) fn reset(&mut self) {
+        self.accum_num = 0;
+    }
+
+    pub(crate) fn add_silent_frames(&mut self, num_frames: u32, src_rate: u32) -> u32 {
+        let rate = src_rate.max(1) as u64;
+        let denom = rate * OPUS_FRAME_SAMPLES as u64;
+        self.accum_num = self
+            .accum_num
+            .saturating_add((num_frames as u64).saturating_mul(OPUS_SAMPLE_RATE as u64));
+        let slots = (self.accum_num / denom) as u32;
+        self.accum_num %= denom;
+        slots
+    }
+}
+
+/// Linear fallback resampler carrying continuous fractional phase and previous stereo
+/// sample across WASAPI buffers so non-48 kHz devices don't click or drift at chunk edges.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct FallbackResampler {
+    phase: f64,
+    prev: [f32; 2],
+    has_prev: bool,
+}
+
+#[cfg(any(windows, test))]
+impl FallbackResampler {
+    pub(crate) fn reset(&mut self) {
+        self.phase = 0.0;
+        self.prev = [0.0, 0.0];
+        self.has_prev = false;
+    }
+
+    pub(crate) fn push_pcm_bytes(
+        &mut self,
+        bytes: &[u8],
+        frames: usize,
+        channels: usize,
+        src_rate: u32,
+        fmt: PcmSampleFormat,
+        out: &mut Vec<f32>,
+    ) {
+        let bps = fmt.bytes_per_sample();
+        let frame_bytes = channels.saturating_mul(bps);
+        if frames == 0 || channels == 0 || frame_bytes == 0 {
+            return;
+        }
+        let avail_frames = frames.min(bytes.len() / frame_bytes);
+        if avail_frames == 0 {
+            return;
+        }
+        let mut stereo = Vec::with_capacity(avail_frames * 2);
+        for f in 0..avail_frames {
+            let base = f * frame_bytes;
+            let l = read_pcm_sample(&bytes[base..base + bps], fmt);
+            let r = if channels >= 2 {
+                read_pcm_sample(&bytes[base + bps..base + 2 * bps], fmt)
+            } else {
+                l
+            };
+            stereo.push(l);
+            stereo.push(r);
+        }
+        self.push_stereo(&stereo, src_rate, out);
+    }
+
+    pub(crate) fn push_stereo(&mut self, stereo: &[f32], src_rate: u32, out: &mut Vec<f32>) {
+        let frames = stereo.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        if src_rate == OPUS_SAMPLE_RATE {
+            out.extend_from_slice(&stereo[..frames * 2]);
+            self.prev = [stereo[(frames - 1) * 2], stereo[(frames - 1) * 2 + 1]];
+            self.has_prev = true;
+            self.phase = 0.0;
+            return;
+        }
+        if !self.has_prev {
+            self.prev = [stereo[0], stereo[1]];
+            self.has_prev = true;
+            self.phase = 0.0;
+        }
+        let step = (src_rate.max(8000) as f64) / (OPUS_SAMPLE_RATE as f64);
+        let limit = (frames - 1) as f64;
+        while self.phase < limit {
+            let idx = self.phase.floor() as isize;
+            let frac = (self.phase - idx as f64) as f32;
+            let s0 = if idx < 0 {
+                self.prev
+            } else {
+                let i = idx as usize;
+                [stereo[i * 2], stereo[i * 2 + 1]]
+            };
+            let s1 = if idx + 1 < 0 {
+                self.prev
+            } else {
+                let i = (idx + 1) as usize;
+                [stereo[i * 2], stereo[i * 2 + 1]]
+            };
+            out.push(s0[0] * (1.0 - frac) + s1[0] * frac);
+            out.push(s0[1] * (1.0 - frac) + s1[1] * frac);
+            self.phase += step;
+        }
+        self.prev = [stereo[(frames - 1) * 2], stereo[(frames - 1) * 2 + 1]];
+        self.phase -= frames as f64;
+    }
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn read_pcm_sample(b: &[u8], fmt: PcmSampleFormat) -> f32 {
+    match fmt {
+        PcmSampleFormat::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        PcmSampleFormat::I16 => i16::from_le_bytes([b[0], b[1]]) as f32 / 32_768.0,
+        PcmSampleFormat::I24Packed => {
+            let raw = ((b[0] as u32) << 8) | ((b[1] as u32) << 16) | ((b[2] as u32) << 24);
+            (raw as i32) as f32 / 2_147_483_648.0
+        }
+        PcmSampleFormat::I32 => {
+            i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0
+        }
     }
 }
 
@@ -457,32 +716,29 @@ fn run_wasapi_loopback(
     stop: Arc<AtomicBool>,
     stop_evt: Option<Arc<WinEventHandle>>,
 ) {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
         eConsole, eRender, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
         IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
         AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_S_BUFFER_EMPTY, DEVICE_STATE,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
     };
     use windows::Win32::Media::KernelStreaming::{
-        SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE,
+        KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE,
     };
     use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::System::Threading::{
-        CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
-    };
-    use windows_core::{implement, PCWSTR, Result as WinResult};
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+    use windows_core::{implement, HRESULT, PCWSTR, Result as WinResult};
+
+    const E_NOTFOUND_HR: HRESULT = HRESULT(0x8007_0490_u32 as i32);
 
     #[implement(IMMNotificationClient)]
     struct DeviceNotify {
-        evt: usize,
+        evt: Arc<WinEventHandle>,
     }
 
     impl IMMNotificationClient_Impl for DeviceNotify_Impl {
@@ -490,9 +746,7 @@ fn run_wasapi_loopback(
             Ok(())
         }
         fn OnDeviceAdded(&self, _: &PCWSTR) -> WinResult<()> {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.evt as *mut _));
-            }
+            // Do not tear down active loopback when an unrelated audio endpoint is plugged in.
             Ok(())
         }
         fn OnDeviceRemoved(&self, _: &PCWSTR) -> WinResult<()> {
@@ -505,9 +759,7 @@ fn run_wasapi_loopback(
             _: &PCWSTR,
         ) -> WinResult<()> {
             if flow == eRender && role == eConsole {
-                unsafe {
-                    let _ = SetEvent(HANDLE(self.evt as *mut _));
-                }
+                self.evt.signal();
             }
             Ok(())
         }
@@ -520,288 +772,347 @@ fn run_wasapi_loopback(
         }
     }
 
+    fn wait_retry(stop_evt: Option<&WinEventHandle>, dev_evt: &WinEventHandle, timeout_ms: u32) {
+        unsafe {
+            if let Some(se) = stop_evt {
+                let _ = WaitForMultipleObjects(&[se.raw(), dev_evt.raw()], false, timeout_ms);
+            } else {
+                let capped = if timeout_ms == INFINITE {
+                    250
+                } else {
+                    timeout_ms.min(250)
+                };
+                let _ = WaitForMultipleObjects(&[dev_evt.raw()], false, capped);
+            }
+        }
+    }
+
+    fn is_parkable_audio_error(hr: HRESULT) -> bool {
+        hr == E_NOTFOUND_HR || hr == AUDCLNT_E_SERVICE_NOT_RUNNING
+    }
+
     let Ok(mut encoder) = OpusHostEncoder::new() else {
         return;
     };
 
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let Ok(dev_evt) = CreateEventW(None, false, false, PCWSTR::null()) else {
-            if com_ok {
-                CoUninitialize();
-            }
-            return;
-        };
-        let Ok(sample_evt) = CreateEventW(None, false, false, PCWSTR::null()) else {
-            let _ = CloseHandle(dev_evt);
-            if com_ok {
-                CoUninitialize();
-            }
-            return;
-        };
+    // `_com` is declared first so every COM interface (`enumerator`, `notify`, `device`,
+    // `client`, `capture`) is guaranteed to drop BEFORE `CoUninitialize()`.
+    let _com = ComGuard::init_mta();
+    let Some(dev_evt) = WinEventHandle::create(false) else {
+        return;
+    };
+    let Some(sample_evt) = WinEventHandle::create(false) else {
+        return;
+    };
 
-        let enumerator = CoCreateInstance::<_, IMMDeviceEnumerator>(
-            &MMDeviceEnumerator,
-            None,
-            CLSCTX_ALL,
-        );
-        let Ok(enumerator) = enumerator else {
-            let _ = CloseHandle(sample_evt);
-            let _ = CloseHandle(dev_evt);
-            if com_ok {
-                CoUninitialize();
-            }
-            return;
-        };
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return;
+    };
 
-        let notify: IMMNotificationClient = DeviceNotify {
-            evt: dev_evt.0 as usize,
-        }
-        .into();
-        let _ = enumerator.RegisterEndpointNotificationCallback(&notify);
+    let notify: IMMNotificationClient = DeviceNotify {
+        evt: Arc::clone(&dev_evt),
+    }
+    .into();
+    let _ = unsafe { enumerator.RegisterEndpointNotificationCallback(&notify) };
 
-        let mut fifo: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * OPUS_CHANNELS * 4);
+    let mut fifo: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * OPUS_CHANNELS * 4);
+    let mut resampler = FallbackResampler::default();
+    let mut silent_tracker = SilentSlotTracker::default();
 
-        while !stop.load(Ordering::Acquire) {
-            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-                // Headless CI / no audio device: wait at 0 Hz (INFINITE) until stop or device arrival.
-                if let Some(ref se) = stop_evt {
-                    let _ = WaitForMultipleObjects(&[se.raw(), dev_evt], false, INFINITE);
+    while !stop.load(Ordering::Acquire) {
+        let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
+            Ok(d) => d,
+            Err(e) => {
+                // Headless CI / no audio device / audio service stopped: park at 0 Hz until stop or default device arrival.
+                let wait_ms = if is_parkable_audio_error(e.code()) {
+                    INFINITE
                 } else {
-                    let _ = WaitForMultipleObjects(&[dev_evt], false, 250);
+                    250
+                };
+                wait_retry(stop_evt.as_deref(), &dev_evt, wait_ms);
+                continue;
+            }
+        };
+        let client = match unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
+            Ok(c) => c,
+            Err(e) => {
+                let wait_ms = if is_parkable_audio_error(e.code()) {
+                    INFINITE
+                } else {
+                    250
+                };
+                wait_retry(stop_evt.as_deref(), &dev_evt, wait_ms);
+                continue;
+            }
+        };
+
+        let fmt_ext = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: 2,
+                nSamplesPerSec: OPUS_SAMPLE_RATE,
+                nAvgBytesPerSec: OPUS_SAMPLE_RATE * 2 * 4,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 32,
+            },
+            dwChannelMask: SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+            SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+        let mut src_channels: usize = 2;
+        let mut src_rate: u32 = OPUS_SAMPLE_RATE;
+        let mut src_fmt = PcmSampleFormat::F32;
+
+        let init_res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags,
+                200_000, // 20 ms
+                0,
+                &fmt_ext.Format as *const WAVEFORMATEX,
+                None,
+            )
+        };
+
+        if let Err(init_err) = init_res {
+            if is_parkable_audio_error(init_err.code()) {
+                wait_retry(stop_evt.as_deref(), &dev_evt, INFINITE);
+                continue;
+            }
+            // Fallback to native mix format without AUTOCONVERTPCM.
+            let mix_ptr = match unsafe { client.GetMixFormat() } {
+                Ok(p) if !p.is_null() => p,
+                Err(e) => {
+                    let wait_ms = if is_parkable_audio_error(e.code()) {
+                        INFINITE
+                    } else {
+                        250
+                    };
+                    wait_retry(stop_evt.as_deref(), &dev_evt, wait_ms);
+                    continue;
                 }
+                Ok(_) => {
+                    wait_retry(stop_evt.as_deref(), &dev_evt, 250);
+                    continue;
+                }
+            };
+            let (classified_fmt, ch, rate) = unsafe {
+                let mix = core::ptr::read_unaligned(mix_ptr);
+                let ch = mix.nChannels.max(1) as usize;
+                let rate = mix.nSamplesPerSec.max(8000);
+                let bits = mix.wBitsPerSample;
+                let is_ext = mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && mix.cbSize >= 22;
+                let (is_float, is_pcm) = if mix.wFormatTag == 3 {
+                    (true, false)
+                } else if mix.wFormatTag == 1 {
+                    (false, true)
+                } else if is_ext {
+                    let ext = core::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+                    let sf = ext.SubFormat;
+                    (
+                        sf == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                        sf == KSDATAFORMAT_SUBTYPE_PCM,
+                    )
+                } else {
+                    (false, false)
+                };
+                let parsed = if is_float && bits == 32 {
+                    Some(PcmSampleFormat::F32)
+                } else if is_pcm && bits == 16 {
+                    Some(PcmSampleFormat::I16)
+                } else if is_pcm && bits == 24 {
+                    Some(PcmSampleFormat::I24Packed)
+                } else if is_pcm && bits == 32 {
+                    Some(PcmSampleFormat::I32)
+                } else {
+                    None
+                };
+                (parsed, ch, rate)
+            };
+
+            let Some(parsed_fmt) = classified_fmt else {
+                unsafe {
+                    CoTaskMemFree(Some(mix_ptr as *const core::ffi::c_void));
+                }
+                wait_retry(stop_evt.as_deref(), &dev_evt, 250);
                 continue;
             };
-            let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                continue;
-            };
+            src_channels = ch;
+            src_rate = rate;
+            src_fmt = parsed_fmt;
 
-            let fmt_ext = WAVEFORMATEXTENSIBLE {
-                Format: WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
-                    nChannels: 2,
-                    nSamplesPerSec: OPUS_SAMPLE_RATE,
-                    nAvgBytesPerSec: OPUS_SAMPLE_RATE * 2 * 4,
-                    nBlockAlign: 8,
-                    wBitsPerSample: 32,
-                    cbSize: 22,
-                },
-                Samples: WAVEFORMATEXTENSIBLE_0 {
-                    wValidBitsPerSample: 32,
-                },
-                dwChannelMask: SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
-                SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-            };
-
-            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-
-            let mut src_channels: usize = 2;
-            let mut src_rate: u32 = OPUS_SAMPLE_RATE;
-            let mut src_is_float = true;
-            let mut src_bits: u16 = 32;
-
-            let init_ok = client
-                .Initialize(
+            let init2 = unsafe {
+                client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
-                    flags,
-                    200_000, // 20 ms
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    200_000,
                     0,
-                    &fmt_ext.Format as *const WAVEFORMATEX,
+                    mix_ptr,
                     None,
                 )
-                .is_ok();
-
-            if !init_ok {
-                // Fallback to native mix format without AUTOCONVERTPCM.
-                let Ok(mix_ptr) = client.GetMixFormat() else {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    continue;
-                };
-                let mix = *mix_ptr;
-                src_channels = mix.nChannels.max(1) as usize;
-                src_rate = mix.nSamplesPerSec.max(8000);
-                src_bits = mix.wBitsPerSample;
-                src_is_float = mix.wFormatTag == 3
-                    || (mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && src_bits == 32);
-                let ok2 = client
-                    .Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        200_000,
-                        0,
-                        mix_ptr,
-                        None,
-                    )
-                    .is_ok();
-                CoTaskMemFree(Some(mix_ptr as *const core::ffi::c_void));
-                if !ok2 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    continue;
-                }
-            }
-
-            if client.SetEventHandle(sample_evt).is_err() {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                continue;
-            }
-            let Ok(capture) = client.GetService::<IAudioCaptureClient>() else {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                continue;
             };
-            if client.Start().is_err() {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+            unsafe {
+                CoTaskMemFree(Some(mix_ptr as *const core::ffi::c_void));
+            }
+            if let Err(e) = init2 {
+                let wait_ms = if is_parkable_audio_error(e.code()) {
+                    INFINITE
+                } else {
+                    250
+                };
+                wait_retry(stop_evt.as_deref(), &dev_evt, wait_ms);
                 continue;
             }
+        }
 
-            fifo.clear();
-            encoder.mark_silence(0);
+        if let Err(e) = unsafe { client.SetEventHandle(sample_evt.raw()) } {
+            let wait_ms = if is_parkable_audio_error(e.code()) {
+                INFINITE
+            } else {
+                250
+            };
+            wait_retry(stop_evt.as_deref(), &dev_evt, wait_ms);
+            continue;
+        }
+        let capture = match unsafe { client.GetService::<IAudioCaptureClient>() } {
+            Ok(c) => c,
+            Err(e) => {
+                let wait_ms = if is_parkable_audio_error(e.code()) {
+                    INFINITE
+                } else {
+                    250
+                };
+                wait_retry(stop_evt.as_deref(), &dev_evt, wait_ms);
+                continue;
+            }
+        };
+        if let Err(e) = unsafe { client.Start() } {
+            let wait_ms = if is_parkable_audio_error(e.code()) {
+                INFINITE
+            } else {
+                250
+            };
+            wait_retry(stop_evt.as_deref(), &dev_evt, wait_ms);
+            continue;
+        }
 
-            while !stop.load(Ordering::Acquire) {
-                let w = if let Some(ref se) = stop_evt {
-                    let handles = [se.raw(), dev_evt, sample_evt];
+        fifo.clear();
+        resampler.reset();
+        silent_tracker.reset();
+        encoder.mark_silence(0);
+
+        'capture: while !stop.load(Ordering::Acquire) {
+            let w = unsafe {
+                if let Some(ref se) = stop_evt {
+                    let handles = [se.raw(), dev_evt.raw(), sample_evt.raw()];
                     WaitForMultipleObjects(&handles, false, INFINITE)
                 } else {
-                    let handles = [dev_evt, sample_evt];
+                    let handles = [dev_evt.raw(), sample_evt.raw()];
                     WaitForMultipleObjects(&handles, false, 100)
+                }
+            };
+            if w == WAIT_FAILED {
+                break 'capture;
+            }
+            if stop_evt.is_some() {
+                if w == WAIT_OBJECT_0 {
+                    // stop_evt signaled
+                    break 'capture;
+                }
+                if w.0 == WAIT_OBJECT_0.0 + 1 {
+                    // Default render console device changed — reopen cleanly.
+                    break 'capture;
+                }
+            } else if w == WAIT_OBJECT_0 {
+                break 'capture;
+            }
+
+            loop {
+                let pkt_len = match unsafe { capture.GetNextPacketSize() } {
+                    Ok(n) => n,
+                    Err(e) if e.code() == AUDCLNT_S_BUFFER_EMPTY => break,
+                    Err(_) => break 'capture,
                 };
-                if stop_evt.is_some() {
-                    if w == WAIT_OBJECT_0 {
-                        // stop_evt signaled
-                        break;
-                    }
-                    if w.0 == WAIT_OBJECT_0.0 + 1 {
-                        // Default device changed — reopen cleanly.
-                        break;
-                    }
-                } else if w == WAIT_OBJECT_0 {
+                if pkt_len == 0 {
                     break;
                 }
-                loop {
-                    let Ok(pkt_len) = capture.GetNextPacketSize() else {
-                        break;
-                    };
-                    if pkt_len == 0 {
-                        break;
-                    }
-                    let mut data_ptr: *mut u8 = core::ptr::null_mut();
-                    let mut num_frames: u32 = 0;
-                    let mut buf_flags: u32 = 0;
-                    if capture
-                        .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let capture_us = now_us();
-                    let is_silent = (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
-                    let is_disc =
-                        (buf_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0;
+                let mut data_ptr: *mut u8 = core::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut buf_flags: u32 = 0;
+                match unsafe {
+                    capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
+                } {
+                    Ok(()) => {}
+                    Err(e) if e.code() == AUDCLNT_S_BUFFER_EMPTY => break,
+                    Err(_) => break 'capture,
+                }
+                let capture_us = now_us();
+                let is_silent = (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+                let is_disc =
+                    (buf_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0;
 
-                    if is_silent || data_ptr.is_null() {
-                        let _ = capture.ReleaseBuffer(num_frames);
-                        fifo.clear();
-                        let skipped = ((num_frames as u64 * OPUS_SAMPLE_RATE as u64)
-                            / (src_rate as u64 * OPUS_FRAME_SAMPLES as u64))
-                            as u32;
-                        encoder.mark_silence(skipped);
-                        continue;
+                if is_silent || data_ptr.is_null() || num_frames == 0 {
+                    if unsafe { capture.ReleaseBuffer(num_frames) }.is_err() {
+                        break 'capture;
                     }
-                    if is_disc {
-                        encoder.mark_silence(0);
+                    if num_frames == 0 {
+                        break;
                     }
+                    fifo.clear();
+                    resampler.reset();
+                    let skipped = silent_tracker.add_silent_frames(num_frames, src_rate);
+                    encoder.mark_silence(skipped);
+                    continue;
+                }
 
-                    append_pcm_to_48k_stereo(
-                        data_ptr,
-                        num_frames as usize,
-                        src_channels,
-                        src_rate,
-                        src_is_float,
-                        src_bits,
-                        &mut fifo,
-                    );
-                    let _ = capture.ReleaseBuffer(num_frames);
+                silent_tracker.reset();
+                if is_disc {
+                    fifo.clear();
+                    resampler.reset();
+                    encoder.mark_silence(0);
+                }
 
-                    let frame_floats = OPUS_FRAME_SAMPLES * OPUS_CHANNELS;
-                    while fifo.len() >= frame_floats {
-                        let frame: Vec<f32> = fifo.drain(..frame_floats).collect();
-                        if let Ok(Some(pkt)) = encoder.encode_frame(&frame, capture_us) {
-                            hub.broadcast_packet(pkt);
-                        }
+                let frame_bytes = src_channels.saturating_mul(src_fmt.bytes_per_sample());
+                let byte_len = (num_frames as usize).saturating_mul(frame_bytes);
+                let raw_bytes = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, byte_len) };
+                resampler.push_pcm_bytes(
+                    raw_bytes,
+                    num_frames as usize,
+                    src_channels,
+                    src_rate,
+                    src_fmt,
+                    &mut fifo,
+                );
+                if unsafe { capture.ReleaseBuffer(num_frames) }.is_err() {
+                    break 'capture;
+                }
+
+                let frame_floats = OPUS_FRAME_SAMPLES * OPUS_CHANNELS;
+                while fifo.len() >= frame_floats {
+                    let frame: Vec<f32> = fifo.drain(..frame_floats).collect();
+                    if let Ok(Some(pkt)) = encoder.encode_frame(&frame, capture_us) {
+                        hub.broadcast_packet(pkt);
                     }
                 }
             }
-            let _ = client.Stop();
-            let _ = WaitForMultipleObjects(&[dev_evt], false, 0);
         }
-
-        let _ = enumerator.UnregisterEndpointNotificationCallback(&notify);
-        let _ = CloseHandle(sample_evt);
-        let _ = CloseHandle(dev_evt);
-        if com_ok {
-            CoUninitialize();
-        }
-    }
-}
-
-#[cfg(windows)]
-unsafe fn append_pcm_to_48k_stereo(
-    data_ptr: *const u8,
-    frames: usize,
-    channels: usize,
-    rate: u32,
-    is_float: bool,
-    bits: u16,
-    out: &mut Vec<f32>,
-) {
-    let mut stereo = Vec::with_capacity(frames * 2);
-    if is_float && bits == 32 {
-        let samples = core::slice::from_raw_parts(data_ptr as *const f32, frames * channels);
-        for f in 0..frames {
-            let l = samples[f * channels];
-            let r = if channels >= 2 {
-                samples[f * channels + 1]
-            } else {
-                l
-            };
-            stereo.push(l);
-            stereo.push(r);
-        }
-    } else if bits == 16 {
-        let samples = core::slice::from_raw_parts(data_ptr as *const i16, frames * channels);
-        for f in 0..frames {
-            let l = samples[f * channels] as f32 / 32768.0;
-            let r = if channels >= 2 {
-                samples[f * channels + 1] as f32 / 32768.0
-            } else {
-                l
-            };
-            stereo.push(l);
-            stereo.push(r);
-        }
-    } else {
-        return;
+        let _ = unsafe { client.Stop() };
+        let _ = unsafe { WaitForMultipleObjects(&[dev_evt.raw()], false, 0) };
     }
 
-    if rate == OPUS_SAMPLE_RATE || frames == 0 {
-        out.extend_from_slice(&stereo);
-        return;
-    }
-    let out_frames = ((frames as u64 * OPUS_SAMPLE_RATE as u64) / rate as u64).max(1) as usize;
-    let ratio = (frames as f64) / (out_frames as f64);
-    for i in 0..out_frames {
-        let pos = (i as f64) * ratio;
-        let idx = (pos as usize).min(frames - 1);
-        let next = (idx + 1).min(frames - 1);
-        let frac = (pos - idx as f64) as f32;
-        let l = stereo[idx * 2] * (1.0 - frac) + stereo[next * 2] * frac;
-        let r = stereo[idx * 2 + 1] * (1.0 - frac) + stereo[next * 2 + 1] * frac;
-        out.push(l);
-        out.push(r);
-    }
+    let _ = unsafe { enumerator.UnregisterEndpointNotificationCallback(&notify) };
+    // `notify` and `enumerator` drop here, strictly BEFORE `_com` calls `CoUninitialize()`.
 }
 
 #[cfg(test)]
@@ -849,5 +1160,98 @@ mod tests {
         assert_eq!(rhdr.seq, 70);
         assert!(rhdr.after_silence());
         hub.unsubscribe(sub_id);
+    }
+
+    #[test]
+    fn pcm_decode_supports_unaligned_f32_i16_i24_and_i32_formats() {
+        let mut resampler = FallbackResampler::default();
+        let mut out = Vec::new();
+
+        // 1-byte leading pad ensures every sample read is misaligned for f32/i16/i32.
+        let mut buf = vec![0xAAu8];
+        buf.extend_from_slice(&0.5f32.to_le_bytes());
+        buf.extend_from_slice(&(-0.25f32).to_le_bytes());
+        resampler.push_pcm_bytes(&buf[1..], 1, 2, OPUS_SAMPLE_RATE, PcmSampleFormat::F32, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!((out[1] + 0.25).abs() < 1e-6);
+
+        out.clear();
+        let mut buf16 = vec![0xBBu8];
+        buf16.extend_from_slice(&16384i16.to_le_bytes());
+        buf16.extend_from_slice(&(-16384i16).to_le_bytes());
+        resampler.push_pcm_bytes(&buf16[1..], 1, 2, OPUS_SAMPLE_RATE, PcmSampleFormat::I16, &mut out);
+        assert!((out[0] - 0.5).abs() < 1e-4);
+        assert!((out[1] + 0.5).abs() < 1e-4);
+
+        // 24-bit packed signed PCM: +0x400000 (+0.5) and -0x800000 (-1.0)
+        out.clear();
+        let buf24 = [0xCCu8, 0x00, 0x00, 0x40, 0x00, 0x00, 0x80];
+        resampler.push_pcm_bytes(
+            &buf24[1..],
+            1,
+            2,
+            OPUS_SAMPLE_RATE,
+            PcmSampleFormat::I24Packed,
+            &mut out,
+        );
+        assert!((out[0] - 0.5).abs() < 1e-5);
+        assert!((out[1] + 1.0).abs() < 1e-5);
+
+        // 32-bit integer PCM (also covers 24-in-32 MSB-aligned WASAPI mix buffers)
+        out.clear();
+        let mut buf32 = vec![0xDDu8];
+        buf32.extend_from_slice(&((1i32 << 30).to_le_bytes()));
+        buf32.extend_from_slice(&(i32::MIN.to_le_bytes()));
+        resampler.push_pcm_bytes(&buf32[1..], 1, 2, OPUS_SAMPLE_RATE, PcmSampleFormat::I32, &mut out);
+        assert!((out[0] - 0.5).abs() < 1e-5);
+        assert!((out[1] + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fallback_resampler_preserves_continuous_phase_across_chunks() {
+        let mut resampler = FallbackResampler::default();
+        let mut out = Vec::new();
+        // 1.0 second of 44.1 kHz linear ramp split into 100 chunks of 441 frames.
+        let total_in = 44_100usize;
+        for chunk in 0..100 {
+            let mut stereo = Vec::with_capacity(441 * 2);
+            for i in 0..441 {
+                let idx = chunk * 441 + i;
+                let v = idx as f32 / total_in as f32;
+                stereo.push(v);
+                stereo.push(-v);
+            }
+            resampler.push_stereo(&stereo, 44_100, &mut out);
+        }
+        let out_frames = out.len() / 2;
+        assert!(
+            (47_998..=48_001).contains(&out_frames),
+            "expected ~48000 resampled frames, got {out_frames}"
+        );
+        // Verify smooth monotonicity across all chunk boundaries (no click/step jumps).
+        for f in 1..out_frames {
+            let dl = out[f * 2] - out[(f - 1) * 2];
+            assert!(dl >= -1e-6 && dl < 0.001, "discontinuity at frame {f}: dl={dl}");
+        }
+        resampler.reset();
+    }
+
+    #[test]
+    fn silent_slot_tracker_accumulates_sub_10ms_bursts_without_loss() {
+        let mut t = SilentSlotTracker::default();
+        // Ten 3 ms (144-frame @ 48 kHz) silent packets = 30 ms = exactly 3 slots.
+        let mut total_slots = 0u32;
+        for _ in 0..10 {
+            total_slots += t.add_silent_frames(144, 48_000);
+        }
+        assert_eq!(total_slots, 3);
+        t.reset();
+        // 100 chunks of 441 frames @ 44.1 kHz = 1.0 s = exactly 100 slots.
+        let mut total_44k = 0u32;
+        for _ in 0..100 {
+            total_44k += t.add_silent_frames(441, 44_100);
+        }
+        assert_eq!(total_44k, 100);
     }
 }

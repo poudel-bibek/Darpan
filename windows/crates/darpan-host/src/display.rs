@@ -51,7 +51,8 @@ pub struct DisplayManager {
     state_path: PathBuf,
     monitors: Vec<MonitorDesc>,
     native_modes: std::collections::HashMap<String, (u32, u32, u32, u32)>,
-    changed_device: Option<String>,
+    /// Tracks original modes for every modified monitor so multi-monitor switches never leak.
+    changed_devices: std::collections::HashMap<String, SavedOriginalMode>,
 }
 
 impl DisplayManager {
@@ -62,14 +63,14 @@ impl DisplayManager {
             state_path,
             monitors: Vec::new(),
             native_modes: std::collections::HashMap::new(),
-            changed_device: None,
+            changed_devices: std::collections::HashMap::new(),
         };
         mgr.recover_crashed_mode();
         mgr.refresh();
         mgr
     }
 
-    /// Restores any mode left behind by an abrupt crash on a previous run.
+    /// Restores any mode(s) left behind by an abrupt crash on a previous run.
     fn recover_crashed_mode(&mut self) {
         if self.synthetic {
             return;
@@ -77,8 +78,24 @@ impl DisplayManager {
         let Ok(bytes) = fs::read(&self.state_path) else {
             return;
         };
-        if let Ok(saved) = serde_json::from_slice::<SavedOriginalMode>(&bytes) {
-            let _ = apply_windows_mode(&saved.device, saved.w, saved.h, saved.refresh_hz, saved.bpp);
+        if let Ok(list) = serde_json::from_slice::<Vec<SavedOriginalMode>>(&bytes) {
+            for saved in list {
+                let _ = apply_windows_mode(
+                    &saved.device,
+                    saved.w,
+                    saved.h,
+                    saved.refresh_hz,
+                    saved.bpp,
+                );
+            }
+        } else if let Ok(saved) = serde_json::from_slice::<SavedOriginalMode>(&bytes) {
+            let _ = apply_windows_mode(
+                &saved.device,
+                saved.w,
+                saved.h,
+                saved.refresh_hz,
+                saved.bpp,
+            );
         }
         let _ = fs::remove_file(&self.state_path);
     }
@@ -253,7 +270,7 @@ impl DisplayManager {
             "current": current,
             "native": native,
             "modes": modes,
-            "changed": self.changed_device.is_some(),
+            "changed": !self.changed_devices.is_empty(),
             "monitors": monitors_json,
             "monitor": selected_monitor,
         })
@@ -270,51 +287,60 @@ impl DisplayManager {
         if !avail.contains(&[w, h]) {
             return Err(format!("mode {w}x{h} not supported on {dev}"));
         }
+        let Some(&(nw, nh, nhz, nbpp)) = self.native_modes.get(&dev) else {
+            return Err("unknown display device".into());
+        };
+        let orig = SavedOriginalMode {
+            device: dev.clone(),
+            w: nw,
+            h: nh,
+            refresh_hz: nhz,
+            bpp: nbpp,
+        };
         if self.synthetic {
             if let Some(m) = self.monitors.iter_mut().find(|m| m.name == dev) {
                 m.w = w;
                 m.h = h;
             }
-            self.changed_device = Some(dev);
+            self.changed_devices.entry(dev).or_insert(orig);
             return Ok(true);
         }
-        let Some(&(nw, nh, nhz, nbpp)) = self.native_modes.get(&dev) else {
-            return Err("unknown display device".into());
-        };
-        if self.changed_device.is_none() {
-            let saved = SavedOriginalMode {
-                device: dev.clone(),
-                w: nw,
-                h: nh,
-                refresh_hz: nhz,
-                bpp: nbpp,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&saved) {
-                let _ = crate::auth::write_private_file(&self.state_path, &bytes);
-            }
-        }
+        // Apply BEFORE persisting screen.json so a rejected/failed switch leaves no stale file.
         apply_windows_mode(&dev, w, h, nhz, nbpp)?;
-        self.changed_device = Some(dev);
+        self.changed_devices.entry(dev).or_insert(orig);
+        let list: Vec<&SavedOriginalMode> = self.changed_devices.values().collect();
+        if let Ok(bytes) = serde_json::to_vec(&list) {
+            let _ = crate::auth::write_private_file(&self.state_path, &bytes);
+        }
         self.refresh();
         Ok(true)
     }
 
-    /// Restores the original display mode (called on `{"t":"res","native":true}`, 10 s after last
-    /// watcher leaves, or 5 min after `stop`).
+    /// Restores the original display mode for every modified monitor (called on
+    /// `{"t":"res","native":true}`, 10 s after last watcher leaves, or 5 min after `stop`).
     pub fn restore_native(&mut self) -> bool {
-        let Some(dev) = self.changed_device.take() else {
+        if self.changed_devices.is_empty() {
             return false;
-        };
-        if let Some(&(nw, nh, nhz, nbpp)) = self.native_modes.get(&dev) {
+        }
+        let changed: Vec<SavedOriginalMode> = self.changed_devices.drain().map(|(_, v)| v).collect();
+        for saved in changed {
             if self.synthetic {
-                if let Some(m) = self.monitors.iter_mut().find(|m| m.name == dev) {
-                    m.w = nw;
-                    m.h = nh;
+                if let Some(m) = self.monitors.iter_mut().find(|m| m.name == saved.device) {
+                    m.w = saved.w;
+                    m.h = saved.h;
                 }
             } else {
-                let _ = apply_windows_mode(&dev, nw, nh, nhz, nbpp);
-                self.refresh();
+                let _ = apply_windows_mode(
+                    &saved.device,
+                    saved.w,
+                    saved.h,
+                    saved.refresh_hz,
+                    saved.bpp,
+                );
             }
+        }
+        if !self.synthetic {
+            self.refresh();
         }
         let _ = fs::remove_file(&self.state_path);
         true
