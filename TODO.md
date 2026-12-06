@@ -2,58 +2,55 @@
 
 Bigger ideas that aren't scheduled yet. Want to help with one? Open an issue first.
 
-## Connect both ways
+## macOS host and native Linux viewer
 
-Today the Linux computer is the one you connect **to**. Make it work in both directions, so you
-can also use your Mac from Linux.
+Darpan 2.0 connects to Linux and Windows hosts from macOS, Windows, and any browser. Two directions
+remain to make every desktop OS work both ways:
 
-* **On the Mac:** one switch, *Allow my other computers to connect*, off by default. The first time,
-  macOS asks for Screen Recording and Accessibility. Like Linux, the Mac shows its own address and
-  password.
-* **On Linux:** the Darpan window lists your Macs. Click one to connect.
-* **No new setup:** both are already on your Tailscale network.
-* **The work:** a Mac host (ScreenCaptureKit capture, VideoToolbox H.264, input, sound) that speaks
-  [PROTOCOL.md](PROTOCOL.md), so a browser can connect to it right away; then a native Linux viewer.
+* **macOS host:** one switch, *Allow my other computers to connect*, off by default. The first time,
+  macOS asks for Screen Recording and Accessibility. ScreenCaptureKit capture, VideoToolbox H.264,
+  CoreAudio/ScreenCaptureKit sound, and input speaking [PROTOCOL.md](PROTOCOL.md) so Windows, Linux,
+  and browser clients connect right away.
+* **Native Linux viewer:** a lightweight GTK 4 / Vulkan / VA-API or NVDEC viewer so Linux desktops
+  can connect to other Linux, Windows, and Mac hosts without opening a browser.
 * **Same rules:** zero work while nobody is connected, and only your devices get in.
 
-## The Linux desktop in your Mac's shape
+## Optional Windows Session-0 service for lock screen & UAC
 
-A 16:9 Linux screen on a 16:10 Mac screen leaves bars above and below, like every remote desktop
-does. Picking a 16:10 resolution removes them but costs sharpness, and monitors often offer none
-that's big enough.
+In Darpan 2.0, `darpan-host.exe` runs per-user in the interactive desktop session with zero UAC
+required during install; lock-screen (`Win+L`) and UAC secure-desktop prompts pause capture cleanly
+until unlocked locally.
 
-* **The idea:** while you're connected, make the Linux desktop exactly the Mac window's shape at
-  full sharpness (e.g. 2304×1440 on a 2560×1440 monitor), and let the NVIDIA GPU scale that
-  custom-size desktop onto the monitor. Put it back when you disconnect, as resolutions are today.
-* **The work:** NVIDIA's MetaModes (`ViewPortIn`/`ViewPortOut`) or xrandr `--fb` with a transform,
-  tested across monitors and drivers. The physical monitor shows pillarboxes meanwhile.
-* **Same rules:** nothing changes unless you choose it, and nothing runs while nobody is connected.
+* **The work:** an optional elevated Windows service helper (`LocalSystem`) that can read the
+  `Winlogon` desktop (`OpenInputDesktop` / `SetThreadDesktop`) and inject secure-attention input so
+  unattended Windows hosts can be unlocked remotely, strictly opt-in (matching Linux's
+  *Show the login screen* boundary).
 
-## Several monitors
+## Wayland and non-NVIDIA hardware encoding on Linux
 
-With two monitors on the Linux computer, Darpan sends the whole X screen: both side by side in one
-picture, small on the Mac, and more to capture and encode than you're looking at.
+Today the Linux host requires an X11 session, and hardware H.264 encoding uses NVIDIA NVENC (non-NVIDIA
+systems fall back to software x264).
 
-* **Pick one:** the display panel lists the Linux computer's monitors, and only the one you choose
-  is captured, encoded and sent. The primary monitor by default; *All* shows them side by side as
-  today.
-* **Stays efficient:** changes on a monitor you aren't shown cost nothing, and switching restarts
-  the stream, not the session.
-* **The work:** list the monitors with xrandr, capture only the chosen one's rectangle (on the CUDA
-  and the Vulkan paths), shift pointer input by its position, and apply resolution changes to it.
-  The monitor list and the choice need a PROTOCOL.md change agreed with the Mac side.
+* **Non-NVIDIA Vulkan Video:** extend `linux/native/vkenc.c` beyond NVIDIA to Mesa's Vulkan Video
+  H.264 encoders on AMD and Intel GPUs, verified on real hardware.
+* **Wayland capture:** add PipeWire + DMA-BUF screen capture and portal/libei input so Linux hosts
+  don't need *Ubuntu on Xorg*, while keeping damage-driven zero-idle capture.
 
-## Thin lines at 125–175 %
+## HEVC (H.265) and 10-bit 4:4:4
 
-At these sizes the Linux desktop is drawn bigger and shrunk for the stream. The shrink weighs pixels
-unevenly, so a thin line, such as the text caret, is strong at some positions and nearly gone at
-others. At 125 % a 1-pixel line keeps between 28 % and 93 % of its darkness.
+H.264 caps coded dimensions at 4096 px a side and requires CAVLC for 4:4:4 on NVENC.
 
-* **The goal:** a thin line looks the same wherever it sits, and text stays as sharp as it is today.
-* **The idea:** grab the desktop at full size and shrink it in Darpan's own GPU step with exact
-  weights, instead of the X server's filter. Measured on an RTX 4090: the full-size grab is no slower
-  (4.7 ms against 6.2 ms).
-* **Not the way:** a two-step shrink in the X server is even, but softer (0.9 dB) and takes about
-  110 MB of GPU memory.
-* **The work:** the shader and the capture on the Vulkan path, the CUDA path too, and a thin-line
-  check in `quality_test.py`.
+* **The goal:** native 1:1 sharpness on 5K/6K displays, CABAC 4:4:4 (and optional 10-bit) for crisp
+  text at lower bitrate, negotiated via `ok.codecs` / `start.codec` in [PROTOCOL.md](PROTOCOL.md).
+* **The work:** `VK_KHR_video_encode_h265` / NVENC HEVC on Linux, VideoToolbox HEVC on macOS,
+  Media Foundation HEVC on Windows, and WebCodecs `hvc1` in browsers.
+
+## Authenticode, Apple notarization, and package managers
+
+Darpan 2.0 ships GPG-signed Linux APT packages and Ed25519-signed Mac and Windows update manifests.
+
+* **OS trust:** add Authenticode code signing (e.g. SignPath Foundation or Azure Artifact Signing)
+  for `Darpan-Setup-*.exe` / `Darpan-Host-Setup-*.exe` so Windows SmartScreen clears cleanly, and
+  Apple Developer ID notarization for `Darpan.dmg` so macOS no longer requires *Open Anyway*.
+* **Package managers:** publish `winget` (`microsoft/winget-pkgs`) manifests for both Full App and
+  Host Only editions, and a Homebrew cask for macOS.
