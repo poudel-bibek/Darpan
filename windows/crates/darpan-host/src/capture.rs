@@ -586,6 +586,67 @@ pub fn primary_gpu_name() -> Option<String> {
     }
 }
 
+/// Copies a mapped DXGI BGRA surface into upright desktop orientation according to
+/// `DXGI_OUTDUPL_DESC.Rotation` (`0`, `90`, `180`, or `270` degrees clockwise).
+#[cfg(any(windows, test))]
+pub(crate) fn copy_bgra_with_rotation(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_pitch: usize,
+    rot_deg: u16,
+) -> (u32, u32, usize, Vec<u8>) {
+    let (dst_w, dst_h) = match rot_deg {
+        90 | 270 => (src_h, src_w),
+        _ => (src_w, src_h),
+    };
+    let dst_stride = dst_w * 4;
+    let mut dst = vec![0u8; dst_h * dst_stride];
+    match rot_deg {
+        90 => {
+            for dy in 0..dst_h {
+                let sx = dy;
+                for dx in 0..dst_w {
+                    let sy = src_h - 1 - dx;
+                    let s_off = sy * src_pitch + sx * 4;
+                    let d_off = dy * dst_stride + dx * 4;
+                    dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                }
+            }
+        }
+        180 => {
+            for dy in 0..dst_h {
+                let sy = src_h - 1 - dy;
+                for dx in 0..dst_w {
+                    let sx = src_w - 1 - dx;
+                    let s_off = sy * src_pitch + sx * 4;
+                    let d_off = dy * dst_stride + dx * 4;
+                    dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                }
+            }
+        }
+        270 => {
+            for dy in 0..dst_h {
+                let sx = src_w - 1 - dy;
+                for dx in 0..dst_w {
+                    let sy = dx;
+                    let s_off = sy * src_pitch + sx * 4;
+                    let d_off = dy * dst_stride + dx * 4;
+                    dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                }
+            }
+        }
+        _ => {
+            for y in 0..src_h {
+                let s_off = y * src_pitch;
+                let d_off = y * dst_stride;
+                dst[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
+            }
+        }
+    }
+    (dst_w as u32, dst_h as u32, dst_stride, dst)
+}
+
 // ========================================================================= Windows DXGI Capture
 
 #[cfg(windows)]
@@ -596,6 +657,7 @@ pub struct DxgiCapture {
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     width: u32,
     height: u32,
+    rotation_deg: u16,
     pointer_buf: Vec<u8>,
     cursors: Arc<Mutex<CursorCache>>,
 }
@@ -730,18 +792,34 @@ impl DxgiCapture {
                     }
                 })?;
 
-                // Size from dup.GetDesc().ModeDesc (handles 90°/270° rotated displays accurately).
+                // Size staging surface from dup.GetDesc().ModeDesc and capture logical desktop
+                // orientation from dup_desc.Rotation (handles 90°/180°/270° rotated displays).
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+                    DXGI_MODE_ROTATION_ROTATE90,
+                };
                 let dup_desc = unsafe { dup.GetDesc() };
-                let width = dup_desc
+                let rotation_deg = match dup_desc.Rotation {
+                    r if r == DXGI_MODE_ROTATION_ROTATE90 => 90,
+                    r if r == DXGI_MODE_ROTATION_ROTATE180 => 180,
+                    r if r == DXGI_MODE_ROTATION_ROTATE270 => 270,
+                    _ => 0,
+                };
+                let raw_w = dup_desc
                     .ModeDesc
                     .Width
                     .max((od.DesktopCoordinates.right - od.DesktopCoordinates.left).max(1) as u32);
-                let height = dup_desc
+                let raw_h = dup_desc
                     .ModeDesc
                     .Height
                     .max((od.DesktopCoordinates.bottom - od.DesktopCoordinates.top).max(1) as u32);
                 let staging =
-                    Self::create_staging(&device, width, height, dup_desc.ModeDesc.Format)?;
+                    Self::create_staging(&device, raw_w, raw_h, dup_desc.ModeDesc.Format)?;
+                let (width, height) = if rotation_deg == 90 || rotation_deg == 270 {
+                    (raw_h, raw_w)
+                } else {
+                    (raw_w, raw_h)
+                };
 
                 return Ok(Self {
                     device,
@@ -750,6 +828,7 @@ impl DxgiCapture {
                     staging: Some(staging),
                     width,
                     height,
+                    rotation_deg,
                     pointer_buf: Vec::new(),
                     cursors,
                 });
@@ -865,21 +944,19 @@ impl CaptureSource for DxgiCapture {
                 if let Ok(tex) = dxgi_res.cast::<ID3D11Texture2D>() {
                     let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { tex.GetDesc(&mut tex_desc) };
-                    frame_w = tex_desc.Width.max(1);
-                    frame_h = tex_desc.Height.max(1);
-                    stride = (frame_w as usize) * 4;
+                    let raw_w = tex_desc.Width.max(1);
+                    let raw_h = tex_desc.Height.max(1);
+                    let raw_stride = (raw_w as usize) * 4;
 
                     let need_recreate = self.staging.as_ref().is_none_or(|st| {
                         let mut sd = D3D11_TEXTURE2D_DESC::default();
                         unsafe { st.GetDesc(&mut sd) };
-                        sd.Width != frame_w || sd.Height != frame_h || sd.Format != tex_desc.Format
+                        sd.Width != raw_w || sd.Height != raw_h || sd.Format != tex_desc.Format
                     });
                     if need_recreate {
-                        match Self::create_staging(&self.device, frame_w, frame_h, tex_desc.Format) {
+                        match Self::create_staging(&self.device, raw_w, raw_h, tex_desc.Format) {
                             Ok(st) => {
                                 self.staging = Some(st);
-                                self.width = frame_w;
-                                self.height = frame_h;
                             }
                             Err(_) => read_failed = true,
                         }
@@ -901,20 +978,29 @@ impl CaptureSource for DxgiCapture {
                             .is_ok()
                             {
                                 let src_pitch = mapped.RowPitch as usize;
-                                if mapped.pData.is_null() || src_pitch < stride {
+                                if mapped.pData.is_null() || src_pitch < raw_stride {
                                     read_failed = true;
                                 } else {
-                                    let h = frame_h as usize;
-                                    bgra.resize(h * stride, 0);
-                                    for y in 0..h {
-                                        unsafe {
-                                            core::ptr::copy_nonoverlapping(
-                                                (mapped.pData as *const u8).add(y * src_pitch),
-                                                bgra.as_mut_ptr().add(y * stride),
-                                                stride,
-                                            );
-                                        }
-                                    }
+                                    let src_bytes = unsafe {
+                                        core::slice::from_raw_parts(
+                                            mapped.pData as *const u8,
+                                            (raw_h as usize - 1) * src_pitch + raw_stride,
+                                        )
+                                    };
+                                    let (out_w, out_h, out_stride, out_bgra) =
+                                        copy_bgra_with_rotation(
+                                            src_bytes,
+                                            raw_w as usize,
+                                            raw_h as usize,
+                                            src_pitch,
+                                            self.rotation_deg,
+                                        );
+                                    frame_w = out_w;
+                                    frame_h = out_h;
+                                    stride = out_stride;
+                                    bgra = out_bgra;
+                                    self.width = out_w;
+                                    self.height = out_h;
                                 }
                                 unsafe {
                                     self.context.Unmap(staging, 0);
@@ -1054,7 +1140,7 @@ impl GdiCapture {
                 })?;
             let old = SelectObject(mem_dc, bmp.into());
 
-            let ok = if let Some(hwnd_raw) = self.target_hwnd {
+            let mut ok = if let Some(hwnd_raw) = self.target_hwnd {
                 PrintWindow(
                     HWND(hwnd_raw as *mut _),
                     mem_dc,
@@ -1081,6 +1167,25 @@ impl GdiCapture {
             let mut out = vec![0u8; byte_len];
             if ok && !bits.is_null() {
                 core::ptr::copy_nonoverlapping(bits as *const u8, out.as_mut_ptr(), byte_len);
+            }
+            // On headless Windows 11 DWM runners where PW_RENDERFULLCONTENT has no live compositor
+            // commit yet, fall back to synchronous WM_PRINT (flags = 0) so HWND capture succeeds.
+            if let Some(hwnd_raw) = self.target_hwnd {
+                if !ok || out.iter().all(|&b| b == 0) {
+                    if PrintWindow(HWND(hwnd_raw as *mut _), mem_dc, PRINT_WINDOW_FLAGS(0))
+                        .as_bool()
+                    {
+                        let _ = GdiFlush();
+                        if !bits.is_null() {
+                            core::ptr::copy_nonoverlapping(
+                                bits as *const u8,
+                                out.as_mut_ptr(),
+                                byte_len,
+                            );
+                        }
+                        ok = true;
+                    }
+                }
             }
 
             SelectObject(mem_dc, old);
@@ -1193,5 +1298,45 @@ mod tests {
         assert!(f1.cursor.is_some());
         assert!(f2.cursor.is_none());
         assert!(!frames_equal_u64(&f1.bgra, &f2.bgra));
+    }
+
+    #[test]
+    fn copy_bgra_with_rotation_handles_all_orientations() {
+        // 2x3 source (width=2, height=3) with 4 bytes of row padding (pitch=12):
+        // Row 0: [1, 2]
+        // Row 1: [3, 4]
+        // Row 2: [5, 6]
+        let mut src = vec![0u8; 3 * 12];
+        let set = |buf: &mut [u8], x: usize, y: usize, id: u8| {
+            let off = y * 12 + x * 4;
+            buf[off..off + 4].copy_from_slice(&[id, 0, 0, 255]);
+        };
+        set(&mut src, 0, 0, 1);
+        set(&mut src, 1, 0, 2);
+        set(&mut src, 0, 1, 3);
+        set(&mut src, 1, 1, 4);
+        set(&mut src, 0, 2, 5);
+        set(&mut src, 1, 2, 6);
+
+        let ids = |buf: &[u8]| -> Vec<u8> { buf.chunks_exact(4).map(|c| c[0]).collect() };
+
+        let (w0, h0, s0, b0) = copy_bgra_with_rotation(&src, 2, 3, 12, 0);
+        assert_eq!((w0, h0, s0), (2, 3, 8));
+        assert_eq!(ids(&b0), vec![1, 2, 3, 4, 5, 6]);
+
+        // 90° CW: 3x2 -> Row 0: [5, 3, 1], Row 1: [6, 4, 2]
+        let (w90, h90, s90, b90) = copy_bgra_with_rotation(&src, 2, 3, 12, 90);
+        assert_eq!((w90, h90, s90), (3, 2, 12));
+        assert_eq!(ids(&b90), vec![5, 3, 1, 6, 4, 2]);
+
+        // 180°: 2x3 -> Row 0: [6, 5], Row 1: [4, 3], Row 2: [2, 1]
+        let (w180, h180, s180, b180) = copy_bgra_with_rotation(&src, 2, 3, 12, 180);
+        assert_eq!((w180, h180, s180), (2, 3, 8));
+        assert_eq!(ids(&b180), vec![6, 5, 4, 3, 2, 1]);
+
+        // 270° CW (90° CCW): 3x2 -> Row 0: [2, 4, 6], Row 1: [1, 3, 5]
+        let (w270, h270, s270, b270) = copy_bgra_with_rotation(&src, 2, 3, 12, 270);
+        assert_eq!((w270, h270, s270), (3, 2, 12));
+        assert_eq!(ids(&b270), vec![2, 4, 6, 1, 3, 5]);
     }
 }

@@ -203,7 +203,8 @@ fn check_input_mapping() -> Result<String, String> {
 fn check_windows_printwindow() -> Result<String, String> {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GdiFlush, InvalidateRect,
+        UpdateWindow, HDC, PAINTSTRUCT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -215,6 +216,21 @@ fn check_windows_printwindow() -> Result<String, String> {
 
     use crate::capture::GdiCapture;
 
+    const WM_PRINTCLIENT: u32 = 0x0318;
+
+    unsafe fn paint_cobalt(hdc: HDC) {
+        // Paint Darpan cobalt RGB(62, 91, 240) -> COLORREF 0x00F05B3E
+        let brush = CreateSolidBrush(COLORREF(0x00F0_5B3E));
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 128,
+            bottom: 128,
+        };
+        let _ = FillRect(hdc, &rc, brush);
+        let _ = DeleteObject(brush.into());
+    }
+
     unsafe extern "system" fn paint_proc(
         hwnd: HWND,
         msg: u32,
@@ -224,17 +240,13 @@ fn check_windows_printwindow() -> Result<String, String> {
         if msg == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            // Paint Darpan cobalt RGB(62, 91, 240) -> COLORREF 0x00F05B3E
-            let brush = CreateSolidBrush(COLORREF(0x00F0_5B3E));
-            let rc = RECT {
-                left: 0,
-                top: 0,
-                right: 128,
-                bottom: 128,
-            };
-            let _ = FillRect(hdc, &rc, brush);
-            let _ = DeleteObject(brush.into());
+            paint_cobalt(hdc);
             let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        if msg == WM_PRINTCLIENT {
+            let hdc = HDC(wparam.0 as *mut _);
+            paint_cobalt(hdc);
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -266,20 +278,37 @@ fn check_windows_printwindow() -> Result<String, String> {
         )
         .map_err(|e| format!("CreateWindowExW: {e}"))?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+        let _ = GdiFlush();
 
         let cap = GdiCapture::new_window(hwnd.0 as usize, 128, 128)
             .map_err(|e| format!("GdiCapture::new_window: {e}"))?;
-        let bgra = cap.grab_once().map_err(|e| format!("PrintWindow grab: {e}"))?;
+
+        let center = (64 * 128 + 64) * 4;
+        let mut rgb = (0u8, 0u8, 0u8);
+        for attempt in 0..5 {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let bgra = cap.grab_once().map_err(|e| format!("PrintWindow grab: {e}"))?;
+            let (b, g, r) = (bgra[center], bgra[center + 1], bgra[center + 2]);
+            rgb = (r, g, b);
+            if b.abs_diff(240) <= 8 && g.abs_diff(91) <= 8 && r.abs_diff(62) <= 8 {
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
+                let _ = GdiFlush();
+            }
+        }
         let _ = DestroyWindow(hwnd);
 
-        // Verify center pixel is Darpan cobalt (B~240, G~91, R~62)
-        let center = (64 * 128 + 64) * 4;
-        let (b, g, r) = (bgra[center], bgra[center + 1], bgra[center + 2]);
+        let (r, g, b) = rgb;
         if b.abs_diff(240) > 8 || g.abs_diff(91) > 8 || r.abs_diff(62) > 8 {
             return Err(format!("unexpected painted pixel RGB=({r},{g},{b})"));
         }

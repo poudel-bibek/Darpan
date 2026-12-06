@@ -1392,9 +1392,9 @@ impl VideoEncoder for MfH264Encoder {
                         fed = true;
                     } else {
                         self.pending_inputs = self.pending_inputs.saturating_add(1);
-                        if !produced.is_empty() {
-                            break;
-                        }
+                        // Return immediately so the capture worker can supply the next frame when a
+                        // multi-frame async HW MFT requests another input before its first output.
+                        break;
                     }
                 } else if ev_type == METransformHaveOutput.0 as u32 {
                     if let Some(out) = self.pull_one_output()? {

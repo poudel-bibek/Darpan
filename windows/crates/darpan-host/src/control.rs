@@ -397,8 +397,8 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
 
         // 1) Try attaching to an already-running shared darpan-net.exe (500 ms probe).
         let attached = try_attach_runtime(&runtime_path, &upstream).await;
-        let (ctl_url, token, mut child_opt) = if let Some((ctl, tok)) = attached {
-            (ctl, tok, None)
+        let (ctl_url, token, mut child_opt, is_shared) = if let Some((ctl, tok)) = attached {
+            (ctl, tok, None, true)
         } else {
             // 2) Spawn darpan-net.exe beside our executable.
             let Some(bin) = find_tailnet_binary() else {
@@ -411,11 +411,11 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
                 return;
             };
             match spawn_sidecar(&bin, &state_dir, &upstream).await {
-                Ok((ctl, tok, child)) => (ctl, tok, Some(child)),
+                Ok((ctl, tok, child, shared)) => (ctl, tok, Some(child), shared),
                 Err(e) => {
                     // Retry attach once in case Full App raced us to spawn it.
                     if let Some((ctl, tok)) = try_attach_runtime(&runtime_path, &upstream).await {
-                        (ctl, tok, None)
+                        (ctl, tok, None, true)
                     } else {
                         hub.set_proxy_trusted(false);
                         hub.update_tailnet(TailnetSnapshot {
@@ -434,10 +434,14 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
             _ = shutdown_rx.recv() => {
                 hub.set_proxy_trusted(false);
                 let _ = post_sidecar_json(&ctl_url, &token, "/serve/stop", &json!({})).await;
-                if let Some(mut c) = child_opt.take() {
-                    let _ = post_sidecar_json(&ctl_url, &token, "/shutdown", &json!({})).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
-                    let _ = c.kill().await;
+                // Only terminate standalone (non-shared) sidecars we exclusively own; shared
+                // helpers may also be serving Darpan.exe and self-exit via idle timeout.
+                if !is_shared {
+                    if let Some(mut c) = child_opt.take() {
+                        let _ = post_sidecar_json(&ctl_url, &token, "/shutdown", &json!({})).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+                        let _ = c.kill().await;
+                    }
                 }
             }
             _ = follow_sidecar_sse(Arc::clone(&hub), &ctl_url, &token) => {
@@ -447,8 +451,10 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
                     serve_state: "off".into(),
                     ..Default::default()
                 });
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill().await;
+                if !is_shared {
+                    if let Some(mut c) = child_opt.take() {
+                        let _ = c.kill().await;
+                    }
                 }
             }
         }
@@ -489,11 +495,11 @@ async fn spawn_sidecar(
     bin: &Path,
     state_dir: &Path,
     upstream: &str,
-) -> Result<(String, String, tokio::process::Child), String> {
+) -> Result<(String, String, tokio::process::Child, bool), String> {
     let _ = fs::create_dir_all(state_dir);
     // When installed alongside the Full App (`Darpan.exe`), launch `darpan-net.exe` in
-    // `--shared` mode WITHOUT `--no-socks` so the desktop client can attach cleanly without a
-    // lockfile collision on `%LOCALAPPDATA%\Darpan\tailnet`.
+    // `--shared` mode WITHOUT `--no-socks` or `kill_on_drop` so the desktop viewer can share
+    // the same node and stay connected if `darpan-host.exe` exits first.
     let full_app_present = bin
         .parent()
         .is_some_and(|dir| dir.join("Darpan.exe").is_file());
@@ -506,15 +512,19 @@ async fn spawn_sidecar(
         &default_tailnet_hostname(),
     ]);
     if full_app_present {
-        cmd.arg("--shared");
+        cmd.arg("--shared")
+            .args(["--serve-upstream", upstream])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
     } else {
-        cmd.arg("--no-socks");
+        cmd.arg("--no-socks")
+            .args(["--serve-upstream", upstream])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
     }
-    cmd.args(["--serve-upstream", upstream])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -548,7 +558,7 @@ async fn spawn_sidecar(
             sink.clear();
         }
     });
-    Ok((info.ctl, info.token, child))
+    Ok((info.ctl, info.token, child, full_app_present))
 }
 
 /// Validates that a sidecar control URL uses plain `http` on a strict loopback address
