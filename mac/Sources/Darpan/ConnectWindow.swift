@@ -307,12 +307,14 @@ struct ConnectView: View {
     @ObservedObject var updater = Updater.shared
     @FocusState private var focus: Field?
     @State private var manual = false
+    @State private var tab: MainTab = .connect
     /// "Get started" was clicked: open the Tailscale sign-in as soon as its link exists.
     @State private var signInPending = false
     /// The computer whose name and emoji are being changed.
     @State private var renaming: String?
 
     private enum Field { case address, password }
+    private enum MainTab: String, CaseIterable { case connect, share }
 
     /// First launch: nothing signed in, nothing used yet.
     private var showWelcome: Bool {
@@ -340,10 +342,10 @@ struct ConnectView: View {
         VStack(spacing: 0) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96)
             Text("Welcome to Darpan").font(.system(size: 22, weight: .semibold)).padding(.top, 6)
-            Text("Your Linux computer, on this Mac.")
+            Text("Your computers, from this Mac.")
                 .font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 2)
             VStack(alignment: .leading, spacing: 14) {
-                step(1, "On the Linux computer, open Darpan and click **Get started**.")
+                step(1, "On the other computer, open Darpan and turn on sharing (or click **Get started**).")
                 step(2, "Here, sign in with the same account: Google, Apple, GitHub or Microsoft.")
                 step(3, "Click your computer. The first time, type the password shown in the Darpan window there.")
             }
@@ -389,29 +391,42 @@ struct ConnectView: View {
         VStack(spacing: 0) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64)
             Text("Darpan").font(.system(size: 20, weight: .semibold)).padding(.top, 4)
-            Group {
-                if settings.network == .builtIn && net.phase != .running && !manual {
-                    signIn
-                } else if settings.network == .builtIn && !manual {
-                    computers
-                } else {
-                    manualEntry
-                }
+            Picker("", selection: $tab) {
+                Text("Connect").tag(MainTab.connect)
+                Text("Share this Mac").tag(MainTab.share)
             }
-            .padding(.top, 18)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.top, 12)
 
-            if !model.message.isEmpty {
-                Text(model.message)
-                    .font(.system(size: 12))
-                    .foregroundStyle(model.isError ? Color(nsColor: .systemRed) : .secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 12)
+            if tab == .share {
+                ShareThisMacView()
+                    .padding(.top, 14)
+            } else {
+                Group {
+                    if settings.network == .builtIn && net.phase != .running && !manual {
+                        signIn
+                    } else if settings.network == .builtIn && !manual {
+                        computers
+                    } else {
+                        manualEntry
+                    }
+                }
+                .padding(.top, 16)
+
+                if !model.message.isEmpty {
+                    Text(model.message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(model.isError ? Color(nsColor: .systemRed) : .secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 12)
+                }
+                if model.connecting {
+                    Button("Cancel") { model.cancel() }.keyboardShortcut(.cancelAction).padding(.top, 8)
+                }
+                if model.showTailscaleHint && settings.network == .system { tailscaleHint.padding(.top, 8) }
             }
-            if model.connecting {
-                Button("Cancel") { model.cancel() }.keyboardShortcut(.cancelAction).padding(.top, 8)
-            }
-            if model.showTailscaleHint && settings.network == .system { tailscaleHint.padding(.top, 8) }
             update
             footer.padding(.top, 18)
         }
@@ -592,7 +607,7 @@ struct ConnectView: View {
 
     private var footer: some View {
         HStack {
-            if settings.network == .builtIn {
+            if tab == .connect && settings.network == .builtIn {
                 Button(manual ? "Your computers" : "Other address…") { manual.toggle() }
                     .buttonStyle(.link).font(.system(size: 12))
             }

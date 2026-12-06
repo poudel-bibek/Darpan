@@ -53,6 +53,6 @@ public enum Auth {
 }
 
 public enum DarpanVersion {
-    public static let string = "2.0.0"
+    public static let string = "2.1.0"
     public static let proto = 1
 }
