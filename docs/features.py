@@ -4,6 +4,7 @@ Linux computer on the left and the Mac on the right, joined by the private link,
 animated in it. Pure SVG and CSS (no scripts, fonts or images), so they play inside a GitHub README.
 Usage: python3 docs/features.py [out-dir]"""
 import os
+import re
 import sys
 
 from marks import apple
@@ -20,22 +21,30 @@ MAC_S, MAC_T = 0.9, (28.6, 7.0)            # the Mac is drawn at 90 %: x' = 28.6
 LINK_Y, LA = 70, 56                        # the link: height, Linux end
 LB = round(MAC_T[0] + MAC_S * MX) - 3      # its Mac end, just before the Mac
 
+# Embed the real Darpan logo (prefixed IDs so they never clash with scene defs).
+_logo_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.svg")).read()
+_logo_src = re.sub(r'(url\(#|href="#|id=")', r"\1logo-", _logo_src)
+_logo_defs = _logo_src[_logo_src.index("<defs>") + 6:_logo_src.index("</defs>")].strip()
+_logo_body = _logo_src[_logo_src.index("</defs>") + 7:_logo_src.rindex("</svg>")].strip()
+LOGO_DEFS = f'{_logo_defs}<g id="logo" transform="translate(-64 -64)">{_logo_body}</g>'
+
 DEFS = (
-    '<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#141b3d"/>'
-    '<stop offset=".6" stop-color="#2d2466"/><stop offset="1" stop-color="#5a2f6e"/></linearGradient>'
+    '<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0e172a"/>'
+    '<stop offset=".58" stop-color="#172546"/><stop offset="1" stop-color="#21396e"/></linearGradient>'
     '<linearGradient id="lin" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2c0f2a"/>'
     '<stop offset=".6" stop-color="#6b1d4b"/><stop offset="1" stop-color="#c2462f"/></linearGradient>'
-    '<linearGradient id="wall" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2b4fc2"/>'
-    '<stop offset=".55" stop-color="#6a4fd0"/><stop offset="1" stop-color="#b45fc8"/></linearGradient>'
-    '<radialGradient id="glow1"><stop offset="0" stop-color="#ff9ad5" stop-opacity=".6"/>'
-    '<stop offset="1" stop-color="#ff9ad5" stop-opacity="0"/></radialGradient>'
-    '<radialGradient id="glow2"><stop offset="0" stop-color="#7cd3ff" stop-opacity=".55"/>'
-    '<stop offset="1" stop-color="#7cd3ff" stop-opacity="0"/></radialGradient>'
+    '<linearGradient id="wall" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#182952"/>'
+    '<stop offset=".55" stop-color="#284b9e"/><stop offset="1" stop-color="#3e66cc"/></linearGradient>'
+    '<radialGradient id="glow1"><stop offset="0" stop-color="#7dd3fc" stop-opacity=".35"/>'
+    '<stop offset="1" stop-color="#7dd3fc" stop-opacity="0"/></radialGradient>'
+    '<radialGradient id="glow2"><stop offset="0" stop-color="#93c5fd" stop-opacity=".4"/>'
+    '<stop offset="1" stop-color="#93c5fd" stop-opacity="0"/></radialGradient>'
     '<linearGradient id="alu" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e6e8ec"/>'
     '<stop offset="1" stop-color="#a4a8b1"/></linearGradient>'
     '<filter id="sh" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="1.2" '
     'stdDeviation="1.4" flood-color="#000" flood-opacity=".35"/></filter>'
-    f'<clipPath id="scr"><rect x="{SX}" y="{SY}" width="{SW}" height="{SH}"/></clipPath>')
+    f'<clipPath id="scr"><rect x="{SX}" y="{SY}" width="{SW}" height="{SH}"/></clipPath>'
+    + LOGO_DEFS)
 
 
 class Scene:
@@ -123,7 +132,7 @@ def link(s, cls=""):
           'stroke-width="1.4" stroke-dasharray="3 3"/>'
           f'<g transform="translate({c} {LINK_Y - 15})"><rect x="-6.5" y="-4" width="13" height="10" rx="2.5" fill="#fff"/>'
           '<path d="M-3.6-4v-2.2a3.6 3.6 0 0 1 7.2 0V-4" fill="none" stroke="#fff" stroke-width="1.6"/>'
-          '<circle cy=".6" r="1.4" fill="#3b2e87"/><rect x="-.6" y=".6" width="1.2" height="2.8" rx=".5" fill="#3b2e87"/></g></g>')
+          '<circle cy=".6" r="1.4" fill="#1e3a8a"/><rect x="-.6" y=".6" width="1.2" height="2.8" rx=".5" fill="#1e3a8a"/></g></g>')
 
 
 def mac(s, content="", over=""):
@@ -131,26 +140,30 @@ def mac(s, content="", over=""):
     on the screen under the Dock and menu bar; `over` floats on top (keys pressed, the pointer).
     Both use the Mac's own units; the whole Mac is drawn at 90 %."""
     notch = SX + SW / 2 - 11
-    menu = (f'<rect x="{SX}" y="{SY}" width="{SW}" height="6" fill="#fff" fill-opacity=".22"/>'
+    # Clean geometric bars for the tiny menu bar (app name + Edit/View/Connection/Window + clock, no File menu)
+    menu = (f'<rect x="{SX}" y="{SY}" width="{SW}" height="6" fill="#fff" fill-opacity=".2"/>'
             + apple(SX + 2.6, SY + 1.2, 3.6)
-            + text(SX + 9, SY + 4.4, "Darpan", 3.9, "#fff", weight=700)
-            + "".join(text(SX + x, SY + 4.4, w, 3.9, "#fff") for x, w in ((28, "File"), (37.5, "Edit"), (47, "View"), (59, "Window")))
+            + f'<rect x="{SX + 9}" y="{SY + 2.1}" width="13" height="1.9" rx=".95" fill="#fff" fill-opacity=".95"/>'
+            + "".join(f'<rect x="{SX + x}" y="{SY + 2.2}" width="{w}" height="1.6" rx=".8" fill="#fff" fill-opacity=".68"/>'
+                      for x, w in ((25, 8), (36, 9), (48, 15), (66, 11)))
             + f'<g fill="none" stroke="#fff" stroke-width=".6" stroke-linecap="round" transform="translate({SX + SW - 34} {SY + 4.3})">'
               '<path d="M-2.4-1.6a3.4 3.4 0 0 1 4.8 0"/><path d="M-1.3-.5a1.8 1.8 0 0 1 2.6 0"/></g>'
             + f'<circle cx="{SX + SW - 34}" cy="{SY + 4.4}" r=".45" fill="#fff"/>'
             + f'<rect x="{SX + SW - 27}" y="{SY + 1.9}" width="7" height="3.3" rx=".9" fill="none" stroke="#fff" stroke-width=".5"/>'
             + f'<rect x="{SX + SW - 26.2}" y="{SY + 2.7}" width="4.6" height="1.7" rx=".4" fill="#fff"/>'
-            + text(SX + SW - 5, SY + 4.4, "9:41", 3.9, "#fff", "end", 600)
+            + f'<rect x="{SX + SW - 16}" y="{SY + 2.2}" width="11" height="1.6" rx=".8" fill="#fff" fill-opacity=".85"/>'
             + f'<path d="M{notch} {SY}h22v3a2 2 0 0 1-2 2h-18a2 2 0 0 1-2-2z" fill="#0e0e11"/>')
     icons = ("#2f8cff", "#34c759", "#ff9f0a", "#bf5af2", "#ff453a", "#64d2ff")
     dw = (len(icons) + 1) * 9 - 2.6 + 6
     dx, dy = SX + SW / 2 - dw / 2, SY + SH - 11.4
-    dock = (f'<rect x="{dx:.1f}" y="{dy:.1f}" width="{dw:.1f}" height="9.4" rx="3.2" fill="#fff" fill-opacity=".22" '
+    darpan_x = dx + 3 + len(icons) * 9
+    dock = (f'<rect x="{dx:.1f}" y="{dy:.1f}" width="{dw:.1f}" height="9.4" rx="3.2" fill="#fff" fill-opacity=".2" '
             'stroke="#fff" stroke-opacity=".35" stroke-width=".4"/>'
             + "".join(f'<rect x="{dx + 3 + i * 9:.1f}" y="{dy + 1.5:.1f}" width="6.4" height="6.4" rx="1.6" fill="{c}"/>'
                       for i, c in enumerate(icons))
-            + f'<circle cx="{dx + 3 + len(icons) * 9 + 3.2:.1f}" cy="{dy + 4.7:.1f}" r="3" fill="#1d2a6b" stroke="#e8b04a" stroke-width=".9"/>'
-            + f'<circle cx="{dx + 3 + len(icons) * 9 + 3.2:.1f}" cy="{dy + 8.6:.1f}" r=".5" fill="#fff"/>')
+            + f'<rect x="{darpan_x:.1f}" y="{dy + 1.5:.1f}" width="6.4" height="6.4" rx="1.6" fill="#16225c"/>'
+            + f'<use href="#logo" transform="translate({darpan_x + 3.2:.1f} {dy + 4.7:.1f}) scale(0.044)"/>'
+            + f'<circle cx="{darpan_x + 3.2:.1f}" cy="{dy + 8.6:.1f}" r=".5" fill="#fff"/>')
     wall = (f'<rect x="{SX}" y="{SY}" width="{SW}" height="{SH}" fill="url(#wall)"/>'
             f'<ellipse cx="{SX + 30}" cy="{SY + SH - 10}" rx="95" ry="45" fill="url(#glow1)"/>'
             f'<ellipse cx="{SX + SW - 25}" cy="{SY + 25}" rx="80" ry="40" fill="url(#glow2)"/>')
@@ -170,7 +183,7 @@ def laptop(s, content=""):
            f'<rect x="{SX + 4}" y="{SY + SH - 7}" width="5" height="5" rx="1" fill="#e2e8f0"/>'
            + "".join(f'<rect x="{SX + 14 + i * 8}" y="{SY + SH - 7}" width="5" height="5" rx="1" fill="{c}"/>'
                      for i, c in enumerate(icons))
-           + text(SX + SW - 5, SY + SH - 3, "9:41", 3.9, "#e2e8f0", "end"))
+           + f'<rect x="{SX + SW - 16}" y="{SY + SH - 5.4}" width="11" height="1.8" rx=".9" fill="#e2e8f0" fill-opacity=".85"/>')
     s.add(f'<g transform="translate({MAC_T[0]} {MAC_T[1]}) scale({MAC_S})">',
           f'<rect x="{MX}" y="{MY}" width="{MW}" height="{MH}" rx="5" fill="#1b1d22" stroke="#3a3d45"/>',
           f'<g clip-path="url(#scr)"><rect x="{SX}" y="{SY}" width="{SW}" height="{SH}" fill="#1e3a5f"/>'
@@ -218,7 +231,7 @@ def keycap(cx, cy, label, cls):
 
 def doc(cls, opacity=1):
     return (f'<g class="{cls}"><g opacity="{opacity}"><rect x="-5" y="-6.5" width="10" height="13" rx="1.5" fill="#fff" '
-            'filter="url(#sh)"/><path d="M-2.8-2.5h5.6M-2.8 .5h5.6M-2.8 3.5h3.6" stroke="#3b2e87" stroke-width="1"/></g></g>')
+            'filter="url(#sh)"/><path d="M-2.8-2.5h5.6M-2.8 .5h5.6M-2.8 3.5h3.6" stroke="#1e3a8a" stroke-width="1"/></g></g>')
 
 
 def pdf(x, y, cls="", opacity=1):
@@ -226,7 +239,7 @@ def pdf(x, y, cls="", opacity=1):
     c = f' class="{cls}"' if cls else ""
     return (f'<g{c} opacity="{opacity}"><rect x="{x - 6}" y="{y - 7.5}" width="12" height="15" rx="1.5" fill="#fff" filter="url(#sh)"/>'
             f'<rect x="{x - 6}" y="{y + 0.5}" width="12" height="4.5" fill="#e5484d"/>'
-            + text(x, y + 4, "PDF", 3.6, "#fff", "middle", 700) + '</g>')
+            f'<rect x="{x - 3.5}" y="{y + 2}" width="7" height="1.5" rx=".75" fill="#fff"/></g>')
 
 
 def dot(cls, fill="#fff", r=2):
@@ -261,7 +274,7 @@ def feels_local():
     inner = [mono(col(0), l1, "$", size, "#8ae234")]
     inner += [mono(col(2 + i), l1, ch, size, cls=f"k{i}") for i, ch in enumerate(cmd)]
     inner += ['<g class="out">', mono(col(0), l2, "NVIDIA RTX 4090", size, "#7fd1ff"),
-              mono(col(0), l3, "41°C    3 %   250 MiB", size), mono(col(0), l4, "$", size, "#8ae234"), '</g>',
+              mono(col(0), l3, "41°C    3 %    40 MiB", size), mono(col(0), l4, "$", size, "#8ae234"), '</g>',
               f'<rect class="cur" x="{col(2):.1f}" y="{l1 - 6.6}" width="{adv - .4:.1f}" height="8.2" fill="#e6e6e6" fill-opacity=".85"/>']
     mac(s, viewer(s, 125, 26, 140, term(8, 8, 124, 56, "".join(inner))))
     for i in range(len(cmd)):
@@ -275,7 +288,7 @@ def feels_local():
         s.move(f"p{i}", [(t - 0.16, LB, LINK_Y), (t, LA, LINK_Y)], fade=0.03)
     c = (LA + LB) / 2
     s.add(f'<rect x="{c - 22}" y="{LINK_Y + 9}" width="44" height="13" rx="6.5" fill="#fff"/>',
-          text(c, LINK_Y + 18.4, "20–30 ms", 8, "#3b2e87", "middle", 700))
+          text(c, LINK_Y + 18.4, "20–30 ms", 8, "#1e3a8a", "middle", 700))
     return s.svg("Typing on the Mac: each key reaches the Linux computer and its screen is back on the Mac in 20 to 30 ms")
 
 
@@ -321,11 +334,11 @@ def light():
         s.add(f'<rect x="10" y="{y}" width="86" height="12" rx="6" fill="#0b0d1a" fill-opacity=".55" stroke="#fff" stroke-opacity=".15"/>',
               text(17, y + 8.6, label, 7.5, "#fff", opacity=.75))
     s.add(text(89, 14.6, "100 %", 7.5, "#9be15d", "end", 700),
-          text(89, 29.6, "0.3 %", 7.5, "#fff", "end", 700, cls="v1"),
+          text(89, 29.6, "3–6 %", 7.5, "#fff", "end", 700, cls="v1"),
           text(89, 29.6, "0 %", 7.5, "#fff", "end", 700, cls="v0"))
     s.anim("v1", [(0, "opacity:1"), (on, "opacity:1"), (on + .15, "opacity:0"), (off + .15, "opacity:0"), (off + .3, "opacity:1"), (8, "opacity:1")])
     s.anim("v0", [(0, "opacity:0"), (on + .15, "opacity:0"), (on + .3, "opacity:1"), (off, "opacity:1"), (off + .15, "opacity:0"), (8, "opacity:0")])
-    return s.svg("Darpan uses about 0.3 percent CPU on the Linux computer while you're connected and none after you disconnect; the GPU stays with your training job")
+    return s.svg("Darpan uses 3 to 6 percent CPU on the Linux computer while connected and 0 percent when idle; the GPU stays with your training job")
 
 
 def sound():
@@ -412,30 +425,35 @@ def files():
     wx, wy, ww, wh = 116, 25, 158, 86
     lx, rx, py, pw, ph = 120, 197, 36, 73, 56
 
-    def row(x, i, name, folder, cls=""):
-        y = py + 10 + 8 * i
+    def row(x, i, bar_w, folder, cls=""):
+        y = py + 12 + 9 * i
         c = f' class="{cls}"' if cls else ""
-        icon = (f'<path d="M{x + 4} {y + 2}h2l1 1h3v4h-6z" fill="#5aa0ff"/>' if folder else
-                f'<rect x="{x + 4.5}" y="{y + 1.5}" width="4" height="5" rx=".6" fill="#fff" stroke="#8e8e93" stroke-width=".4"/>')
-        return f'<g{c}>{icon}' + text(x + 12, y + 5.8, name, 4.8, "#1d1d1f") + '</g>'
+        icon = (f'<path d="M{x + 4} {y + 2}h2.5l1 1.1h3.5v4.4h-7z" fill="#2f5bd3"/>' if folder else
+                f'<rect x="{x + 4.5}" y="{y + 1.5}" width="4.8" height="6" rx=".7" fill="#fff" stroke="#8e8e93" stroke-width=".5"/>')
+        bar = f'<rect x="{x + 12.5}" y="{y + 3.4}" width="{bar_w}" height="2.2" rx="1.1" fill="#3a3a3c" fill-opacity=".75"/>'
+        return f'<g{c}>{icon}{bar}</g>'
 
     def pane(x, title, rows):
-        return (f'<rect x="{x}" y="{py}" width="{pw}" height="{ph}" rx="2" fill="#fff" stroke="#dcdce0" stroke-width=".5"/>'
-                + text(x + 4, py + 6.5, title, 5.2, "#1d1d1f", weight=700)
-                + f'<rect x="{x}" y="{py + 8.5}" width="{pw}" height=".4" fill="#e5e5ea"/>' + rows)
+        return (f'<rect x="{x}" y="{py}" width="{pw}" height="{ph}" rx="2.5" fill="#fff" stroke="#dcdce0" stroke-width=".5"/>'
+                + text(x + 5, py + 8.2, title, 7, "#1d1d1f", weight=700)
+                + f'<rect x="{x}" y="{py + 10.5}" width="{pw}" height=".5" fill="#e5e5ea"/>' + rows)
 
-    sel = lambda x, i, cls: f'<rect class="{cls}" x="{x + 1}" y="{py + 10 + 8 * i}" width="{pw - 2}" height="8" rx="1.5" fill="#cfe3ff"/>'
-    button = lambda x, label, cls: (f'<rect x="{x}" y="97" width="31" height="8.5" rx="2" fill="#fff" stroke="#c7c7cc" stroke-width=".5"/>'
-                                    f'<rect class="{cls}" x="{x}" y="97" width="31" height="8.5" rx="2" fill="#0a84ff"/>'
-                                    + text(x + 15.5, 102.8, label, 4.8, "#1d1d1f", "middle", 600))
-    window = (f'<rect x="{wx}" y="{wy}" width="{ww}" height="{wh}" rx="4" fill="#f5f5f7" filter="url(#sh)"/>'
-              f'<path d="M{wx} {wy + 8}v-4a4 4 0 0 1 4-4h{ww - 8}a4 4 0 0 1 4 4v4z" fill="#e8e8ec"/>'
-              + "".join(f'<circle cx="{wx + 5 + i * 4.5}" cy="{wy + 4}" r="1.4" fill="{c}"/>' for i, c in enumerate(("#ff5f57", "#febc2e", "#28c840")))
-              + text(wx + ww / 2, wy + 5.8, "Files", 5, "#3a3a3c", "middle", 600)
-              + pane(lx, "This Mac", sel(lx, 0, "selL") + row(lx, 0, "report.pdf", False) + row(lx, 1, "notes.md", False) + row(lx, 2, "photos", True)
-                     + row(lx, 3, "results.csv", False, "recvL"))
-              + pane(rx, "workstation", sel(rx, 1, "selR") + row(rx, 0, "data", True) + row(rx, 1, "results.csv", False) + row(rx, 2, "report.pdf", False, "sentR"))
-              + button(160, "← Receive", "btnR") + button(203, "Send →", "btnS"))
+    sel = lambda x, i, cls: f'<rect class="{cls}" x="{x + 1.5}" y="{py + 12 + 9 * i}" width="{pw - 3}" height="8.5" rx="1.8" fill="#cfe0ff"/>'
+    def button(x, right, cls):
+        cx, cy = x + 15.5, 101.2
+        arrow = (f'M{cx - 4.5} {cy}h9M{cx + 1.8} {cy - 2.6}l2.7 2.6-2.7 2.6' if right else
+                 f'M{cx + 4.5} {cy}h-9M{cx - 1.8} {cy - 2.6}l-2.7 2.6 2.7 2.6')
+        return (f'<rect x="{x}" y="96.5" width="31" height="9.5" rx="2.5" fill="#fff" stroke="#c7c7cc" stroke-width=".6"/>'
+                f'<rect class="{cls}" x="{x}" y="96.5" width="31" height="9.5" rx="2.5" fill="#2f5bd3"/>'
+                f'<path d="{arrow}" fill="none" stroke="#1d1d1f" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>')
+    window = (f'<rect x="{wx}" y="{wy}" width="{ww}" height="{wh}" rx="4" fill="#f5f6f9" filter="url(#sh)"/>'
+              f'<path d="M{wx} {wy + 8.5}v-4.5a4 4 0 0 1 4-4h{ww - 8}a4 4 0 0 1 4 4v4.5z" fill="#e8eaef"/>'
+              + "".join(f'<circle cx="{wx + 5 + i * 4.5}" cy="{wy + 4.2}" r="1.4" fill="{c}"/>' for i, c in enumerate(("#ff5f57", "#febc2e", "#28c840")))
+              + text(wx + ww / 2, wy + 6.5, "Files", 6.5, "#3a3a3c", "middle", 600)
+              + pane(lx, "Mac", sel(lx, 0, "selL") + row(lx, 0, 34, False) + row(lx, 1, 28, False) + row(lx, 2, 22, True)
+                     + row(lx, 3, 38, False, "recvL"))
+              + pane(rx, "Linux", sel(rx, 1, "selR") + row(rx, 0, 20, True) + row(rx, 1, 38, False) + row(rx, 2, 34, False, "sentR"))
+              + button(160, False, "btnR") + button(203, True, "btnS"))
     mac(s, window, '<path class="ptr" d="M0 0v10.5l2.5-2.3 1.7 4 1.8-.8-1.7-3.9h3.4z" fill="#000" stroke="#fff" stroke-width=".8"/>')
     s.move("ptr", [(0.2, 150, 70), (0.6, 142, 49), (0.9, 142, 49), (1.3, 218, 100), (1.6, 218, 100), (2.8, 218, 100),
                    (3.2, 222, 57), (3.5, 222, 57), (3.9, 176, 100), (4.2, 176, 100), (6.6, 176, 100)])
@@ -497,17 +515,18 @@ def computers():
         s.add(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#fff" stroke-opacity=".45" stroke-width="1.4" stroke-dasharray="3 3"/>')
     s.add('<g transform="translate(84 70)"><rect x="-6.5" y="-4" width="13" height="10" rx="2.5" fill="#fff"/>'
           '<path d="M-3.6-4v-2.2a3.6 3.6 0 0 1 7.2 0V-4" fill="none" stroke="#fff" stroke-width="1.6"/>'
-          '<circle cy=".6" r="1.4" fill="#3b2e87"/><rect x="-.6" y=".6" width="1.2" height="2.8" rx=".5" fill="#3b2e87"/></g>')
+          '<circle cy=".6" r="1.4" fill="#1e3a8a"/><rect x="-.6" y=".6" width="1.2" height="2.8" rx=".5" fill="#1e3a8a"/></g>')
     s.show("onb", 1.8, 6.4)
-    row = lambda y, name, cls: (f'<rect class="{cls}" x="152" y="{y}" width="96" height="15" rx="3" fill="#0a84ff" fill-opacity=".18"/>'
-                                f'<circle cx="159" cy="{y + 7.5}" r="2" fill="#34c759"/>'
-                                + text(165, y + 6.4, name, 6, "#1d1d1f", weight=600) + text(165, y + 12, "Ready to connect", 4.8, "#6e6e73"))
-    window = ('<g class="list"><rect x="148" y="30" width="104" height="72" rx="4" fill="#fbfbfd" filter="url(#sh)"/>'
-              '<path d="M148 38v-4a4 4 0 0 1 4-4h96a4 4 0 0 1 4 4v4z" fill="#ececf0"/>'
-              + "".join(f'<circle cx="{153 + i * 4.5}" cy="34" r="1.4" fill="{c}"/>' for i, c in enumerate(("#ff5f57", "#febc2e", "#28c840")))
-              + text(154, 48, "Your computers", 6.8, "#1d1d1f", weight=700)
-              + row(52, "workstation", "rowa") + row(69, "lab-server", "rowb")
-              + text(154, 96, "Other address…", 4.8, "#0a64d6") + '</g>')
+    row = lambda y, name, cls: (f'<rect class="{cls}" x="152" y="{y}" width="96" height="16" rx="3" fill="#2f5bd3" fill-opacity=".16"/>'
+                                f'<circle cx="159" cy="{y + 8}" r="2.1" fill="#34c759"/>'
+                                + text(165, y + 7.5, name, 7, "#1d1d1f", weight=600)
+                                + f'<rect x="165" y="{y + 10.6}" width="32" height="1.8" rx=".9" fill="#8e8e93" fill-opacity=".6"/>')
+    window = ('<g class="list"><rect x="148" y="29" width="104" height="74" rx="4" fill="#fbfbfd" filter="url(#sh)"/>'
+              '<path d="M148 37v-4a4 4 0 0 1 4-4h96a4 4 0 0 1 4 4v4z" fill="#ececf0"/>'
+              + "".join(f'<circle cx="{153 + i * 4.5}" cy="33" r="1.4" fill="{c}"/>' for i, c in enumerate(("#ff5f57", "#febc2e", "#28c840")))
+              + text(154, 47.5, "Your computers", 7.4, "#1d1d1f", weight=700)
+              + row(52, "workstation", "rowa") + row(70, "lab-server", "rowb")
+              + '<rect x="154" y="94.5" width="34" height="2" rx="1" fill="#2f5bd3" fill-opacity=".75"/></g>')
     size, adv = 8, 8 * ADV
     inner = (mono(14, 23, "$", size, "#8ae234") + mono(14 + 2 * adv, 23, "hostname", size)
              + mono(14, 34, "lab-server", size, "#7fd1ff") + mono(14, 45, "$", size, "#8ae234"))
@@ -515,7 +534,6 @@ def computers():
         '<path class="ptr" d="M0 0v10.5l2.5-2.3 1.7 4 1.8-.8-1.7-3.9h3.4z" fill="#000" stroke="#fff" stroke-width=".8"/>')
     s.anim("rowa", [(0, "opacity:0"), (7, "opacity:0")])            # only lab-server gets picked
     s.show("rowb", 1.25, 1.75, 0.05)
-    s.show("list", 0, 1.7, 0.2)
     s.anim("list", [(0, "opacity:1"), (1.7, "opacity:1"), (1.9, "opacity:0"), (6.4, "opacity:0"), (6.7, "opacity:1"), (7, "opacity:1")])
     s.anim("vw", [(0, "opacity:0"), (1.7, "opacity:0"), (1.9, "opacity:1"), (6.4, "opacity:1"), (6.7, "opacity:0"), (7, "opacity:0")])
     s.move("ptr", [(0.3, 214, 108), (1.2, 200, 79), (1.75, 200, 79)])
@@ -531,7 +549,7 @@ def browser():
     tower(s)
     link(s)
     x, y, w = 118, 24, 154
-    url = "workstation.example.ts.net"
+    url_w = 72
     size, adv = 8, 8 * ADV
     page = (f'<g class="page"><rect x="{x}" y="{y + 16}" width="{w}" height="70" fill="#111"/>'
                              '<g transform="translate(135 41)"><rect width="120" height="67.5" fill="url(#lin)"/>'
@@ -544,18 +562,21 @@ def browser():
               + f'<path d="M{x + w - 23} {y + 4}h3M{x + w - 15.5} {y + 2.5}h3v3h-3zM{x + w - 7} {y + 2.5}l3 3M{x + w - 4} {y + 2.5}l-3 3" '
                 'stroke="#3c4043" stroke-width=".6" fill="none"/>'
               + f'<path d="M{x + 4} {y + 8}v-4a2 2 0 0 1 2-2h36a2 2 0 0 1 2 2v4z" fill="#fff"/>'
-              + f'<circle cx="{x + 9}" cy="{y + 5.3}" r="1.6" fill="#e8b04a"/>' + text(x + 13, y + 6.8, "Darpan", 4.6, "#3c4043")
+              + f'<use href="#logo" transform="translate({x + 9.2} {y + 5.2}) scale(0.032)"/>'
+              + f'<rect x="{x + 14}" y="{y + 4.3}" width="19" height="1.9" rx=".95" fill="#3c4043" fill-opacity=".8"/>'
               + f'<rect x="{x + 6}" y="{y + 9.5}" width="{w - 12}" height="6" rx="3" fill="#f1f3f4"/>'
-              + f'<rect x="{x + 10}" y="{y + 11.4}" width="2.6" height="2.2" rx=".4" fill="#5f6368"/>'
-              + text(x + 15, y + 14, url, 4.6, "#202124", length=len(url) * 2.25)
-              + f'<rect class="mask" x="{x + 14.5}" y="{y + 10}" width="{len(url) * 2.25 + 1.5:.1f}" height="5" fill="#f1f3f4"/>'
-              + f'<rect class="load" x="{x}" y="{y + 16}" width="{w}" height="1" fill="#1a73e8"/>'
+              + f'<rect x="{x + 10}" y="{y + 11.4}" width="2.6" height="2.2" rx=".4" fill="#2f5bd3"/>'
+              + f'<rect x="{x + 15.5}" y="{y + 11.6}" width="{url_w}" height="1.9" rx=".95" fill="#3c4043" fill-opacity=".75"/>'
+              + f'<rect class="mask" x="{x + 15}" y="{y + 10.2}" width="{url_w + 1.5:.1f}" height="4.8" fill="#f1f3f4"/>'
+              + f'<rect class="load" x="{x}" y="{y + 16}" width="{w}" height="1.2" fill="#2f5bd3"/>'
               + f'<rect x="{x}" y="{y + 16}" width="{w}" height="70" fill="#202124" fill-opacity=".04"/>')
     laptop(s, chrome + page)
     s.anim("mask", [(0, "transform:scaleX(1)"), (0.4, "transform:scaleX(1)"), (1.6, "transform:scaleX(0)"), (5.7, "transform:scaleX(0)"),
                     (5.8, "transform:scaleX(1)"), (6, "transform:scaleX(1)")], "steps(26, end)", "transform-box:fill-box;transform-origin:100% 50%")
-    grow(s, "load", [(0, 0), (1.8, 0), (2.3, 1), (2.4, 1), (6, 1)])
-    s.show("load", 1.8, 2.4, 0.05)
+    s.anim("load", [(0, "opacity:0;transform:scaleX(0)"), (1.8, "opacity:0;transform:scaleX(0)"),
+                    (1.85, "opacity:1;transform:scaleX(0)"), (2.3, "opacity:1;transform:scaleX(1)"),
+                    (2.4, "opacity:1;transform:scaleX(1)"), (2.45, "opacity:0;transform:scaleX(1)"),
+                    (6, "opacity:0;transform:scaleX(1)")], extra="transform-box:fill-box;transform-origin:0 0")
     s.show("page", 2.35, 5.6, 0.15)
     packets(s, [(2.6, False), (3.1, True), (3.6, False), (4.1, True), (4.6, False)])
     return s.svg("On another computer, the Linux computer's address in a web browser shows its desktop")

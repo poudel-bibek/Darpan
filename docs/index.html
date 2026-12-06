@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Darpan</title>
-<meta name="description" content="A free, open-source remote desktop: your Linux computer on your Mac, private and fast.">
+<meta name="description" content="A free, open-source remote desktop: your Linux computer from Mac, Windows or any browser, private and fast.">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="site.css">
@@ -17,14 +17,15 @@
 
 <main>
   <section class="hero">
-    <img class="mark" src="logo.svg" alt="" width="112" height="112">
+    <img class="mark" src="logo.svg" alt="" width="84" height="84">
     <h1>Darpan</h1>
     <p class="tagline">Stop paying for remote desktop.</p>
-    <p class="lede">A high-performance, lightweight remote desktop: use your Linux computer from a native Mac app.
-      It feels local and stays private.</p>
+    <p class="lede">A high-performance, lightweight remote desktop: use your Linux computer from a native Mac app,
+      a Windows app, or any browser. It feels local and stays private.</p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan.dmg">Download for Mac</a>
       <a class="btn" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/darpan_amd64.deb">Download for Linux</a>
+      <a class="btn" href="#windows">Windows (vNext)</a>
     </div>
     <p class="fine"><span>Free and open source</span> · <span>No account with us</span> · <span>No subscription</span></p>
   </section>
@@ -59,9 +60,12 @@
         by Apple: click <b>Done</b>, then <b>Open Anyway</b> under System Settings → Privacy &amp; Security.</li>
       <li><b>Connect:</b> sign in with the same account, click your Linux computer and enter its password.</li>
     </ol>
+    <p id="windows" class="note"><b>On Windows (vNext):</b> a native Win32, Direct3D&nbsp;11 &amp; Media Foundation
+      viewer with built-in Tailscale is shipping in the next release — track builds and installers on
+      <a href="https://github.com/poudel-bibek/Darpan/releases">GitHub Releases</a>.</p>
     <p class="note"><b>In a browser instead:</b> on any other computer, install Tailscale, sign in with the same account,
-      and open the address shown in the Darpan window on Linux.</p>
-    <p class="note">Linux: Ubuntu 24.04 or similar, in an X11 session. Mac: macOS 14 or later.</p>
+      and open the address shown in the Darpan window on Linux. Works in Chrome, Safari, Edge or Firefox.</p>
+    <p class="note">Linux: Ubuntu 24.04 or similar, in an X11 session. Mac: macOS 14 or later. Windows: Windows 10/11 (x64 &amp; ARM64, vNext).</p>
   </section>
 
   <section class="features">
@@ -70,20 +74,20 @@
       <h3>Fast, light and private</h3>
       <div class="cards">
         <figure class="card"><img src="feature-local.svg" width="300" height="146" alt="Typing on the Mac shows up on the Linux computer at once">
-          <figcaption><b>Feels local</b>About 20–30 ms screen to screen, even Wi-Fi to Wi-Fi.</figcaption></figure>
-        <figure class="card"><img src="feature-light.svg" width="300" height="146" alt="Darpan's CPU use drops to zero when the Mac disconnects">
-          <figcaption><b>Lightweight</b>0 % CPU on Linux when idle, about 5 % during a video.</figcaption></figure>
+          <figcaption><b>Feels local</b>About 20–30 ms screen to screen, with exact-weight GPU scaling at 125–175 % for crisp 1 px lines and carets.</figcaption></figure>
+        <figure class="card"><img src="feature-light.svg" width="300" height="146" alt="Darpan's CPU use drops to zero when disconnected">
+          <figcaption><b>Lightweight</b>0 % CPU on Linux when idle, ~40 MB GPU memory, and 6 % CPU during full-screen video.</figcaption></figure>
         <figure class="card"><img src="feature-private.svg" width="300" height="146" alt="Another device trying to reach the Linux computer is refused">
-          <figcaption><b>Private</b>Only your devices get in, encrypted, with no open ports.</figcaption></figure>
+          <figcaption><b>Private</b>Only your devices get in, end-to-end encrypted, with no open ports.</figcaption></figure>
       </div>
     </div>
     <div class="group">
-      <h3>Works like your Mac</h3>
+      <h3>Works like your desktop</h3>
       <div class="cards">
-        <figure class="card"><img src="feature-sound.svg" width="300" height="146" alt="A video plays on the Linux computer and its sound comes out of the Mac">
-          <figcaption><b>Sound</b>Whatever plays on the Linux computer plays on your Mac.</figcaption></figure>
-        <figure class="card"><img src="feature-clipboard.svg" width="300" height="146" alt="Copying in a Linux terminal and pasting on the Mac, then back">
-          <figcaption><b>Copy and paste</b>⌘C and ⌘V work both ways, in Linux terminals too.</figcaption></figure>
+        <figure class="card"><img src="feature-sound.svg" width="300" height="146" alt="A video plays on the Linux computer and its sound comes out locally">
+          <figcaption><b>Sound</b>Whatever plays on the Linux computer plays on your device.</figcaption></figure>
+        <figure class="card"><img src="feature-clipboard.svg" width="300" height="146" alt="Copying in a Linux terminal and pasting locally, then back">
+          <figcaption><b>Copy and paste</b>Copy and paste work both ways, including ⌘C and ⌘V in Linux terminals.</figcaption></figure>
         <figure class="card"><img src="feature-dictation.svg" width="300" height="146" alt="Dictating on the Mac: the words land at the Linux cursor">
           <figcaption><b>Dictation</b>Talk, and the words land at the Linux cursor.</figcaption></figure>
       </div>
@@ -91,12 +95,12 @@
     <div class="group">
       <h3>Everything in reach</h3>
       <div class="cards">
-        <figure class="card"><img src="feature-files.svg" width="300" height="146" alt="The Files window: a file sent from the Mac to Linux, and one received back">
-          <figcaption><b>Files</b>Send and receive files, or drop them on the window.</figcaption></figure>
-        <figure class="card"><img src="feature-computers.svg" width="300" height="146" alt="Picking one of two Linux computers in the Mac app's list">
-          <figcaption><b>Your computers</b>Switch between Linux computers with one click.</figcaption></figure>
+        <figure class="card"><img src="feature-files.svg" width="300" height="146" alt="The Files window: sending and receiving files between computers">
+          <figcaption><b>Files</b>Send and receive files or folders, or drop them straight onto the window.</figcaption></figure>
+        <figure class="card"><img src="feature-computers.svg" width="300" height="146" alt="Picking a Linux computer from the list">
+          <figcaption><b>Your computers &amp; displays</b>Open multiple Linux windows at once, fit “This window” at 100–200 %, and pick any monitor.</figcaption></figure>
         <figure class="card"><img src="feature-browser.svg" width="300" height="146" alt="On another computer, the Linux desktop in a web browser">
-          <figcaption><b>Also in a browser</b>Away from your Mac? Open it in any web browser.</figcaption></figure>
+          <figcaption><b>Also in a browser</b>Away from the desktop app? Open it in Chrome, Safari, Edge or Firefox.</figcaption></figure>
       </div>
     </div>
   </section>
@@ -107,9 +111,11 @@
     <table>
       <thead><tr><th></th><th>Linux computer</th><th>Mac app</th></tr></thead>
       <tbody>
-        <tr><th>Nobody connected</th><td>0&nbsp;%&nbsp;CPU<sup>*</sup>, no GPU memory</td><td>—</td></tr>
+        <tr class="zero"><th>Nobody connected</th><td>0&nbsp;%&nbsp;CPU<sup>*</sup>, 0&nbsp;MB GPU</td><td>—</td></tr>
+        <tr><th>Memory while connected</th><td>~40&nbsp;MB GPU (Vulkan Video)</td><td>50&#8288;–&#8288;90&nbsp;MB RAM</td></tr>
         <tr><th>Everyday use</th><td>3&nbsp;%&nbsp;CPU<sup>*</sup></td><td>8&#8288;–&#8288;10&nbsp;%&nbsp;CPU<sup>*</sup></td></tr>
         <tr><th>Full-screen video with sound</th><td>6&nbsp;%&nbsp;CPU<sup>*</sup></td><td>32&nbsp;%&nbsp;CPU<sup>*</sup></td></tr>
+        <tr><th>Scaled 125–175&nbsp;% capture</th><td>31&nbsp;% faster (2.38&nbsp;ms)</td><td>even 1&nbsp;px lines</td></tr>
         <tr><th>Screen to screen</th><td colspan="2">about 27&nbsp;ms over Wi-Fi</td></tr>
       </tbody>
     </table>
@@ -118,28 +124,8 @@
 </main>
 
 <footer>
-  <p>Free and open source (MIT) · <a href="https://github.com/poudel-bibek/Darpan">Source on GitHub</a> · <a href="https://github.com/poudel-bibek/Darpan/releases">All releases</a>
-    · <a href="changelog.html">Changelog</a> · <a href="/">My website</a></p>
+  <p>Free and open source (MIT) · <a href="https://github.com/poudel-bibek/Darpan">GitHub</a> · <a href="https://github.com/poudel-bibek/Darpan/releases">Releases</a>
+    · <a href="changelog.html">Changelog</a> · <a href="https://github.com/poudel-bibek/Darpan/blob/main/PROTOCOL.md">Protocol</a> · <a href="https://github.com/poudel-bibek/Darpan/issues">Issues</a></p>
 </footer>
-<script>
-// Why Darpan: one card in each group stands forward, and the spotlight moves on by itself while the group
-// is on screen. Pointing at a card brings it forward. Nothing moves with reduced motion or on a phone.
-for (const group of document.querySelectorAll('.cards')) {
-  const cards = [...group.children], calm = matchMedia('(prefers-reduced-motion: reduce), (max-width: 760px)');
-  let at = 0, timer = 0, seen = false, over = false;
-  const show = (k) => { at = k; cards.forEach((c, j) => c.classList.toggle('on', j === k)); };
-  const tick = () => {
-    clearInterval(timer);
-    timer = seen && !over && !calm.matches ? setInterval(() => show((at + 1) % cards.length), 3200) : 0;
-  };
-  cards.forEach((c, k) => c.addEventListener('mouseenter', () => show(k)));
-  group.addEventListener('mouseenter', () => { over = true; tick(); });
-  group.addEventListener('mouseleave', () => { over = false; tick(); });
-  calm.addEventListener('change', tick);
-  new IntersectionObserver(([e]) => { seen = e.intersectionRatio >= 0.5; tick(); }, {threshold: 0.5}).observe(group);
-  group.classList.add('live');
-  show(0);
-}
-</script>
 </body>
 </html>
