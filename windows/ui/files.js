@@ -36,9 +36,10 @@
     theme: 'dark',
     transfers: [],
     mkdirSide: null,
-    conflict: null,       // { transferId, name, destPath }
-    lastTransfer: null,   // { dir, items, destDir }
-    dragSource: null,     // { side, items }
+    conflict: null,                // { transferId, name, destPath }
+    transferRequests: new Map(),   // transferId -> { dir, items, destDir }
+    pendingRequests: [],           // [{ dir, items, destDir }]
+    dragSource: null,              // { side, items }
   };
 
   function isWinPath(path, side) {
@@ -53,12 +54,19 @@
     return base + sep + name;
   }
 
+  function baseName(path) {
+    const clean = String(path || '').replace(/[\\/]+$/, '');
+    const idx = Math.max(clean.lastIndexOf('\\'), clean.lastIndexOf('/'));
+    return idx >= 0 ? clean.slice(idx + 1) : clean;
+  }
+
   function parentPath(path, side) {
     if (!path) return '';
     if (isWinPath(path, side)) {
-      const clean = path.replace(/[\\/]+$/, '');
+      const clean = path.replace(/\//g, '\\').replace(/\\+$/, '');
       if (/^[A-Za-z]:$/.test(clean)) return clean + '\\';
-      const idx = Math.max(clean.lastIndexOf('\\'), clean.lastIndexOf('/'));
+      if (/^\\\\[^\\]+\\[^\\]+$/.test(clean)) return clean;
+      const idx = clean.lastIndexOf('\\');
       if (idx < 0) return clean;
       const up = clean.slice(0, idx);
       return /^[A-Za-z]:$/.test(up) ? up + '\\' : up;
@@ -71,7 +79,10 @@
 
   function isRootPath(path, side) {
     if (!path) return true;
-    if (isWinPath(path, side)) return /^[A-Za-z]:[\\/]?$/.test(path.trim());
+    if (isWinPath(path, side)) {
+      const norm = path.trim().replace(/\//g, '\\');
+      return /^[A-Za-z]:\\?$/.test(norm) || /^\\\\[^\\]+\\[^\\]+\\?$/.test(norm);
+    }
     return path === '/';
   }
 
@@ -79,9 +90,24 @@
     if (!path) return [];
     if (isWinPath(path, side)) {
       const norm = path.replace(/\//g, '\\').replace(/\\+$/, '');
-      const parts = norm.split('\\').filter(Boolean);
       const out = [];
       let acc = '';
+      if (norm.startsWith('\\\\')) {
+        const parts = norm.slice(2).split('\\').filter(Boolean);
+        if (parts.length >= 2) {
+          acc = '\\\\' + parts[0] + '\\' + parts[1];
+          out.push({ label: acc, path: acc });
+          for (let i = 2; i < parts.length; i++) {
+            acc += '\\' + parts[i];
+            out.push({ label: parts[i], path: acc });
+          }
+        } else if (parts.length === 1) {
+          acc = '\\\\' + parts[0];
+          out.push({ label: acc, path: acc });
+        }
+        return out;
+      }
+      const parts = norm.split('\\').filter(Boolean);
       for (let i = 0; i < parts.length; i++) {
         if (i === 0 && /^[A-Za-z]:$/.test(parts[0])) {
           acc = parts[0] + '\\';
@@ -356,9 +382,48 @@
     renderSelectionFooter(side);
   }
 
+  function findPendingRequest(dir, name, destDir) {
+    const normDir = (p) => (!p ? '' : p === '/' ? '/' : p.replace(/[\\/]+$/, ''));
+    const normDest = normDir(destDir);
+    for (let i = state.pendingRequests.length - 1; i >= 0; i--) {
+      const req = state.pendingRequests[i];
+      if (dir && req.dir !== dir) continue;
+      const reqDest = normDir(req.destDir);
+      if (normDest && reqDest && reqDest !== normDest) continue;
+      if (!name || req.items.some((p) => baseName(p) === name)) return req;
+    }
+    if (normDest) {
+      for (let i = state.pendingRequests.length - 1; i >= 0; i--) {
+        const req = state.pendingRequests[i];
+        if (dir && req.dir !== dir) continue;
+        if (!name || req.items.some((p) => baseName(p) === name)) return req;
+      }
+    }
+    return null;
+  }
+
+  function bindTransferRequests(transfers) {
+    const liveIds = new Set();
+    for (const t of transfers) {
+      liveIds.add(t.id);
+      if (state.transferRequests.has(t.id)) continue;
+      const match = findPendingRequest(t.dir, t.name, '');
+      if (match) state.transferRequests.set(t.id, match);
+    }
+    for (const id of Array.from(state.transferRequests.keys())) {
+      if (!liveIds.has(id)) state.transferRequests.delete(id);
+    }
+  }
+
   function startTransfer(dir, items, destDir, conflict = 'ask', extra = null) {
     if (!items || !items.length) return;
-    state.lastTransfer = { dir, items, destDir };
+    const req = { dir, items: items.slice(), destDir };
+    if (extra && extra.transferId != null) {
+      state.transferRequests.set(extra.transferId, req);
+    } else {
+      state.pendingRequests.push(req);
+      if (state.pendingRequests.length > 32) state.pendingRequests.shift();
+    }
     const msg = { t: 'transfer', dir, items, destDir, conflict };
     if (extra && extra.transferId != null) msg.transferId = extra.transferId;
     DarpanBridge.send(msg);
@@ -670,11 +735,15 @@
     btn.addEventListener('click', () => {
       if (!state.conflict) return;
       const choice = btn.dataset.conflict;
-      const last = state.lastTransfer;
       const xfer = state.transfers.find((t) => t.id === state.conflict.transferId);
-      const dir = (xfer && xfer.dir) || (last && last.dir) || 'upload';
-      const items = (last && last.items) || [state.conflict.name];
-      const destDir = (last && last.destDir) || parentPath(state.conflict.destPath, dir === 'upload' ? 'remote' : 'local');
+      const saved = state.transferRequests.get(state.conflict.transferId);
+      const dir = (saved && saved.dir) || (xfer && xfer.dir) || 'upload';
+      const fallbackDest = state.conflict.destPath
+        ? parentPath(state.conflict.destPath, dir === 'upload' ? 'remote' : 'local')
+        : '';
+      const matched = saved || findPendingRequest(dir, state.conflict.name, fallbackDest);
+      const items = (matched && matched.items) || [state.conflict.name];
+      const destDir = (matched && matched.destDir) || fallbackDest;
       startTransfer(dir, items, destDir, choice, { transferId: state.conflict.transferId });
       closeConflictModal();
     });
@@ -715,7 +784,10 @@
       }
       if (Array.isArray(msg.localEntries)) panes.local.entries = msg.localEntries;
       if (Array.isArray(msg.remoteEntries)) panes.remote.entries = msg.remoteEntries;
-      if (Array.isArray(msg.transfers)) state.transfers = msg.transfers;
+      if (Array.isArray(msg.transfers)) {
+        state.transfers = msg.transfers;
+        bindTransferRequests(state.transfers);
+      }
 
       renderPane('local');
       renderPane('remote');

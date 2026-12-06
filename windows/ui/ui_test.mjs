@@ -477,7 +477,7 @@ try {
     msgs[0]?.t === 'list' && msgs[0]?.side === 'local' && msgs[0]?.showHidden === true && withHidden.includes('.env'),
     JSON.stringify(msgs[0]));
 
-  // Breadcrumb navigation & Up button
+  // Breadcrumb navigation & Up button (drive, POSIX, and UNC network share paths)
   await clearSent();
   await ev(`document.querySelector('#crumbsRemote .crumb:nth-child(3)').click()`);
   await ev(`document.querySelector('button[data-side="local"][data-act="up"]').click()`);
@@ -486,6 +486,22 @@ try {
     msgs[0]?.t === 'list' && msgs[0]?.side === 'remote' && msgs[0]?.path === '/srv'
     && msgs[1]?.t === 'list' && msgs[1]?.side === 'local' && msgs[1]?.path === 'C:\\Users\\demo',
     JSON.stringify(msgs));
+
+  await clearSent();
+  await receive({ ...sampleFilesState, localPath: '\\\\fileserver\\share\\folder\\sub' });
+  const uncCrumbs = await ev(`[...document.querySelectorAll('#crumbsLocal .crumb')].map(b => b.textContent)`);
+  await ev(`document.querySelector('#crumbsLocal .crumb:nth-child(1)').click()`);
+  await ev(`document.querySelector('button[data-side="local"][data-act="up"]').click()`);
+  msgs = await sent();
+  await receive({ ...sampleFilesState, localPath: '\\\\fileserver\\share' });
+  const uncRootUpDisabled = await ev(`document.querySelector('button[data-side="local"][data-act="up"]').disabled`);
+  ok('UNC breadcrumbs & Up preserve \\\\server\\share prefix',
+    JSON.stringify(uncCrumbs) === JSON.stringify(['\\\\fileserver\\share', 'folder', 'sub'])
+    && msgs[0]?.path === '\\\\fileserver\\share'
+    && msgs[1]?.path === '\\\\fileserver\\share\\folder'
+    && uncRootUpDisabled,
+    JSON.stringify({ uncCrumbs, msgs, uncRootUpDisabled }));
+  await receive(sampleFilesState);
 
   // New folder modal
   await clearSent();
@@ -542,14 +558,22 @@ try {
     msgs[0]?.t === 'transfer' && msgs[0]?.dir === 'upload' && msgs[0]?.destDir === '/srv/demo/Projects',
     JSON.stringify(msgs[0]));
 
-  // Conflict modal
+  // Conflict modal: queue an unrelated download (B) after upload (A), then resolve A's conflict
+  await clearSent();
+  await ev(`
+    document.querySelector('#listRemote .file-row[data-name="video.mp4"]').click();
+    document.getElementById('btnDownload').click();
+  `);
   await clearSent();
   await receive({ t: 'conflict', transferId: 1, name: 'archive.zip', destPath: '/srv/demo/Projects/archive.zip' });
   ok('conflict message opens dialog', await ev(`!document.getElementById('conflictModal').hidden && document.getElementById('conflictBody').textContent.includes('archive.zip')`));
   await ev(`document.querySelector('#conflictModal [data-conflict="rename"]').click()`);
   msgs = await sent();
-  ok('conflict Keep both sends conflict:rename',
-    msgs[0]?.t === 'transfer' && msgs[0]?.conflict === 'rename' && msgs[0]?.transferId === 1
+  ok('conflict Keep both sends matching transfer request',
+    msgs[0]?.t === 'transfer' && msgs[0]?.dir === 'upload' && msgs[0]?.conflict === 'rename' && msgs[0]?.transferId === 1
+    && msgs[0]?.destDir === '/srv/demo/Projects'
+    && Array.isArray(msgs[0]?.items) && msgs[0].items.includes('C:\\Users\\demo\\Documents\\archive.zip')
+    && !msgs[0].items.some((p) => p.includes('video.mp4'))
     && await ev(`document.getElementById('conflictModal').hidden`),
     JSON.stringify(msgs[0]));
 

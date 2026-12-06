@@ -89,6 +89,10 @@ try {
 }
 
 # 3) Build Rust Darpan.exe with local path stripping
+$AppManifest = Join-Path $WinDir 'crates\darpan-win\Cargo.toml'
+if (-not (Test-Path $AppManifest)) {
+    throw "darpan-win crate not found at $AppManifest (build.ps1 requires the darpan-win executable crate)"
+}
 Write-Host "==> Darpan.exe ($RustTarget)"
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $RemapFlags = @(
