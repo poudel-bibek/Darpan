@@ -318,6 +318,43 @@ impl TailnetController {
         Ok(())
     }
 
+    pub fn request_login(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        on_url: impl FnOnce(String) + Send + 'static,
+    ) {
+        let Some((ctl, token)) = self.control_endpoint() else {
+            return;
+        };
+        if !is_loopback_http_url(&ctl) {
+            return;
+        }
+        let url = format!("{}/login", ctl.trim_end_matches('/'));
+        let mut rx = self.rx.clone();
+        rt.spawn(async move {
+            let client = HttpClient::new();
+            let _ = client
+                .post_empty(&url, Some(&token), None, Duration::from_secs(5))
+                .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let auth = rx.borrow().auth_url.clone();
+                if auth.starts_with("https://") {
+                    on_url(auth);
+                    return;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return;
+                }
+                match tokio::time::timeout(rem, rx.changed()).await {
+                    Ok(Ok(())) => {}
+                    _ => return,
+                }
+            }
+        });
+    }
+
     pub fn logout(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
         let Some((ctl, token)) = self.control_endpoint() else {
             return;

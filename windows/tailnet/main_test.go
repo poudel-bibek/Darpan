@@ -39,6 +39,8 @@ type fakeBackend struct {
 	mu             sync.Mutex
 	status         StatusSnapshot
 	loggedOut      bool
+	loginCalls     atomic.Int32
+	loginAuthURL   string
 	closed         bool
 	updates        chan StatusSnapshot
 	listenCalls    int
@@ -77,12 +79,30 @@ func (f *fakeBackend) Logout(ctx context.Context) error {
 	f.mu.Lock()
 	f.loggedOut = true
 	f.status.BackendState = "NeedsLogin"
+	f.status.AuthURL = ""
 	f.status.certDomains = nil
 	snap := f.status
 	f.mu.Unlock()
 	select {
 	case f.updates <- snap:
 	default:
+	}
+	return nil
+}
+
+func (f *fakeBackend) StartLoginInteractive(ctx context.Context) error {
+	f.loginCalls.Add(1)
+	f.mu.Lock()
+	if f.loginAuthURL != "" {
+		f.status.AuthURL = f.loginAuthURL
+	}
+	snap := f.status
+	f.mu.Unlock()
+	if snap.AuthURL != "" {
+		select {
+		case f.updates <- snap:
+		default:
+		}
 	}
 	return nil
 }
@@ -1489,5 +1509,82 @@ func TestSharedModeRuntimeFileAndIdleExit(t *testing.T) {
 
 	if _, err := os.Stat(rtPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected runtime.json to be removed on clean exit, stat err=%v", err)
+	}
+}
+
+func TestControlLoginInteractiveEndpoint(t *testing.T) {
+	backend := newFakeBackend(StatusSnapshot{
+		BackendState: "NeedsLogin",
+		Peers:        []PeerInfo{},
+	})
+	backend.loginAuthURL = "https://login.tailscale.com/a/test1234"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runWithOptions(ctx, backend, pw, nil, runOptions{NoSocks: true})
+	}()
+
+	var info startupInfo
+	line, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read startup info: %v", err)
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &info); err != nil {
+		t.Fatalf("parse startup info: %v", err)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	// GET /login must fail with 405
+	reqGet, _ := http.NewRequest("GET", info.Ctl+"/login", nil)
+	reqGet.Header.Set("Authorization", "Bearer "+info.Token)
+	respGet, err := client.Do(reqGet)
+	if err != nil {
+		t.Fatalf("GET /login: %v", err)
+	}
+	_ = respGet.Body.Close()
+	if respGet.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /login, got %d", respGet.StatusCode)
+	}
+
+	// POST /login triggers StartLoginInteractive and updates status auth_url
+	reqPost, _ := http.NewRequest("POST", info.Ctl+"/login", strings.NewReader("{}"))
+	reqPost.Header.Set("Authorization", "Bearer "+info.Token)
+	respPost, err := client.Do(reqPost)
+	if err != nil {
+		t.Fatalf("POST /login: %v", err)
+	}
+	_ = respPost.Body.Close()
+	if respPost.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for POST /login, got %d", respPost.StatusCode)
+	}
+	if backend.loginCalls.Load() != 1 {
+		t.Fatalf("expected 1 StartLoginInteractive call, got %d", backend.loginCalls.Load())
+	}
+
+	reqSt, _ := http.NewRequest("GET", info.Ctl+"/status", nil)
+	reqSt.Header.Set("Authorization", "Bearer "+info.Token)
+	respSt, err := client.Do(reqSt)
+	if err != nil {
+		t.Fatalf("GET /status: %v", err)
+	}
+	var st StatusSnapshot
+	_ = json.NewDecoder(respSt.Body).Decode(&st)
+	_ = respSt.Body.Close()
+	if st.AuthURL != "https://login.tailscale.com/a/test1234" {
+		t.Fatalf("expected auth_url after POST /login, got %+v", st)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("runWithOptions exit: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
 	}
 }

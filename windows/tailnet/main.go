@@ -99,6 +99,10 @@ func (b *tsnetBackend) Logout(ctx context.Context) error {
 	return b.lc.Logout(ctx)
 }
 
+func (b *tsnetBackend) StartLoginInteractive(ctx context.Context) error {
+	return b.lc.StartLoginInteractive(ctx)
+}
+
 func (b *tsnetBackend) ListenTLS(network, addr string) (net.Listener, error) {
 	return b.srv.ListenTLS(network, addr)
 }
@@ -131,9 +135,26 @@ func (b *tsnetBackend) QueryServeHelpURL(ctx context.Context) (string, error) {
 }
 
 // Watch subscribes to WatchIPNBus so state/authURL/peer/capability changes stream immediately
-// with zero steady-state polling.
+// with zero steady-state polling. When the backend settles in NeedsLogin without an AuthURL
+// (e.g. tsnet.Start raced with initial startup, or after Logout), it triggers StartLoginInteractive
+// so a fresh BrowseToURL notification is guaranteed to arrive.
 func (b *tsnetBackend) Watch(ctx context.Context, onChange func(StatusSnapshot)) {
 	mask := ipn.NotifyInitialState | ipn.NotifyInitialStatus | ipn.NotifyPeerChanges
+	var lastLoginKick time.Time
+	maybeKickLogin := func(snap StatusSnapshot) {
+		if snap.BackendState == "NeedsLogin" && snap.AuthURL == "" {
+			if time.Since(lastLoginKick) >= 15*time.Second {
+				lastLoginKick = time.Now()
+				go func() {
+					lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					_ = b.lc.StartLoginInteractive(lctx)
+				}()
+			}
+		} else if snap.BackendState == "Running" || snap.AuthURL != "" {
+			lastLoginKick = time.Time{}
+		}
+	}
 	for ctx.Err() == nil {
 		watcher, err := b.lc.WatchIPNBus(ctx, mask)
 		if err != nil {
@@ -160,6 +181,7 @@ func (b *tsnetBackend) Watch(ctx context.Context, onChange func(StatusSnapshot))
 					lastBrowseURL = ""
 					snap.AuthURL = ""
 				}
+				maybeKickLogin(snap)
 				onChange(snap)
 				continue
 			}
@@ -195,6 +217,7 @@ func (b *tsnetBackend) Watch(ctx context.Context, onChange func(StatusSnapshot))
 				lastBrowseURL = ""
 				snap.AuthURL = ""
 			}
+			maybeKickLogin(snap)
 			onChange(snap)
 		}
 	}

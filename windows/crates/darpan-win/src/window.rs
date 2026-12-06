@@ -638,7 +638,15 @@ fn handle_connect_ipc(app: &Rc<RefCell<SharedApp>>, raw_json: &str) {
                 let _ = a
                     .tailnet
                     .ensure_started(a.rt.handle(), a.host_ctl.is_installed());
-                a.tailnet.snapshot().auth_url
+                let cur = a.tailnet.snapshot().auth_url;
+                if !is_safe_https_url(&cur) {
+                    a.tailnet.request_login(a.rt.handle(), |url| {
+                        if is_safe_https_url(&url) {
+                            open_external_url(&url);
+                        }
+                    });
+                }
+                cur
             };
             if is_safe_https_url(&auth_url) {
                 open_external_url(&auth_url);

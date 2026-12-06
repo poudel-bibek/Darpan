@@ -220,6 +220,7 @@ pub struct HostHub {
     pub clipboard: Arc<ClipboardHub>,
     pub display: Mutex<DisplayManager>,
     pub tailnet: Mutex<TailnetSnapshot>,
+    tailnet_ctl: Mutex<Option<(String, String)>>,
     sessions: Mutex<HashMap<String, RegisteredSession>>,
     unauthed: Mutex<UnauthedCounts>,
     proxy_trusted: AtomicBool,
@@ -230,6 +231,7 @@ pub struct HostHub {
     enc_label: Mutex<String>,
     restore_gen: AtomicU32,
     ctl_notify_tx: broadcast::Sender<()>,
+    tailnet_retry_tx: broadcast::Sender<()>,
     shutdown_tx: broadcast::Sender<()>,
     listening_port: AtomicU16,
 }
@@ -237,6 +239,7 @@ pub struct HostHub {
 impl HostHub {
     pub fn new(cfg: HostConfig, auth_store: AuthStore) -> Arc<Self> {
         let (ctl_notify_tx, _) = broadcast::channel(64);
+        let (tailnet_retry_tx, _) = broadcast::channel(8);
         let (shutdown_tx, _) = broadcast::channel(8);
         let screen_state = cfg.data_dir.join("screen.json");
         let display = DisplayManager::new(cfg.synthetic, cfg.synthetic_size, screen_state);
@@ -262,6 +265,7 @@ impl HostHub {
                 serve_state: "off".to_string(),
                 ..Default::default()
             }),
+            tailnet_ctl: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             unauthed: Mutex::new(UnauthedCounts::default()),
             proxy_trusted: AtomicBool::new(false),
@@ -272,6 +276,7 @@ impl HostHub {
             enc_label: Mutex::new("mf".to_string()),
             restore_gen: AtomicU32::new(0),
             ctl_notify_tx,
+            tailnet_retry_tx,
             shutdown_tx,
             listening_port: AtomicU16::new(port),
         })
@@ -346,6 +351,22 @@ impl HostHub {
 
     pub fn subscribe_ctl(&self) -> broadcast::Receiver<()> {
         self.ctl_notify_tx.subscribe()
+    }
+
+    pub fn subscribe_tailnet_retry(&self) -> broadcast::Receiver<()> {
+        self.tailnet_retry_tx.subscribe()
+    }
+
+    pub fn request_tailnet_retry(&self) {
+        let _ = self.tailnet_retry_tx.send(());
+    }
+
+    pub fn set_sidecar_endpoint(&self, endpoint: Option<(String, String)>) {
+        *self.tailnet_ctl.lock().unwrap() = endpoint;
+    }
+
+    pub fn sidecar_endpoint(&self) -> Option<(String, String)> {
+        self.tailnet_ctl.lock().unwrap().clone()
     }
 
     pub fn subscribe_shutdown(&self) -> broadcast::Receiver<()> {
