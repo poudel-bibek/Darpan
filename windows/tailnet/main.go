@@ -1,8 +1,10 @@
 // darpan-net: pure-Go Tailscale (tsnet) sidecar for Darpan on Windows.
 //
-// Exposes an ephemeral authenticated loopback SOCKS5 proxy and authenticated loopback HTTP
-// control/SSE API, emits a single startup JSON line on stdout, and exits cleanly on
-// POST /shutdown, OS signal, or stdin EOF (parent process exit).
+// Exposes an optional authenticated loopback SOCKS5 proxy, an authenticated loopback HTTP
+// control/SSE API, and optional tsnet :443 HTTPS reverse-proxying for darpan-host.
+// Emits a single startup JSON line on stdout and exits cleanly on POST /shutdown, OS signal,
+// stdin EOF (non-shared mode), or after 3 s idle with no SSE subscribers and no active serve
+// (--shared mode).
 package main
 
 import (
@@ -14,13 +16,17 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
@@ -29,12 +35,31 @@ import (
 	"tailscale.com/types/logger"
 )
 
+const defaultSharedIdleTimeout = 3 * time.Second
+
 type startupInfo struct {
 	Socks string `json:"socks"`
 	User  string `json:"user"`
 	Pass  string `json:"pass"`
 	Ctl   string `json:"ctl"`
 	Token string `json:"token"`
+}
+
+type runtimeInfo struct {
+	PID   int    `json:"pid"`
+	Socks string `json:"socks"`
+	User  string `json:"user"`
+	Pass  string `json:"pass"`
+	Ctl   string `json:"ctl"`
+	Token string `json:"token"`
+}
+
+type runOptions struct {
+	NoSocks           bool
+	ServeUpstream     string
+	Shared            bool
+	RuntimePath       string
+	SharedIdleTimeout time.Duration
 }
 
 // tsnetBackend wraps an embedded tsnet.Server and its LocalClient.
@@ -74,8 +99,39 @@ func (b *tsnetBackend) Logout(ctx context.Context) error {
 	return b.lc.Logout(ctx)
 }
 
-// Watch subscribes to WatchIPNBus so state/authURL/peer changes stream immediately with
-// zero steady-state polling.
+func (b *tsnetBackend) ListenTLS(network, addr string) (net.Listener, error) {
+	return b.srv.ListenTLS(network, addr)
+}
+
+func (b *tsnetBackend) WarmCert(ctx context.Context, domain string) error {
+	_, _, err := b.lc.CertPair(ctx, domain)
+	return err
+}
+
+func (b *tsnetBackend) WhoIs(ctx context.Context, remoteAddr string) (whoIsUser, error) {
+	resp, err := b.lc.WhoIs(ctx, remoteAddr)
+	if err != nil {
+		return whoIsUser{}, err
+	}
+	if resp == nil || resp.UserProfile == nil {
+		return whoIsUser{}, nil
+	}
+	return whoIsUser{
+		Login: resp.UserProfile.LoginName,
+		Name:  resp.UserProfile.DisplayName,
+	}, nil
+}
+
+func (b *tsnetBackend) QueryServeHelpURL(ctx context.Context) (string, error) {
+	resp, err := b.lc.QueryFeature(ctx, "serve")
+	if err != nil || resp == nil {
+		return "", err
+	}
+	return resp.URL, nil
+}
+
+// Watch subscribes to WatchIPNBus so state/authURL/peer/capability changes stream immediately
+// with zero steady-state polling.
 func (b *tsnetBackend) Watch(ctx context.Context, onChange func(StatusSnapshot)) {
 	mask := ipn.NotifyInitialState | ipn.NotifyInitialStatus | ipn.NotifyPeerChanges
 	for ctx.Err() == nil {
@@ -111,6 +167,7 @@ func (b *tsnetBackend) Watch(ctx context.Context, onChange func(StatusSnapshot))
 				n.BrowseToURL != nil ||
 				n.LoginFinished != nil ||
 				n.SelfChange != nil ||
+				(n.Prefs != nil && n.Prefs.Valid()) ||
 				len(n.PeersChanged) > 0 ||
 				len(n.PeersRemoved) > 0 ||
 				n.ErrMessage != nil
@@ -158,6 +215,10 @@ func snapshotFromIPN(st *ipnstate.Status, fallbackAuthURL string) StatusSnapshot
 	}
 	if st.CurrentTailnet != nil {
 		snap.Tailnet = st.CurrentTailnet.Name
+		snap.magicDNSEnabled = st.CurrentTailnet.MagicDNSEnabled
+	}
+	if len(st.CertDomains) > 0 {
+		snap.certDomains = append([]string(nil), st.CertDomains...)
 	}
 	for _, ip := range st.TailscaleIPs {
 		snap.SelfIPs = append(snap.SelfIPs, ip.String())
@@ -200,19 +261,143 @@ func randomHex(nBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// run orchestrates the sidecar lifecycle: credentials, SOCKS5, HTTP control API, WatchIPNBus,
-// single-line JSON announcement on stdout, and clean exit on context cancel, /shutdown, or stdin EOF.
+// sanitizeHostname derives a DNS-safe `darpan-<slug>` hostname (max 50-char slug), matching
+// `mac/Sources/Darpan/Tailnet.swift` so Darpan never clashes with official Tailscale Desktop.
+func sanitizeHostname(raw string) string {
+	cleaned := strings.ToLower(raw)
+	cleaned = strings.ReplaceAll(cleaned, "\u2019", "")
+	cleaned = strings.ReplaceAll(cleaned, "'", "")
+
+	var b strings.Builder
+	prevDash := true
+	for _, r := range cleaned {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			// Skip non-ASCII letters/digits by separating with '-' for RFC 1123 hostname safety.
+			if !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		slug = "windows"
+	}
+	if len(slug) > 50 {
+		slug = strings.TrimRight(slug[:50], "-")
+		if slug == "" {
+			slug = "windows"
+		}
+	}
+	return "darpan-" + slug
+}
+
+func defaultHostname() string {
+	host, err := os.Hostname()
+	if err != nil {
+		return "darpan-windows"
+	}
+	return sanitizeHostname(host)
+}
+
+func watchSharedIdle(
+	ctx context.Context,
+	idleTimeout time.Duration,
+	isBusy func() bool,
+	busyEpoch *atomic.Uint64,
+	notifyCh <-chan struct{},
+	cancel func(),
+) {
+	if idleTimeout <= 0 {
+		idleTimeout = defaultSharedIdleTimeout
+	}
+	var (
+		timer      *time.Timer
+		timerC     <-chan time.Time
+		armedEpoch uint64
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+		}
+	}
+	check := func() {
+		if isBusy() {
+			stopTimer()
+			return
+		}
+		curEpoch := busyEpoch.Load()
+		if timer == nil || armedEpoch != curEpoch {
+			stopTimer()
+			armedEpoch = curEpoch
+			timer = time.NewTimer(idleTimeout)
+			timerC = timer.C
+		}
+	}
+	defer stopTimer()
+	check()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-notifyCh:
+			check()
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			if !isBusy() && busyEpoch.Load() == armedEpoch {
+				cancel()
+				return
+			}
+			check()
+		}
+	}
+}
+
 func run(ctx context.Context, backend tailnetBackend, stdout io.Writer, stdin io.Reader) error {
+	return runWithOptions(ctx, backend, stdout, stdin, runOptions{})
+}
+
+// runWithOptions orchestrates the sidecar lifecycle: credentials, optional SOCKS5, HTTP control
+// API, tsnet :443 serveManager, WatchIPNBus, optional --shared runtime.json + idle auto-exit,
+// single-line JSON announcement on stdout, and clean teardown.
+func runWithOptions(ctx context.Context, backend tailnetBackend, stdout io.Writer, stdin io.Reader, opts runOptions) error {
+	var initialUpstream *url.URL
+	if opts.ServeUpstream != "" {
+		parsed, err := validateServeUpstream(opts.ServeUpstream)
+		if err != nil {
+			return fmt.Errorf("invalid --serve-upstream: %w", err)
+		}
+		initialUpstream = parsed
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	user, err := randomHex(12)
-	if err != nil {
-		return err
-	}
-	pass, err := randomHex(24)
-	if err != nil {
-		return err
+	var user, pass string
+	if !opts.NoSocks {
+		var err error
+		user, err = randomHex(12)
+		if err != nil {
+			return err
+		}
+		pass, err = randomHex(24)
+		if err != nil {
+			return err
+		}
 	}
 	token, err := randomHex(24)
 	if err != nil {
@@ -226,15 +411,48 @@ func run(ctx context.Context, backend tailnetBackend, stdout io.Writer, stdin io
 	if initialSnap.Peers == nil {
 		initialSnap.Peers = []PeerInfo{}
 	}
-	hub := newEventHub(initialSnap)
 
-	socks, err := newSocksServer(user, pass, backend.Dial)
-	if err != nil {
-		return fmt.Errorf("listen socks5: %w", err)
+	idleNotify := make(chan struct{}, 1)
+	var busyEpoch atomic.Uint64
+	notifyIdle := func(becameBusy bool) {
+		if becameBusy {
+			busyEpoch.Add(1)
+		}
+		select {
+		case idleNotify <- struct{}{}:
+		default:
+		}
 	}
-	ctl, err := newControlServer(token, backend, hub, cancel)
+
+	hub := newEventHub(initialSnap, func(added bool) {
+		notifyIdle(added)
+	})
+	coord := newStatusCoordinator(initialSnap, hub)
+	serveMgr := newServeManager(ctx, backend, initialSnap, coord.PublishServe, func() {
+		notifyIdle(true)
+	})
+	coord.SetServe(serveMgr)
+	if initialUpstream != nil {
+		serveMgr.Arm(initialUpstream)
+	}
+	// Seed hub with initial serve_* fields without blocking on ListenTLS.
+	coord.PublishServe()
+
+	var socks *socksServer
+	var socksAddr string
+	if !opts.NoSocks {
+		socks, err = newSocksServer(user, pass, backend.Dial)
+		if err != nil {
+			return fmt.Errorf("listen socks5: %w", err)
+		}
+		socksAddr = socks.Addr()
+	}
+
+	ctl, err := newControlServer(token, backend, coord, serveMgr, hub, cancel)
 	if err != nil {
-		_ = socks.Close()
+		if socks != nil {
+			_ = socks.Close()
+		}
 		return fmt.Errorf("listen control: %w", err)
 	}
 
@@ -243,21 +461,99 @@ func run(ctx context.Context, backend tailnetBackend, stdout io.Writer, stdin io
 	go func() {
 		defer wg.Done()
 		backend.Watch(ctx, func(snap StatusSnapshot) {
-			hub.Publish(snap)
+			coord.UpdateBackend(snap)
 		})
 	}()
 	go func() {
 		defer wg.Done()
-		_ = socks.Serve(ctx)
+		serveMgr.Run()
 	}()
 	go func() {
 		defer wg.Done()
 		_ = ctl.Serve()
 	}()
+	if socks != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = socks.Serve(ctx)
+		}()
+	}
 
-	// Exit cleanly when parent closes stdin (or crashes). Guard against invalid stdin
-	// handles when a -H=windowsgui binary is launched standalone without a redirected pipe.
-	if stdin != nil {
+	wroteRuntime := false
+	cleanupAll := func() {
+		cancel()
+		if wroteRuntime && opts.RuntimePath != "" {
+			_ = os.Remove(opts.RuntimePath)
+			wroteRuntime = false
+		}
+		serveMgr.Close()
+		hub.Close()
+		_ = ctl.Close()
+		if socks != nil {
+			_ = socks.Close()
+		}
+		_ = backend.Close()
+		wg.Wait()
+	}
+
+	if opts.Shared && opts.RuntimePath != "" {
+		rt := runtimeInfo{
+			PID:   os.Getpid(),
+			Socks: socksAddr,
+			User:  user,
+			Pass:  pass,
+			Ctl:   ctl.URL(),
+			Token: token,
+		}
+		rtBytes, err := json.Marshal(rt)
+		if err != nil {
+			cleanupAll()
+			return err
+		}
+		if err := writePrivateFile(opts.RuntimePath, rtBytes); err != nil {
+			cleanupAll()
+			return fmt.Errorf("write runtime.json: %w", err)
+		}
+		wroteRuntime = true
+	}
+
+	// Emit the single startup JSON line on stdout before starting idle auto-exit timer.
+	info := startupInfo{
+		Socks: socksAddr,
+		User:  user,
+		Pass:  pass,
+		Ctl:   ctl.URL(),
+		Token: token,
+	}
+	line, err := json.Marshal(info)
+	if err != nil {
+		cleanupAll()
+		return err
+	}
+	if _, err := fmt.Fprintf(stdout, "%s\n", line); err != nil {
+		cleanupAll()
+		return err
+	}
+
+	if opts.Shared {
+		// In --shared mode, ignore stdin EOF and auto-exit after idleTimeout with no SSE
+		// subscribers and no active serve.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			watchSharedIdle(
+				ctx,
+				opts.SharedIdleTimeout,
+				func() bool { return hub.SubscriberCount() > 0 || serveMgr.IsServing() },
+				&busyEpoch,
+				idleNotify,
+				cancel,
+			)
+		}()
+	} else if stdin != nil {
+		// Non-shared mode: exit cleanly when parent closes stdin (or crashes). Guard against
+		// invalid stdin handles when a -H=windowsgui binary is launched standalone.
 		watchStdin := true
 		if f, ok := stdin.(*os.File); ok {
 			if _, statErr := f.Stat(); statErr != nil {
@@ -272,41 +568,28 @@ func run(ctx context.Context, backend tailnetBackend, stdout io.Writer, stdin io
 		}
 	}
 
-	// Emit the single startup JSON line on stdout.
-	info := startupInfo{
-		Socks: socks.Addr(),
-		User:  user,
-		Pass:  pass,
-		Ctl:   ctl.URL(),
-		Token: token,
-	}
-	line, err := json.Marshal(info)
-	if err != nil {
-		cancel()
-		return err
-	}
-	if _, err := fmt.Fprintf(stdout, "%s\n", line); err != nil {
-		cancel()
-		return err
-	}
-
 	<-ctx.Done()
-	hub.Close()
-	_ = ctl.Close()
-	_ = socks.Close()
-	_ = backend.Close()
-	wg.Wait()
+	cleanupAll()
 	return nil
 }
 
 func main() {
 	stateDir := flag.String("state-dir", "", "directory for Tailscale node state and lockfile")
-	hostname := flag.String("hostname", "darpan-windows", "Tailscale machine hostname")
+	hostname := flag.String("hostname", defaultHostname(), "Tailscale machine hostname")
+	noSocks := flag.Bool("no-socks", false, "skip starting the local SOCKS5 proxy listener")
+	serveUpstream := flag.String("serve-upstream", "", "loopback HTTP upstream to serve on tailnet :443 (e.g. http://127.0.0.1:47471)")
+	shared := flag.Bool("shared", false, "shared node mode: write runtime.json, ignore stdin EOF, exit after 3s idle")
 	flag.Parse()
 
 	if *stateDir == "" {
 		fmt.Fprintln(os.Stderr, "darpan-net: --state-dir is required")
 		os.Exit(2)
+	}
+	if *serveUpstream != "" {
+		if _, err := validateServeUpstream(*serveUpstream); err != nil {
+			fmt.Fprintf(os.Stderr, "darpan-net: invalid --serve-upstream: %v\n", err)
+			os.Exit(2)
+		}
 	}
 
 	lockFile, err := acquireLock(*stateDir)
@@ -325,7 +608,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, backend, os.Stdout, os.Stdin); err != nil {
+	opts := runOptions{
+		NoSocks:           *noSocks,
+		ServeUpstream:     *serveUpstream,
+		Shared:            *shared,
+		SharedIdleTimeout: defaultSharedIdleTimeout,
+	}
+	if *shared {
+		opts.RuntimePath = filepath.Join(*stateDir, "runtime.json")
+	}
+
+	if err := runWithOptions(ctx, backend, os.Stdout, os.Stdin, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "darpan-net: %v\n", err)
 		os.Exit(1)
 	}

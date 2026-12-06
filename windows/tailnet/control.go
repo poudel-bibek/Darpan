@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -27,35 +28,55 @@ type PeerInfo struct {
 
 // StatusSnapshot is the JSON payload returned by GET /status and streamed over GET /events.
 type StatusSnapshot struct {
-	BackendState string     `json:"backend_state"`
-	AuthURL      string     `json:"auth_url,omitempty"`
-	Account      string     `json:"account,omitempty"`
-	DNSName      string     `json:"dns_name,omitempty"`
-	Tailnet      string     `json:"tailnet,omitempty"`
-	SelfIPs      []string   `json:"self_ips,omitempty"`
-	Peers        []PeerInfo `json:"peers"`
-	Error        string     `json:"error,omitempty"`
+	BackendState  string     `json:"backend_state"`
+	AuthURL       string     `json:"auth_url,omitempty"`
+	Account       string     `json:"account,omitempty"`
+	DNSName       string     `json:"dns_name,omitempty"`
+	Tailnet       string     `json:"tailnet,omitempty"`
+	SelfIPs       []string   `json:"self_ips,omitempty"`
+	Peers         []PeerInfo `json:"peers"`
+	Error         string     `json:"error,omitempty"`
+	ServeState    string     `json:"serve_state"`
+	ServeURL      string     `json:"serve_url"`
+	ServeUpstream string     `json:"serve_upstream"`
+	ServeError    string     `json:"serve_error"`
+	ServeHelpURL  string     `json:"serve_help_url"`
+
+	// Internal IPN metadata consumed by serveManager (excluded from JSON wire payloads).
+	magicDNSEnabled bool
+	certDomains     []string
 }
 
 // eventHub fans out deduplicated JSON status snapshots to SSE subscribers (0 Hz steady state).
 type eventHub struct {
-	mu      sync.Mutex
-	latest  []byte
-	subs    map[chan []byte]struct{}
-	closed  bool
+	mu           sync.Mutex
+	latest       []byte
+	subs         map[chan []byte]struct{}
+	closed       bool
+	onSubsChange func(added bool)
 }
 
-func newEventHub(initial StatusSnapshot) *eventHub {
+func newEventHub(initial StatusSnapshot, onSubsChange func(added bool)) *eventHub {
+	if initial.Peers == nil {
+		initial.Peers = []PeerInfo{}
+	}
+	if initial.ServeState == "" {
+		initial.ServeState = serveStateOff
+	}
 	raw, _ := json.Marshal(initial)
 	return &eventHub{
-		latest: raw,
-		subs:   make(map[chan []byte]struct{}),
+		latest:       raw,
+		subs:         make(map[chan []byte]struct{}),
+		onSubsChange: onSubsChange,
 	}
 }
 
 func (h *eventHub) Publish(snap StatusSnapshot) bool {
 	if snap.Peers == nil {
 		snap.Peers = []PeerInfo{}
+	}
+	if snap.ServeState == "" {
+		snap.ServeState = serveStateOff
 	}
 	raw, err := json.Marshal(snap)
 	if err != nil {
@@ -89,20 +110,38 @@ func (h *eventHub) Subscribe() (initial []byte, ch chan []byte, unsubscribe func
 	ch = make(chan []byte, 4)
 	h.mu.Lock()
 	initial = append([]byte(nil), h.latest...)
+	added := false
 	if !h.closed {
 		h.subs[ch] = struct{}{}
+		added = true
 	} else {
 		close(ch)
 	}
+	cb := h.onSubsChange
 	h.mu.Unlock()
+	if added && cb != nil {
+		cb(true)
+	}
 	return initial, ch, func() {
 		h.mu.Lock()
+		removed := false
 		if _, ok := h.subs[ch]; ok {
 			delete(h.subs, ch)
 			close(ch)
+			removed = true
 		}
+		cb := h.onSubsChange
 		h.mu.Unlock()
+		if removed && cb != nil {
+			cb(false)
+		}
 	}
+}
+
+func (h *eventHub) SubscriberCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs)
 }
 
 func (h *eventHub) Close() {
@@ -118,14 +157,98 @@ func (h *eventHub) Close() {
 	}
 }
 
+// statusCoordinator merges the latest IPN StatusSnapshot with serveManager's live serve_* fields
+// before publishing deduplicated updates to eventHub.
+type statusCoordinator struct {
+	mu      sync.Mutex
+	backend StatusSnapshot
+	serve   *serveManager
+	hub     *eventHub
+}
+
+func newStatusCoordinator(initial StatusSnapshot, hub *eventHub) *statusCoordinator {
+	if initial.Peers == nil {
+		initial.Peers = []PeerInfo{}
+	}
+	return &statusCoordinator{
+		backend: initial,
+		hub:     hub,
+	}
+}
+
+func (sc *statusCoordinator) SetServe(sm *serveManager) {
+	sc.mu.Lock()
+	sc.serve = sm
+	sc.mu.Unlock()
+}
+
+func (sc *statusCoordinator) SetBackend(snap StatusSnapshot) {
+	if snap.Peers == nil {
+		snap.Peers = []PeerInfo{}
+	}
+	sc.mu.Lock()
+	sc.backend = snap
+	sc.mu.Unlock()
+}
+
+func (sc *statusCoordinator) UpdateBackend(snap StatusSnapshot) StatusSnapshot {
+	if snap.Peers == nil {
+		snap.Peers = []PeerInfo{}
+	}
+	sc.mu.Lock()
+	sc.backend = snap
+	sm := sc.serve
+	sc.mu.Unlock()
+
+	if sm != nil {
+		sm.UpdateEnv(snap)
+		sm.ApplyTo(&snap)
+	} else if snap.ServeState == "" {
+		snap.ServeState = serveStateOff
+	}
+	sc.hub.Publish(snap)
+	return snap
+}
+
+func (sc *statusCoordinator) PublishServe() {
+	sc.mu.Lock()
+	merged := sc.backend
+	sm := sc.serve
+	sc.mu.Unlock()
+
+	if sm != nil {
+		sm.ApplyTo(&merged)
+	} else if merged.ServeState == "" {
+		merged.ServeState = serveStateOff
+	}
+	sc.hub.Publish(merged)
+}
+
 // tailnetBackend abstracts tsnet.Server + LocalClient so unit tests can exercise the entire
-// control API, SSE stream, and lifecycle without touching external networks.
+// control API, SSE stream, reverse proxy serving, and lifecycle without external networks.
 type tailnetBackend interface {
 	Dial(ctx context.Context, network, addr string) (net.Conn, error)
 	Status(ctx context.Context) (StatusSnapshot, error)
 	Logout(ctx context.Context) error
 	Watch(ctx context.Context, onChange func(StatusSnapshot))
+	ListenTLS(network, addr string) (net.Listener, error)
+	WarmCert(ctx context.Context, domain string) error
+	WhoIs(ctx context.Context, remoteAddr string) (whoIsUser, error)
+	QueryServeHelpURL(ctx context.Context) (string, error)
 	Close() error
+}
+
+type serveStartRequest struct {
+	Upstream string `json:"upstream"`
+}
+
+type serveStartResponse struct {
+	OK            bool   `json:"ok"`
+	ServeState    string `json:"serve_state"`
+	ServeURL      string `json:"serve_url"`
+	ServeUpstream string `json:"serve_upstream"`
+	ServeError    string `json:"serve_error"`
+	ServeHelpURL  string `json:"serve_help_url"`
 }
 
 type controlServer struct {
@@ -133,11 +256,20 @@ type controlServer struct {
 	srv      *http.Server
 	token    []byte
 	backend  tailnetBackend
+	coord    *statusCoordinator
+	serve    *serveManager
 	hub      *eventHub
 	shutdown func()
 }
 
-func newControlServer(token string, backend tailnetBackend, hub *eventHub, shutdown func()) (*controlServer, error) {
+func newControlServer(
+	token string,
+	backend tailnetBackend,
+	coord *statusCoordinator,
+	serve *serveManager,
+	hub *eventHub,
+	shutdown func(),
+) (*controlServer, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -146,6 +278,8 @@ func newControlServer(token string, backend tailnetBackend, hub *eventHub, shutd
 		ln:       ln,
 		token:    []byte(token),
 		backend:  backend,
+		coord:    coord,
+		serve:    serve,
 		hub:      hub,
 		shutdown: shutdown,
 	}
@@ -155,6 +289,8 @@ func newControlServer(token string, backend tailnetBackend, hub *eventHub, shutd
 	mux.HandleFunc("/peers", c.auth(c.handlePeers))
 	mux.HandleFunc("/logout", c.auth(c.handleLogout))
 	mux.HandleFunc("/shutdown", c.auth(c.handleShutdown))
+	mux.HandleFunc("/serve/start", c.auth(c.handleServeStart))
+	mux.HandleFunc("/serve/stop", c.auth(c.handleServeStop))
 	c.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -204,11 +340,8 @@ func (c *controlServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if snap.Peers == nil {
-		snap.Peers = []PeerInfo{}
-	}
-	c.hub.Publish(snap)
-	writeJSON(w, http.StatusOK, snap)
+	merged := c.coord.UpdateBackend(snap)
+	writeJSON(w, http.StatusOK, merged)
 }
 
 func (c *controlServer) handlePeers(w http.ResponseWriter, r *http.Request) {
@@ -268,6 +401,51 @@ func (c *controlServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (c *controlServer) handleServeStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req serveStartRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if _, err := validateServeUpstream(req.Upstream); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var latestPtr *StatusSnapshot
+	if st, err := c.backend.Status(r.Context()); err == nil {
+		c.coord.SetBackend(st)
+		latestPtr = &st
+	}
+	snap, err := c.serve.Start(r.Context(), req.Upstream, latestPtr)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	c.coord.PublishServe()
+	writeJSON(w, http.StatusOK, serveStartResponse{
+		OK:            true,
+		ServeState:    snap.State,
+		ServeURL:      snap.URL,
+		ServeUpstream: snap.Upstream,
+		ServeError:    snap.Error,
+		ServeHelpURL:  snap.HelpURL,
+	})
+}
+
+func (c *controlServer) handleServeStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	c.serve.Stop()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (c *controlServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -277,6 +455,7 @@ func (c *controlServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	c.serve.SuspendListener()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
