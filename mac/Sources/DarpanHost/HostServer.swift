@@ -40,8 +40,8 @@ final class HostHTTPConn {
         return d
     }
 
-    /// Blocking read for worker threads (`FsServer`): returns up to `maxBytes` bytes, or nil on EOF/error.
-    func readUpTo(maxBytes: Int, timeout: TimeInterval) -> Data? {
+    /// Blocking read for worker threads (`FsServer`): returns up to `maxBytes` bytes, or nil on EOF/error/timeout.
+    func readUpTo(maxBytes: Int, timeout: TimeInterval, cancelOnTimeout: Bool = true) -> Data? {
         lock.lock()
         if !buffer.isEmpty {
             let take = min(maxBytes, buffer.count)
@@ -53,20 +53,26 @@ final class HostHTTPConn {
         lock.unlock()
 
         let sem = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
         var result: Data?
         connection.receive(minimumIncompleteLength: 1, maximumLength: maxBytes) { data, _, isComplete, error in
+            resultLock.lock()
             if error == nil, let data, !data.isEmpty {
                 result = data
             } else if isComplete {
                 result = nil
             }
+            resultLock.unlock()
             sem.signal()
         }
         if sem.wait(timeout: .now() + timeout) == .timedOut {
-            connection.cancel()
+            if cancelOnTimeout { connection.cancel() }
             return nil
         }
-        return result
+        resultLock.lock()
+        let out = result
+        resultLock.unlock()
+        return out
     }
 
     func readExact(count: Int, timeout: TimeInterval) -> Data? {
@@ -88,28 +94,38 @@ final class HostHTTPConn {
         while left > 0 {
             let rem = deadline.timeIntervalSinceNow
             if rem <= 0 { break }
-            guard let chunk = readUpTo(maxBytes: Int(min(left, 65_536)), timeout: rem), !chunk.isEmpty else { break }
+            guard let chunk = readUpTo(maxBytes: Int(min(left, 65_536)), timeout: rem, cancelOnTimeout: false),
+                  !chunk.isEmpty else { break }
             left -= Int64(chunk.count)
         }
     }
 
     func sendSync(_ data: Data) -> Bool {
         let sem = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
         var ok = false
         connection.send(content: data, completion: .contentProcessed { err in
+            resultLock.lock()
             ok = (err == nil)
+            resultLock.unlock()
             sem.signal()
         })
         if sem.wait(timeout: .now() + 60) == .timedOut {
             connection.cancel()
             return false
         }
-        return ok
+        resultLock.lock()
+        let res = ok
+        resultLock.unlock()
+        return res
     }
 }
 
 /// Framed RFC 6455 WebSocket over a raw `NWConnection` after `HTTP/1.1 101 Switching Protocols`.
 /// Tracks `pendingBytes` so audio broadcasting drops slow subscribers above 32 KiB (PROTOCOL.md §12).
+///
+/// Handlers (`onText`, `onBinary`, `onClose`) are synchronized under `sendLock`. Callers MUST wire
+/// handlers before invoking `start()` so early or pipelined frames are never dropped.
 public final class HostWebSocket {
     public static let maxTextBytes = 2 << 20    // 2 MiB (PROTOCOL.md §1)
     public static let maxBinaryBytes = 8 << 20  // 8 MiB (PROTOCOL.md §1)
@@ -118,9 +134,34 @@ public final class HostWebSocket {
     public let path: String
     public let headers: [String: String]
 
-    public var onText: ((Data) -> Void)?
-    public var onBinary: ((Data) -> Void)?
-    public var onClose: ((UInt16?) -> Void)?
+    public var onText: ((Data) -> Void)? {
+        get { sendLock.lock(); defer { sendLock.unlock() }; return _onText }
+        set { sendLock.lock(); _onText = newValue; sendLock.unlock() }
+    }
+
+    public var onBinary: ((Data) -> Void)? {
+        get { sendLock.lock(); defer { sendLock.unlock() }; return _onBinary }
+        set { sendLock.lock(); _onBinary = newValue; sendLock.unlock() }
+    }
+
+    public var onClose: ((UInt16?) -> Void)? {
+        get { sendLock.lock(); defer { sendLock.unlock() }; return _onClose }
+        set {
+            sendLock.lock()
+            let alreadyClosed = closed
+            let code = closeCode
+            if alreadyClosed {
+                _onClose = nil
+                sendLock.unlock()
+                if let newValue {
+                    queue.async { newValue(code) }
+                }
+            } else {
+                _onClose = newValue
+                sendLock.unlock()
+            }
+        }
+    }
 
     public var pendingBytes: Int {
         sendLock.lock(); defer { sendLock.unlock() }
@@ -132,6 +173,11 @@ public final class HostWebSocket {
     private let sendLock = NSLock()
     private var _pendingBytes = 0
     private var closed = false
+    private var closeCode: UInt16?
+    private var started = false
+    private var _onText: ((Data) -> Void)?
+    private var _onBinary: ((Data) -> Void)?
+    private var _onClose: ((UInt16?) -> Void)?
 
     // Accessed on `queue` only.
     private var rxBuffer = Data()
@@ -150,9 +196,13 @@ public final class HostWebSocket {
 
     public func start() {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.started else { return }
+            self.started = true
             self.drainFrames()
-            if !self.closed { self.receiveMore() }
+            self.sendLock.lock()
+            let isClosed = self.closed
+            self.sendLock.unlock()
+            if !isClosed { self.receiveMore() }
         }
     }
 
@@ -173,20 +223,27 @@ public final class HostWebSocket {
         sendLock.lock()
         let already = closed
         closed = true
+        closeCode = code
+        let cb = _onClose
+        _onClose = nil
+        _onText = nil
+        _onBinary = nil
         sendLock.unlock()
         guard !already else { return }
 
         var body = Data([UInt8((code >> 8) & 0xFF), UInt8(code & 0xFF)])
         body.append(Data(reason.utf8.prefix(120)))
         let frame = Self.encodeFrame(opcode: 0x8, payload: body)
-        conn.send(content: frame, completion: .contentProcessed { [conn] _ in
-            conn.cancel()
+        let connection = conn
+        conn.send(content: frame, completion: .contentProcessed { _ in
+            connection.cancel()
         })
-        queue.async { [weak self] in
-            guard let self else { return }
-            let cb = self.onClose
-            self.onClose = nil
-            cb?(code)
+        // Fallback cancel in case a dead peer stalls the TCP send buffer indefinitely.
+        queue.asyncAfter(deadline: .now() + 2) {
+            connection.cancel()
+        }
+        if let cb {
+            queue.async { cb(code) }
         }
     }
 
@@ -194,14 +251,16 @@ public final class HostWebSocket {
         sendLock.lock()
         let already = closed
         closed = true
+        closeCode = nil
+        let cb = _onClose
+        _onClose = nil
+        _onText = nil
+        _onBinary = nil
         sendLock.unlock()
         guard !already else { return }
         conn.cancel()
-        queue.async { [weak self] in
-            guard let self else { return }
-            let cb = self.onClose
-            self.onClose = nil
-            cb?(nil)
+        if let cb {
+            queue.async { cb(nil) }
         }
     }
 
@@ -296,25 +355,37 @@ public final class HostWebSocket {
                 for i in 0..<8 {
                     length = (length << 8) | UInt64(rxBuffer[rxBuffer.startIndex + 2 + i])
                 }
+                // RFC 6455 §5.2: the most significant bit of a 64-bit payload length MUST be 0.
+                if (length & (1 << 63)) != 0 {
+                    close(code: 1002)
+                    return
+                }
                 offset = 10
             }
 
             let isControl = opcode >= 8
             if isControl {
-                if length > 125 || !fin { close(code: 1002); return }
+                // Only Close (0x8), Ping (0x9), Pong (0xA) are defined control opcodes.
+                if (opcode != 0x8 && opcode != 0x9 && opcode != 0xA) || length > 125 || !fin {
+                    close(code: 1002)
+                    return
+                }
             } else {
                 let effOp = (opcode == 0) ? (fragOpcode ?? 0xFF) : opcode
                 if (effOp != 1 && effOp != 2) || ((opcode == 0) != (fragOpcode != nil)) {
-                    close(code: 1002); return
+                    close(code: 1002)
+                    return
                 }
                 let limit = UInt64(effOp == 1 ? Self.maxTextBytes : Self.maxBinaryBytes)
-                if UInt64(fragPayload.count) + length > limit {
-                    close(code: 1009); return
+                // Overflow-safe check against max message size.
+                if length > limit || UInt64(fragPayload.count) > limit - length {
+                    close(code: 1009)
+                    return
                 }
             }
 
-            let totalNeeded = UInt64(offset + 4) + length
-            guard UInt64(rxBuffer.count) >= totalNeeded else { return }
+            let headerBytes = UInt64(offset + 4)
+            guard UInt64(rxBuffer.count) >= headerBytes && UInt64(rxBuffer.count) - headerBytes >= length else { return }
 
             let maskStart = rxBuffer.startIndex + offset
             let mask: [UInt8] = [
@@ -336,7 +407,7 @@ public final class HostWebSocket {
                     }
                 }
             }
-            rxBuffer.removeFirst(Int(totalNeeded))
+            rxBuffer.removeFirst(Int(headerBytes) + payloadCount)
 
             switch opcode {
             case 0x8: // Close
@@ -357,10 +428,14 @@ public final class HostWebSocket {
                     let msg = fragPayload
                     fragOpcode = nil
                     fragPayload = Data()
+                    sendLock.lock()
+                    let textCb = _onText
+                    let binCb = _onBinary
+                    sendLock.unlock()
                     if kind == 1 {
-                        onText?(msg)
+                        textCb?(msg)
                     } else {
-                        onBinary?(msg)
+                        binCb?(msg)
                     }
                 }
             }
@@ -398,7 +473,10 @@ public final class HostServer {
     }
 
     deinit {
-        stop()
+        // Never call `queue.sync` in deinit (could deadlock if last reference drops on `queue`).
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel()
     }
 
     /// Starts listening on `127.0.0.1:<requestedPort>` (`0` picks an ephemeral port).
@@ -481,15 +559,17 @@ public final class HostServer {
     private func accept(_ conn: NWConnection) {
         let httpConn = HostHTTPConn(conn, queue: queue)
         conn.start(queue: queue)
-        readNextRequest(on: httpConn, accumulated: Data())
+        readNextRequest(on: httpConn, accumulated: Data(), firstRequest: true, timeoutTimer: nil)
     }
 
-    private func readNextRequest(on httpConn: HostHTTPConn, accumulated: Data) {
+    private func readNextRequest(on httpConn: HostHTTPConn, accumulated: Data,
+                                 firstRequest: Bool, timeoutTimer: DispatchSourceTimer?) {
         var buf = accumulated
         let pre = httpConn.takeBuffered()
         if !pre.isEmpty { buf.append(pre) }
 
         if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+            timeoutTimer?.cancel()
             let headData = buf[..<range.lowerBound]
             let rest = Data(buf[range.upperBound...])
             httpConn.pushBack(rest)
@@ -497,21 +577,38 @@ public final class HostServer {
             return
         }
         if buf.count > Self.maxHeaderBytes {
+            timeoutTimer?.cancel()
             sendSimple(httpConn.connection, code: 431, text: "Request Header Fields Too Large")
             return
         }
+
+        let timer: DispatchSourceTimer
+        if let existing = timeoutTimer {
+            timer = existing
+        } else {
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + (firstRequest ? 15 : 75))
+            t.setEventHandler { [conn = httpConn.connection] in
+                conn.cancel()
+            }
+            t.resume()
+            timer = t
+        }
+
         httpConn.connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+            guard let self else { timer.cancel(); return }
             if error != nil {
+                timer.cancel()
                 httpConn.connection.cancel()
                 return
             }
             if let data, !data.isEmpty {
                 buf.append(data)
-                self.readNextRequest(on: httpConn, accumulated: buf)
+                self.readNextRequest(on: httpConn, accumulated: buf, firstRequest: firstRequest, timeoutTimer: timer)
                 return
             }
             if isComplete {
+                timer.cancel()
                 httpConn.connection.cancel()
             }
         }
@@ -539,7 +636,7 @@ public final class HostServer {
                 guard let self else { httpConn.connection.cancel(); return }
                 self.queue.async {
                     if keep {
-                        self.readNextRequest(on: httpConn, accumulated: Data())
+                        self.readNextRequest(on: httpConn, accumulated: Data(), firstRequest: false, timeoutTimer: nil)
                     } else {
                         httpConn.connection.cancel()
                     }
@@ -634,9 +731,10 @@ public final class HostServer {
             source = "127.0.0.1"
         }
 
+        let sanitized = Self.sanitizeWebSocketHeaders(req.headers, trustedProxy: trustedProxy)
         let leftover = httpConn.takeBuffered()
         let ws = HostWebSocket(connection: httpConn.connection, queue: queue, initialBytes: leftover,
-                               source: source, path: req.path, headers: req.headers)
+                               source: source, path: req.path, headers: sanitized)
 
         httpConn.connection.send(content: resp, completion: .contentProcessed { [weak self] err in
             guard let self else { httpConn.connection.cancel(); return }
@@ -644,13 +742,28 @@ public final class HostServer {
                 httpConn.connection.cancel()
                 return
             }
+            // Caller (`HostSession.start` / `HostController.acceptAudioSocket`) wires handlers and then calls `ws.start()`.
             if req.path == "/audio" {
-                self.onAudioSocket?(ws)
+                if let cb = self.onAudioSocket { cb(ws) } else { ws.abort() }
             } else {
-                self.onWebSocket?(ws)
+                if let cb = self.onWebSocket { cb(ws) } else { ws.abort() }
             }
-            ws.start()
         })
+    }
+
+    /// Strips `x-darpan-proxy-secret` unconditionally and strips proxy/identity headers when untrusted.
+    public static func sanitizeWebSocketHeaders(_ headers: [String: String], trustedProxy: Bool) -> [String: String] {
+        var out: [String: String] = [:]
+        out.reserveCapacity(headers.count)
+        for (k, v) in headers {
+            let lk = k.lowercased()
+            if lk == "x-darpan-proxy-secret" { continue }
+            if !trustedProxy && (lk.hasPrefix("tailscale-user-") || lk.hasPrefix("x-forwarded-") || lk == "forwarded") {
+                continue
+            }
+            out[lk] = v
+        }
+        return out
     }
 
     private func sendAndContinue(_ data: Data, on httpConn: HostHTTPConn, keep: Bool) {
@@ -659,7 +772,7 @@ public final class HostServer {
                 httpConn.connection.cancel()
                 return
             }
-            self.readNextRequest(on: httpConn, accumulated: Data())
+            self.readNextRequest(on: httpConn, accumulated: Data(), firstRequest: false, timeoutTimer: nil)
         })
     }
 
@@ -712,14 +825,29 @@ public final class HostServer {
 
     private func isHostAllowed(_ hostHeader: String?) -> Bool {
         guard let raw = hostHeader?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return false }
-        var h = raw.lowercased()
-        if h.hasPrefix("[") {
-            if let close = h.firstIndex(of: "]") {
-                h = String(h[h.index(after: h.startIndex)..<close])
+        let lower = raw.lowercased()
+        let h: String
+        if lower.hasPrefix("[") {
+            guard let close = lower.firstIndex(of: "]") else { return false }
+            let rest = lower[lower.index(after: close)...]
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":"), rest.dropFirst().allSatisfy(\.isNumber), !rest.dropFirst().isEmpty else {
+                    return false
+                }
             }
-        } else if h.filter({ $0 == ":" }).count == 1, let colon = h.firstIndex(of: ":") {
-            h = String(h[..<colon])
+            h = String(lower[lower.index(after: lower.startIndex)..<close])
+        } else if lower.contains("]") {
+            return false
+        } else if lower.filter({ $0 == ":" }).count == 1, let colon = lower.firstIndex(of: ":") {
+            let portPart = lower[lower.index(after: colon)...]
+            guard !portPart.isEmpty, portPart.allSatisfy(\.isNumber) else { return false }
+            h = String(lower[..<colon])
+        } else if lower.contains(":") {
+            return false
+        } else {
+            h = lower
         }
+        guard !h.isEmpty else { return false }
         if h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".ts.net") { return true }
         if !localHostname.isEmpty && (h == localHostname || h == "\(localHostname).local") { return true }
         if HostAddress.isLoopback(h) { return true }
@@ -745,9 +873,12 @@ public final class HostServer {
 
     private static func isOriginAllowed(_ headers: [String: String], trustedProxy: Bool) -> Bool {
         guard let origin = headers["origin"] else { return true }
-        guard let comps = URLComponents(string: origin), let host = comps.host?.lowercased(), !host.isEmpty else {
+        guard let comps = URLComponents(string: origin), let rawHost = comps.host?.lowercased(), !rawHost.isEmpty else {
             return false
         }
+        let host = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+            ? String(rawHost.dropFirst().dropLast())
+            : rawHost
         let hostPart = host.contains(":") ? "[\(host)]" : host
         let originNetloc = comps.port.map { "\(hostPart):\($0)" } ?? hostPart
 

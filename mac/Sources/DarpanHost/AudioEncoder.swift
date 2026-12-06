@@ -7,7 +7,8 @@ import Foundation
 /// 10 ms (`480` frames) Opus packets at 128 kbit/s via `AVAudioConverter` (PROTOCOL.md §12).
 ///
 /// Digital silence (`peak < 1e-5`) is skipped: `slot` still advances per 10 ms frame, the encoder
-/// resets on silence transitions, and the first non-silent packet carries `AudioHeader.flagAfterSilence`.
+/// resets on silence transitions, and the first emitted non-silent packet carries `flagAfterSilence`
+/// even when AudioToolbox buffers lookahead priming across chunk boundaries.
 public final class AudioEncoder {
     /// Callback invoked on the encoder's serial queue for each non-silent Opus packet.
     public typealias Output = (_ opus: Data, _ slot: UInt32, _ afterSilence: Bool, _ captureUs: UInt64) -> Void
@@ -23,6 +24,7 @@ public final class AudioEncoder {
     private let pcmFormat: AVAudioFormat
     private let opusFormat: AVAudioFormat
     private let converter: AVAudioConverter
+    private let maxPacketBytes: Int
     private let output: Output
     private let queue = DispatchQueue(label: "dev.darpan.host.audio.enc", qos: .userInteractive)
 
@@ -31,6 +33,7 @@ public final class AudioEncoder {
     private var rightBuf: [Float] = []
     private var slot: UInt32 = 0
     private var inSilence = true
+    private var needsFirstFlag = true
 
     public init?(output: @escaping Output) {
         guard let pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Self.sampleRate,
@@ -53,6 +56,7 @@ public final class AudioEncoder {
         self.pcmFormat = pcm
         self.opusFormat = opus
         self.converter = conv
+        self.maxPacketBytes = max(1500, Int(conv.maximumOutputPacketSize))
         self.output = output
     }
 
@@ -94,30 +98,36 @@ public final class AudioEncoder {
             blockBufferOut: &blockBuffer)
         guard st == noErr else { return }
 
-        let buffers = UnsafeMutableAudioBufferListPointer(abl)
-        var left = [Float](repeating: 0, count: numSamples)
-        var right = [Float](repeating: 0, count: numSamples)
+        // Keep `blockBuffer` alive across all reads from `buffers[i].mData` under `-O`.
+        let samples: ([Float], [Float])? = withExtendedLifetime(blockBuffer) {
+            let buffers = UnsafeMutableAudioBufferListPointer(abl)
+            var left = [Float](repeating: 0, count: numSamples)
+            var right = [Float](repeating: 0, count: numSamples)
 
-        if isNonInterleaved {
-            guard !buffers.isEmpty, let lPtr = buffers[0].mData?.assumingMemoryBound(to: Float.self) else { return }
-            let lCount = min(numSamples, Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size)
-            for i in 0..<lCount { left[i] = lPtr[i] }
-            if buffers.count >= 2, let rPtr = buffers[1].mData?.assumingMemoryBound(to: Float.self) {
-                let rCount = min(numSamples, Int(buffers[1].mDataByteSize) / MemoryLayout<Float>.size)
-                for i in 0..<rCount { right[i] = rPtr[i] }
+            if isNonInterleaved {
+                guard !buffers.isEmpty, let lPtr = buffers[0].mData?.assumingMemoryBound(to: Float.self) else { return nil }
+                let lCount = min(numSamples, Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size)
+                for i in 0..<lCount { left[i] = lPtr[i] }
+                if buffers.count >= 2, let rPtr = buffers[1].mData?.assumingMemoryBound(to: Float.self) {
+                    let rCount = min(numSamples, Int(buffers[1].mDataByteSize) / MemoryLayout<Float>.size)
+                    for i in 0..<rCount { right[i] = rPtr[i] }
+                } else {
+                    right = left
+                }
             } else {
-                right = left
+                guard let ptr = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return nil }
+                let ch = max(1, Int(asbd.mChannelsPerFrame))
+                let availFrames = min(numSamples, Int(buffers[0].mDataByteSize) / (MemoryLayout<Float>.size * ch))
+                for i in 0..<availFrames {
+                    left[i] = ptr[i * ch]
+                    right[i] = ch >= 2 ? ptr[i * ch + 1] : left[i]
+                }
             }
-        } else {
-            guard let ptr = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
-            let ch = max(1, Int(asbd.mChannelsPerFrame))
-            let availFrames = min(numSamples, Int(buffers[0].mDataByteSize) / (MemoryLayout<Float>.size * ch))
-            for i in 0..<availFrames {
-                left[i] = ptr[i * ch]
-                right[i] = ch >= 2 ? ptr[i * ch + 1] : left[i]
-            }
+            return (left, right)
         }
-        push(left: left, right: right, captureUs: captureUs)
+        if let (left, right) = samples {
+            push(left: left, right: right, captureUs: captureUs)
+        }
     }
 
     /// Synchronously drains queued audio work (for `SelfTest`).
@@ -146,12 +156,12 @@ public final class AudioEncoder {
             if peak < Self.silencePeak {
                 if !inSilence {
                     inSilence = true
+                    needsFirstFlag = true
                     converter.reset()
                 }
                 continue
             }
 
-            let afterSilence = inSilence
             inSilence = false
 
             guard let pcm = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(Self.frameSamples)) else { continue }
@@ -163,7 +173,7 @@ public final class AudioEncoder {
                 }
             }
 
-            let out = AVAudioCompressedBuffer(format: opusFormat, packetCapacity: 2, maximumPacketSize: 1500)
+            let out = AVAudioCompressedBuffer(format: opusFormat, packetCapacity: 1, maximumPacketSize: maxPacketBytes)
             var fed = false
             var convErr: NSError?
             let status = converter.convert(to: out, error: &convErr) { _, outStatus in
@@ -176,12 +186,13 @@ public final class AudioEncoder {
                 return pcm
             }
             if status == .error { continue }
-            for i in 0..<Int(out.packetCount) {
-                guard let descs = out.packetDescriptions else { break }
-                let desc = descs[i]
+            if out.packetCount > 0, let descs = out.packetDescriptions {
+                let desc = descs[0]
                 let pkt = Data(bytes: out.data + Int(desc.mStartOffset), count: Int(desc.mDataByteSize))
                 if !pkt.isEmpty {
-                    output(pkt, slot, afterSilence && i == 0, captureUs)
+                    let isFirst = needsFirstFlag
+                    needsFirstFlag = false
+                    output(pkt, slot, isFirst, captureUs)
                 }
             }
         }

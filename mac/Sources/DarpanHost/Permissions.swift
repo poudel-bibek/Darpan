@@ -67,6 +67,6 @@ public enum HostPermissions {
                        "sh", String(ProcessInfo.processInfo.processIdentifier), appURL.path]
         try? p.run()
         DispatchQueue.global().asyncAfter(deadline: .now() + 5) { _exit(0) }
-        RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
+        RunLoop.main.perform(inModes: [.common]) { NSApp?.terminate(nil) }
     }
 }

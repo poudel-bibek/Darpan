@@ -25,7 +25,9 @@ public protocol CaptureSource: AnyObject {
 /// - Never calls `SCStream.updateConfiguration` on a running stream (which can wedge `stopCapture()`):
 ///   every FPS, display, or audio change stops the stream, drains its sample-handler queues, and
 ///   starts a fresh `SCStream`.
-/// - Drops `.idle` / non-`.complete` frames so static desktops send zero redundant frames.
+/// - Tracks a monotonic generation across every `await` boundary so superseded starts stop
+///   immediately without leaking orphaned streams.
+/// - Tags `colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2` so captured 420v matches BT.709 VUI.
 public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStreamDelegate {
     public enum CaptureError: Error, LocalizedError {
         case permissionDenied
@@ -53,13 +55,25 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
     private let audioQueue = DispatchQueue(label: "dev.darpan.host.sck.audio", qos: .userInteractive)
     private let stateLock = NSLock()
     private var stream: SCStream?
+    private var generation: UInt64 = 0
 
     public override init() {
         super.init()
     }
 
     public func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, captureAudio: Bool) async throws {
-        await stop()
+        stateLock.lock()
+        generation &+= 1
+        let myGen = generation
+        let oldStream = stream
+        stream = nil
+        stateLock.unlock()
+
+        if let oldStream {
+            try? await oldStream.stopCapture()
+            await drainQueues()
+        }
+        guard isCurrent(myGen) else { return }
 
         guard CGPreflightScreenCaptureAccess() else {
             throw CaptureError.permissionDenied
@@ -67,6 +81,8 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
         guard let content = await Self.fetchShareableContent(timeoutSeconds: 5.0) else {
             throw CaptureError.shareableContentTimeout
         }
+        guard isCurrent(myGen) else { return }
+
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             throw CaptureError.displayNotFound
         }
@@ -80,6 +96,7 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
         config.queueDepth = 5
         config.showsCursor = false
         config.colorSpaceName = CGColorSpace.sRGB
+        config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
         config.capturesAudio = captureAudio
         config.excludesCurrentProcessAudio = true
         config.sampleRate = Int(AudioEncoder.sampleRate)
@@ -92,6 +109,10 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
         }
 
         stateLock.lock()
+        guard generation == myGen else {
+            stateLock.unlock()
+            return
+        }
         stream = created
         stateLock.unlock()
 
@@ -103,17 +124,35 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
             stateLock.unlock()
             throw error
         }
+
+        // If `stop()` or a newer `start()` arrived while `startCapture()` was awaiting, tear down now.
+        if !isCurrent(myGen) {
+            stateLock.lock()
+            if stream === created { stream = nil }
+            stateLock.unlock()
+            try? await created.stopCapture()
+            await drainQueues()
+        }
     }
 
     public func stop() async {
         stateLock.lock()
+        generation &+= 1
         let current = stream
         stream = nil
         stateLock.unlock()
 
         guard let current else { return }
         try? await current.stopCapture()
-        // Drain both callback queues so no stale frame reaches a freshly recreated encoder.
+        await drainQueues()
+    }
+
+    private func isCurrent(_ gen: UInt64) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return generation == gen
+    }
+
+    private func drainQueues() async {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             videoQueue.async { c.resume() }
         }
@@ -123,6 +162,11 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        stateLock.lock()
+        let active = (self.stream === stream)
+        stateLock.unlock()
+        guard active else { return }
+
         let captureUs = UInt64(Clock.nowMs() * 1000)
         switch type {
         case .screen:

@@ -124,6 +124,7 @@ public final class InputInjector {
     public init(dryRun: Bool = false) {
         self.dryRun = dryRun
         self.source = dryRun ? nil : CGEventSource(stateID: .privateState)
+        self.capsLockOn = dryRun ? false : Self.getHardwareCapsLock()
     }
 
     public var currentFlags: CGEventFlags {
@@ -272,11 +273,12 @@ public final class InputInjector {
 
     public func typeText(_ text: String) {
         guard !text.isEmpty else { return }
+        let bounded = text.count > Msg.maxTypedText ? String(text.prefix(Msg.maxTypedText)) : text
         eventsHandled += 1
         guard !dryRun else { return }
 
         // Split around control keys (\n, \t, \u{8}) so Return/Tab/Backspace act as native keys,
-        // and send every printable run in ≤20-UTF16-unit chunks with empty modifier flags.
+        // skip `\r` (Windows CRLF), and send printable runs in ≤20-UTF16-unit chunks with empty flags.
         var run = ""
         func flushRun() {
             guard !run.isEmpty else { return }
@@ -293,8 +295,10 @@ public final class InputInjector {
             run.removeAll(keepingCapacity: true)
         }
 
-        for scalar in text.unicodeScalars {
+        for scalar in bounded.unicodeScalars {
             switch scalar {
+            case "\r":
+                continue
             case "\n":
                 flushRun(); tapVirtualKey(0x24) // Return
             case "\t":
@@ -370,6 +374,19 @@ public final class InputInjector {
             data2: -1
         ), let cgEvent = nsEvent.cgEvent else { return }
         cgEvent.post(tap: .cghidEventTap)
+    }
+
+    private static func getHardwareCapsLock() -> Bool {
+        guard let matching = IOServiceMatching(kIOHIDSystemClass) else { return false }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        var connect: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connect) == KERN_SUCCESS else { return false }
+        defer { IOServiceClose(connect) }
+        var state = false
+        guard IOHIDGetModifierLockState(connect, Int32(kIOHIDCapsLockState), &state) == KERN_SUCCESS else { return false }
+        return state
     }
 
     private static func setHardwareCapsLock(_ enabled: Bool) {

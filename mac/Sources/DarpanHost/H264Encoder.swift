@@ -12,11 +12,12 @@ import VideoToolbox
 ///   automatically fall back to Apple's software H.264 encoder.
 /// - Keeps at most 1 frame in flight inside VideoToolbox + a 1-slot latest-frame mailbox so
 ///   capture queues never block and stale frames are dropped rather than queued.
-/// - Caches `lastFrame` so `requestKeyFrame()` immediately emits an IDR even on a static desktop.
-/// - A 1.5 s watchdog on an independent queue detects wedged hardware encoders (`onHung`).
-/// - Healthy teardown ALWAYS completes in-flight frames (`VTCompressionSessionCompleteFrames`)
-///   before `VTCompressionSessionInvalidate` on a background queue; wedged sessions skip
-///   `CompleteFrames` to avoid blocking indefinitely.
+/// - Enforces strictly monotonic PTS (preventing backward PTS jumps on `requestKeyFrame()`)
+///   and retries dropped forced keyframes up to 3 times.
+/// - Safely copies non-contiguous `CMBlockBuffer`s via `CMBlockBufferCopyDataBytes`.
+/// - Serializes healthy teardown through `encodeQueue` -> `teardownQueue` (`CompleteFrames`
+///   then `Invalidate`) so `Invalidate` never races `EncodeFrame`, while wedged sessions skip
+///   `CompleteFrames` directly on `teardownQueue`.
 public final class H264Encoder {
     public enum EncoderError: Error, CustomStringConvertible {
         case createFailed(OSStatus)
@@ -59,6 +60,8 @@ public final class H264Encoder {
     private var pending: (buffer: CVPixelBuffer, pts: CMTime, captureUs: UInt64)?
     private var lastFrame: CVPixelBuffer?
     private var forceKeyNext = true
+    private var forcedKeyRetries = 0
+    private var lastPTS: CMTime = .invalid
     private var dead = false
     private var hung = false
     private var frameIndex: Int64 = 0
@@ -69,6 +72,7 @@ public final class H264Encoder {
     private var watchdog: DispatchSourceTimer?
 
     private static let hangThresholdMs: Double = 1500
+    private static let maxForcedKeyRetries = 3
 
     public init(width: Int, height: Int, fps: Int, kbps: Int, softwareOnly: Bool = false,
                 output: @escaping Output) throws {
@@ -173,6 +177,7 @@ public final class H264Encoder {
         lock.lock()
         guard !dead else { lock.unlock(); return }
         forceKeyNext = true
+        forcedKeyRetries = 0
         guard !inFlight, let cached = lastFrame else {
             lock.unlock()
             return
@@ -199,7 +204,7 @@ public final class H264Encoder {
         encodeQueue.sync {}
     }
 
-    /// Safely tears down the compression session on a background queue.
+    /// Safely tears down the compression session without racing `VTCompressionSessionEncodeFrame`.
     public func invalidate() {
         lock.lock()
         let s = session
@@ -214,11 +219,18 @@ public final class H264Encoder {
 
         timer?.cancel()
         guard let s else { return }
-        Self.teardownQueue.async {
-            if !wasHung {
-                VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
+        if wasHung {
+            Self.teardownQueue.async {
+                VTCompressionSessionInvalidate(s)
             }
-            VTCompressionSessionInvalidate(s)
+        } else {
+            // Drain any in-progress `submit` on `encodeQueue` first so `Invalidate` never races `EncodeFrame`.
+            encodeQueue.async {
+                Self.teardownQueue.async {
+                    VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
+                    VTCompressionSessionInvalidate(s)
+                }
+            }
         }
     }
 
@@ -247,30 +259,59 @@ public final class H264Encoder {
         }
         frameIndex += 1
         let idx = frameIndex
-        let currentFps = fps
+        let currentFps = max(1, fps)
+        var candidate = pts.isValid ? pts : CMTime(value: CMTimeValue(idx), timescale: CMTimeScale(currentFps))
+        // Clamp monotonically so `requestKeyFrame()` on a static desktop never produces a backward PTS jump.
+        if lastPTS.isValid && CMTimeCompare(candidate, lastPTS) <= 0 {
+            candidate = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 1000))
+        }
+        lastPTS = candidate
         lock.unlock()
 
-        let effectivePTS = pts.isValid ? pts : CMTime(value: CMTimeValue(idx), timescale: CMTimeScale(max(1, currentFps)))
         let frameProps: CFDictionary? = forceKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
         let submittedMs = Clock.nowMs()
 
         let st = VTCompressionSessionEncodeFrame(
             s,
             imageBuffer: pixelBuffer,
-            presentationTimeStamp: effectivePTS,
+            presentationTimeStamp: candidate,
             duration: .invalid,
             frameProperties: frameProps,
             infoFlagsOut: nil
         ) { [weak self] status, _, sample in
             guard let self else { return }
             let encodeMs = Clock.nowMs() - submittedMs
-            if status == noErr, let sample, let (annexB, isKey) = Self.extractAnnexB(sample) {
+            let extracted: (Data, Bool)? = (status == noErr && sample != nil) ? Self.extractAnnexB(sample!) : nil
+
+            self.lock.lock()
+            let isDead = self.dead
+            if !isDead {
+                if forceKey {
+                    if extracted?.1 == true {
+                        self.forcedKeyRetries = 0
+                    } else if self.forcedKeyRetries < Self.maxForcedKeyRetries {
+                        self.forcedKeyRetries += 1
+                        self.forceKeyNext = true
+                    }
+                }
+            }
+            self.lock.unlock()
+
+            if !isDead, let (annexB, isKey) = extracted {
                 self.output(annexB, isKey, captureUs, encodeMs)
             }
             self.finishFrame()
         }
 
         if st != noErr {
+            if forceKey {
+                lock.lock()
+                if !dead && forcedKeyRetries < Self.maxForcedKeyRetries {
+                    forcedKeyRetries += 1
+                    forceKeyNext = true
+                }
+                lock.unlock()
+            }
             finishFrame()
         }
     }
@@ -302,11 +343,27 @@ public final class H264Encoder {
               let bb = CMSampleBufferGetDataBuffer(sample) else { return nil }
         let atts = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
         let isKey = !(atts?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
-        var totalLen = 0
-        var ptr: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil,
-                                          totalLengthOut: &totalLen, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
-              let ptr, totalLen > 0 else { return nil }
+
+        let totalLen = CMBlockBufferGetDataLength(bb)
+        guard totalLen > 0 else { return nil }
+
+        let avcc: Data
+        if CMBlockBufferIsRangeContiguous(bb, atOffset: 0, length: totalLen) {
+            var lenAtOffset = 0
+            var ptr: UnsafeMutablePointer<CChar>?
+            guard CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: &lenAtOffset,
+                                              totalLengthOut: nil, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+                  let ptr, lenAtOffset >= totalLen else { return nil }
+            avcc = Data(bytes: ptr, count: totalLen)
+        } else {
+            var copy = Data(count: totalLen)
+            let rc: OSStatus = copy.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+                return CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: totalLen, destination: base)
+            }
+            guard rc == kCMBlockBufferNoErr else { return nil }
+            avcc = copy
+        }
 
         var params: [Data] = []
         var nalLen: Int32 = 4
@@ -325,13 +382,15 @@ public final class H264Encoder {
                     nalUnitHeaderLengthOut: nil)
                 if let p, n > 0 { params.append(Data(bytes: p, count: n)) }
             }
+            // Keyframes MUST carry both SPS and PPS in-band (PROTOCOL.md §3.2).
+            guard params.count >= 2 else { return nil }
         } else {
             CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                 fd, parameterSetIndex: 0, parameterSetPointerOut: nil,
                 parameterSetSizeOut: nil, parameterSetCountOut: nil,
                 nalUnitHeaderLengthOut: &nalLen)
         }
-        let avcc = Data(bytes: ptr, count: totalLen)
+
         let annexB = AnnexB.fromAVCC(avcc, lengthSize: Int(max(1, nalLen)), prepend: params)
         guard !annexB.isEmpty else { return nil }
         return (annexB, isKey)

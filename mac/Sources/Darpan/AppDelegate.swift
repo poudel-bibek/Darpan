@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NotificationCenter.default.addObserver(self, selector: #selector(windowBecameMain(_:)),
                                                name: NSWindow.didBecomeMainNotification, object: nil)
         connectWindow.model.autoConnect(environment: ProcessInfo.processInfo.environment)
+        precondition(Updater.publicKey == UpdateManifest.releasePublicKey, "Release public key mismatch")
         Updater.shared.configure(.fullApp, autoCheckEnabled: { Settings.shared.checkUpdates })
         Updater.shared.start()
         let menu = HostStatusMenu(host: .shared, net: .shared, updater: .shared, displayName: AppInfo.name) { [weak self] in

@@ -20,6 +20,9 @@ public final class HostAuth {
     }
 
     public static let defaultIterations = 200_000
+    public static let minPasswordLength = 8
+    private static let globalDecayMs: Double = 300_000  // 5 min quiet resets global failure counter
+
     public static var defaultURL: URL {
         TailnetNode.appSupportDirectory.appendingPathComponent("host-auth.json")
     }
@@ -35,6 +38,7 @@ public final class HostAuth {
     private struct FailureTracker {
         var count = 0
         var lockedUntil = 0.0
+        var lastFailureAt = 0.0
     }
     private var bySource: [String: FailureTracker] = [:]
     private var globalTracker = FailureTracker()
@@ -72,7 +76,7 @@ public final class HostAuth {
         self.creds = stored
         self.saltData = salt
         self.keyData = key
-        try persist(stored, to: fileURL)
+        try Self.persist(stored, to: fileURL)
     }
 
     private init(fileURL: URL?, creds: StoredCredentials, salt: Data, key: Data) {
@@ -92,25 +96,26 @@ public final class HostAuth {
         return (creds.salt, creds.iter)
     }
 
-    /// Replaces the host password, derives a new PBKDF2 key with a fresh salt, and saves `0600`.
+    /// Replaces the host password (requiring at least 8 non-whitespace chars), derives a new PBKDF2
+    /// key with a fresh salt, and saves atomically (`0600`) serialized under `lock`.
     @discardableResult
     public func setPassword(_ newPassword: String) throws -> String {
-        let trimmed = newPassword.trimmingCharacters(in: .newlines)
-        guard !trimmed.isEmpty else { throw Auth.Failure.badParameters }
+        let trimmed = newPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= Self.minPasswordLength else { throw Auth.Failure.badParameters }
         let salt = Self.randomBytes(16)
         let key = try Auth.deriveKey(password: trimmed, salt: salt, iterations: Self.defaultIterations)
         let stored = StoredCredentials(password: trimmed, salt: salt.base64EncodedString(),
                                        iter: Self.defaultIterations, key: key.base64EncodedString())
-        if let fileURL {
-            try persist(stored, to: fileURL)
-        }
         lock.lock()
+        defer { lock.unlock() }
+        if let fileURL {
+            try Self.persist(stored, to: fileURL)
+        }
         creds = stored
         saltData = salt
         keyData = key
         bySource.removeAll()
         globalTracker = FailureTracker()
-        lock.unlock()
         return trimmed
     }
 
@@ -156,6 +161,13 @@ public final class HostAuth {
         return diff == 0
     }
 
+    /// Counts a failed pre-auth attempt (e.g. 4002 auth timeout) toward per-source & global lockouts.
+    public func recordFailure(source: String, nowMs: Double = Clock.nowMs()) {
+        lock.lock()
+        _ = noteFailureLocked(source: source, nowMs: nowMs)
+        lock.unlock()
+    }
+
     public func verify(proofBase64: String?, nonce: Data, source: String, nowMs: Double = Clock.nowMs()) -> VerifyOutcome {
         lock.lock()
         defer { lock.unlock() }
@@ -175,28 +187,39 @@ public final class HostAuth {
             return .ok
         }
 
+        let retry = noteFailureLocked(source: source, nowMs: nowMs)
+        return .denied(reason: "password", retry: retry)
+    }
+
+    private func noteFailureLocked(source: String, nowMs: Double) -> Int {
         var st = bySource[source] ?? FailureTracker()
+        if st.lastFailureAt > 0 && nowMs - st.lastFailureAt > Self.globalDecayMs && st.lockedUntil <= nowMs {
+            st.count = 0
+        }
         st.count += 1
+        st.lastFailureAt = nowMs
         if st.count >= 5 {
             let backoff = min(3600.0, 30.0 * pow(2.0, Double(st.count - 5)))
             st.lockedUntil = nowMs + backoff * 1000.0
         }
         bySource[source] = st
 
+        if globalTracker.lastFailureAt > 0 && nowMs - globalTracker.lastFailureAt > Self.globalDecayMs && globalTracker.lockedUntil <= nowMs {
+            globalTracker.count = 0
+        }
         globalTracker.count += 1
+        globalTracker.lastFailureAt = nowMs
         if globalTracker.count >= 25 {
             let backoff = min(3600.0, 30.0 * pow(2.0, Double(globalTracker.count - 25)))
             globalTracker.lockedUntil = nowMs + backoff * 1000.0
         }
 
-        // Bound tracked source keys so repeated spoofed/unique sources can't grow memory unboundedly.
         if bySource.count > 1024 {
             bySource = bySource.filter { $0.value.lockedUntil > nowMs }
         }
 
         let nextLock = max(st.lockedUntil, globalTracker.lockedUntil)
-        let retry = nextLock > nowMs ? max(1, Int(((nextLock - nowMs) / 1000).rounded(.up))) : 0
-        return .denied(reason: "password", retry: retry)
+        return nextLock > nowMs ? max(1, Int(((nextLock - nowMs) / 1000).rounded(.up))) : 0
     }
 
     /// Issues a single-use `/audio` token valid for 10 seconds (PROTOCOL.md §12).
@@ -227,7 +250,7 @@ public final class HostAuth {
         lock.unlock()
     }
 
-    private func persist(_ creds: StoredCredentials, to url: URL) throws {
+    private static func persist(_ creds: StoredCredentials, to url: URL) throws {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -237,24 +260,34 @@ public final class HostAuth {
         let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         var written = 0
+        var writeErrno: Int32 = 0
         let ok: Bool = data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return true }
             while written < data.count {
                 let n = Darwin.write(fd, base + written, data.count - written)
-                if n <= 0 { return false }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    writeErrno = errno
+                    return false
+                }
+                if n == 0 {
+                    writeErrno = EIO
+                    return false
+                }
                 written += n
             }
             return true
         }
-        _ = fsync(fd)
+        let syncOK = ok && (fsync(fd) == 0)
+        if ok && !syncOK { writeErrno = errno }
         close(fd)
-        guard ok else {
-            unlink(tmp.path)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        guard syncOK else {
+            _ = unlink(tmp.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno == 0 ? EIO : writeErrno))
         }
         guard rename(tmp.path, url.path) == 0 else {
             let err = errno
-            unlink(tmp.path)
+            _ = unlink(tmp.path)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
     }

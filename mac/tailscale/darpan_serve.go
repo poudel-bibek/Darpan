@@ -472,7 +472,7 @@ func (m *darpanServeManager) runWatcher() {
 				continue
 			}
 			stCtx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
-			st, stErr := m.lc.Status(stCtx)
+			st, stErr := m.lc.StatusWithoutPeers(stCtx)
 			cancel()
 			if stErr != nil {
 				continue
@@ -497,7 +497,7 @@ func (m *darpanServeManager) updateEnv(env darpanServeEnv) {
 
 func (m *darpanServeManager) Start(target *url.URL, proxySecret string) {
 	stCtx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
-	st, stErr := m.lc.Status(stCtx)
+	st, stErr := m.lc.StatusWithoutPeers(stCtx)
 	cancel()
 
 	m.opMu.Lock()

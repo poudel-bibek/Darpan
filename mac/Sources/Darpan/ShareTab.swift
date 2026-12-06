@@ -291,7 +291,10 @@ struct ShareThisMacView: View {
 
     private func saveCustomPassword() {
         let trimmed = customPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard trimmed.count >= HostAuth.minPasswordLength else {
+            passwordError = "Password must be at least \(HostAuth.minPasswordLength) characters."
+            return
+        }
         do {
             _ = try host.setPassword(trimmed)
             editingPassword = false

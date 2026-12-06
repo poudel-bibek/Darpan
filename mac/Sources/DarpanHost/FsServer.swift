@@ -16,10 +16,18 @@ public final class FsServer {
     public static let maxTicketsPerSession = 64
     public static let ticketTTLSeconds: Double = 60
     public static let chunkBytes = 256 * 1024
+    private static let maxRenameAttempts = 10_000
 
     private struct FSErr: Error {
         let status: Int
         let code: String
+        let extraHeaders: [String]
+
+        init(status: Int, code: String, extraHeaders: [String] = []) {
+            self.status = status
+            self.code = code
+            self.extraHeaders = extraHeaders
+        }
     }
 
     private struct Ticket {
@@ -104,7 +112,7 @@ public final class FsServer {
             bodyLength = 0
         }
 
-        var consumed = (method != "PUT" && bodyLength == 0)
+        var remainingBody: Int64 = bodyLength
         var trackedSession: String?
         let connKey = ObjectIdentifier(connection.connection)
         defer {
@@ -136,29 +144,25 @@ public final class FsServer {
 
             let sessionID: String
             let fsPath: String
+            let ticketKey: String?
             if isTicketDownload {
                 let ticket = query["ticket"] ?? ""
-                (sessionID, fsPath) = try consumeTicket(ticket)
+                (sessionID, fsPath) = try peekTicket(ticket)
+                ticketKey = ticket
             } else {
                 sessionID = try authenticate(authorization: request.headers["authorization"] ?? "")
                 fsPath = try Self.validatedPath(query["path"])
+                ticketKey = nil
             }
 
             if method != "PUT" && bodyLength > 0 {
                 if bodyLength > 65_536 { throw FSErr(status: 400, code: "invalid") }
                 guard connection.readExact(count: Int(bodyLength), timeout: 30) != nil else { return false }
-                consumed = true
+                remainingBody = 0
             }
 
-            // Enforce max 4 concurrent requests per session.
-            lock.lock()
-            let cur = activeConns[sessionID]?.count ?? 0
-            if cur >= Self.maxActivePerSession {
-                lock.unlock()
-                throw FSErr(status: 429, code: "busy")
-            }
-            activeConns[sessionID, default: [:]][connKey] = connection.connection
-            lock.unlock()
+            // Atomically verify session is still live, enforce MAX_ACTIVE=4, and consume ticket if any.
+            try acquireSlot(sessionID: sessionID, connKey: connKey, connection: connection.connection, ticketKey: ticketKey)
             trackedSession = sessionID
 
             switch (method, path) {
@@ -176,7 +180,7 @@ public final class FsServer {
 
             case ("POST", "/fs/ticket"):
                 try Self.checkRegularFile(fsPath)
-                let ticket = try issueTicket(sessionID: sessionID, path: fsPath)
+                let ticket = issueTicket(sessionID: sessionID, path: fsPath)
                 guard sendJSON(connection, status: 200, object: ["ticket": ticket], keep: keepRequested) else { return false }
                 return keepRequested
 
@@ -187,12 +191,12 @@ public final class FsServer {
             case ("PUT", "/fs/file"):
                 let mode = query["exists"] ?? "fail"
                 guard mode == "fail" || mode == "replace" || mode == "rename",
+                      !fsPath.hasSuffix("/"),
                       !(fsPath as NSString).lastPathComponent.isEmpty,
                       fsPath != "/" else {
                     throw FSErr(status: 400, code: "invalid")
                 }
-                let finalPath = try handlePut(connection: connection, path: fsPath, mode: mode, length: bodyLength)
-                consumed = true
+                let finalPath = try handlePut(connection: connection, path: fsPath, mode: mode, remaining: &remainingBody)
                 guard sendJSON(connection, status: 201, object: ["path": finalPath], keep: keepRequested) else { return false }
                 return keepRequested
 
@@ -200,11 +204,13 @@ public final class FsServer {
                 throw FSErr(status: 404, code: "notfound")
             }
         } catch let e as FSErr {
+            let consumed = (remainingBody == 0)
             let keep = keepRequested && consumed
-            let extra = e.status == 401 ? ["WWW-Authenticate: Bearer"] : []
+            var extra = e.extraHeaders
+            if e.status == 401 { extra.append("WWW-Authenticate: Bearer") }
             sendJSONError(connection, status: e.status, code: e.code, keep: keep, extraHeaders: extra)
-            if !consumed && bodyLength > 0 {
-                connection.drainQuietly(bytes: min(bodyLength, 16 << 20), seconds: 2.0)
+            if remainingBody > 0 {
+                connection.drainQuietly(bytes: min(remainingBody, 16 << 20), seconds: 2.0)
             }
             return keep
         } catch {
@@ -228,29 +234,48 @@ public final class FsServer {
         return sid
     }
 
-    private func issueTicket(sessionID: String, path: String) throws -> String {
+    private func issueTicket(sessionID: String, path: String) -> String {
         let now = Clock.nowMs() / 1000.0
         lock.lock()
         defer { lock.unlock() }
         tickets = tickets.filter { $0.value.expiresAt > now }
-        let liveForSession = tickets.values.filter { $0.sessionID == sessionID }.count
-        guard liveForSession < Self.maxTicketsPerSession else {
-            throw FSErr(status: 429, code: "busy")
+        let liveForSession = tickets.filter { $0.value.sessionID == sessionID }
+        if liveForSession.count >= Self.maxTicketsPerSession,
+           let oldest = liveForSession.min(by: { $0.value.expiresAt < $1.value.expiresAt }) {
+            tickets.removeValue(forKey: oldest.key)
         }
         let t = HostAuth.randomBase64URL(24)
         tickets[t] = Ticket(sessionID: sessionID, path: path, expiresAt: now + Self.ticketTTLSeconds)
         return t
     }
 
-    private func consumeTicket(_ ticket: String) throws -> (String, String) {
+    private func peekTicket(_ ticket: String) throws -> (String, String) {
         let now = Clock.nowMs() / 1000.0
         lock.lock()
         defer { lock.unlock() }
-        guard let t = tickets.removeValue(forKey: ticket), t.expiresAt > now,
-              sessionTokens[t.sessionID] != nil else {
+        guard let t = tickets[ticket], t.expiresAt > now, sessionTokens[t.sessionID] != nil else {
             throw FSErr(status: 401, code: "token")
         }
         return (t.sessionID, t.path)
+    }
+
+    private func acquireSlot(sessionID: String, connKey: ObjectIdentifier, connection: NWConnection, ticketKey: String?) throws {
+        let now = Clock.nowMs() / 1000.0
+        lock.lock()
+        defer { lock.unlock() }
+        guard sessionTokens[sessionID] != nil else {
+            throw FSErr(status: 401, code: "token")
+        }
+        let cur = activeConns[sessionID]?.count ?? 0
+        if cur >= Self.maxActivePerSession {
+            throw FSErr(status: 429, code: "busy")
+        }
+        if let ticketKey {
+            guard let t = tickets.removeValue(forKey: ticketKey), t.expiresAt > now, t.sessionID == sessionID else {
+                throw FSErr(status: 401, code: "token")
+            }
+        }
+        activeConns[sessionID, default: [:]][connKey] = connection
     }
 
     // MARK: - GET / HEAD /fs/file
@@ -323,7 +348,7 @@ public final class FsServer {
 
     // MARK: - PUT /fs/file
 
-    private func handlePut(connection: HostHTTPConn, path: String, mode: String, length: Int64) throws -> String {
+    private func handlePut(connection: HostHTTPConn, path: String, mode: String, remaining: inout Int64) throws -> String {
         let dir = (path as NSString).deletingLastPathComponent
         var dirSt = stat()
         guard Darwin.stat(dir, &dirSt) == 0 else { throw Self.posixError(errno) }
@@ -347,7 +372,6 @@ public final class FsServer {
             if !completed { _ = Darwin.unlink(tmpPath) }
         }
 
-        var remaining = length
         while remaining > 0 {
             let want = Int(min(Int64(Self.chunkBytes), remaining))
             guard let chunk = connection.readUpTo(maxBytes: want, timeout: 60), !chunk.isEmpty else {
@@ -392,7 +416,7 @@ public final class FsServer {
 
         var candidate = target
         var n = 0
-        while true {
+        while n < maxRenameAttempts {
             if Darwin.link(tmpPath, candidate) == 0 {
                 _ = Darwin.unlink(tmpPath)
                 return candidate
@@ -413,6 +437,7 @@ public final class FsServer {
             n += 1
             candidate = (dir as NSString).appendingPathComponent("\(stem) (\(n))\(suffix)")
         }
+        throw FSErr(status: 409, code: "exists")
     }
 
     // MARK: - Directory Scans
@@ -476,7 +501,11 @@ public final class FsServer {
         let len = Int(ent.pointee.d_namlen)
         return withUnsafePointer(to: &ent.pointee.d_name) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: len + 1) { cstr in
-                String(validatingUTF8: cstr)
+                #if compiler(>=6.0)
+                return String(validatingCString: cstr)
+                #else
+                return String(validatingUTF8: cstr)
+                #endif
             }
         }
     }
@@ -505,6 +534,12 @@ public final class FsServer {
 
     // MARK: - Parsing & Formatting Helpers
 
+    /// Parses `application/x-www-form-urlencoded` query strings (`+` -> space before `%XX` decode,
+    /// so browser `URLSearchParams` paths with spaces and native `%2B` literal `+` both round-trip).
+    public static func decodeQuery(_ raw: String) -> [String: String]? {
+        try? parseQuery(raw)
+    }
+
     private static func parseQuery(_ raw: String) throws -> [String: String] {
         guard !raw.isEmpty else { return [:] }
         let parts = raw.split(separator: "&", omittingEmptySubsequences: true)
@@ -512,10 +547,12 @@ public final class FsServer {
         var result: [String: String] = [:]
         for part in parts {
             let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard let k = String(kv[0]).removingPercentEncoding else { throw FSErr(status: 400, code: "invalid") }
+            let rawK = String(kv[0]).replacingOccurrences(of: "+", with: " ")
+            guard let k = rawK.removingPercentEncoding else { throw FSErr(status: 400, code: "invalid") }
             let v: String
             if kv.count == 2 {
-                guard let decoded = String(kv[1]).removingPercentEncoding else { throw FSErr(status: 400, code: "invalid") }
+                let rawV = String(kv[1]).replacingOccurrences(of: "+", with: " ")
+                guard let decoded = rawV.removingPercentEncoding else { throw FSErr(status: 400, code: "invalid") }
                 v = decoded
             } else {
                 v = ""
@@ -539,7 +576,9 @@ public final class FsServer {
         guard !aStr.isEmpty, aStr.allSatisfy(\.isNumber), bStr.allSatisfy(\.isNumber),
               let start = Int64(aStr) else { return nil }
         let end = bStr.isEmpty ? (size - 1) : (Int64(bStr) ?? -1)
-        if start >= size || end < start { throw FSErr(status: 416, code: "range") }
+        if start >= size || end < start {
+            throw FSErr(status: 416, code: "range", extraHeaders: ["Content-Range: bytes */\(size)"])
+        }
         return (start, min(end, size - 1))
     }
 

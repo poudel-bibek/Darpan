@@ -5,8 +5,8 @@ import Foundation
 ///
 /// Zero idle work: the 250 ms `changeCount` poll runs ONLY while at least one viewer is connected.
 /// On macOS 15.4+, background reads run only when `NSPasteboard.general.accessBehavior == .alwaysAllow`
-/// so Darpan never spams macOS paste-privacy alerts. Concealed, transient, auto-generated, 1Password,
-/// Universal Clipboard, and Darpan's own echo writes are never broadcast.
+/// so Darpan never spams macOS paste-privacy alerts, and transitioning from denied/ask to allowed
+/// snapshots the current change count without retroactively broadcasting old clipboard contents.
 public final class HostClipboard {
     public static let maxBytes = 1 << 20    // 1 MiB UTF-8 (PROTOCOL.md §6)
 
@@ -24,12 +24,17 @@ public final class HostClipboard {
     public var onLocalChange: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "dev.darpan.host.clipboard", qos: .utility)
+    private let timerLock = NSLock()
     private let board: NSPasteboard
     private let isGeneralBoard: Bool
     private let launchID = UUID().uuidString
+    private var running = false
     private var timer: DispatchSourceTimer?
+
+    // Accessed on `queue` only.
     private var lastSeenCount = -1
     private var ownCount = -1
+    private var wasAllowed: Bool?
 
     public init(isolatedName: String? = nil) {
         if let name = isolatedName {
@@ -42,7 +47,16 @@ public final class HostClipboard {
     }
 
     deinit {
-        stop()
+        // Cancel directly without `queue.sync` (avoids deadlock if released on `queue`).
+        timerLock.lock()
+        running = false
+        let t = timer
+        timer = nil
+        timerLock.unlock()
+        t?.cancel()
+        if !isGeneralBoard {
+            board.releaseGlobally()
+        }
     }
 
     /// Writes a password to the Mac clipboard marked Concealed + Transient + local host only so
@@ -84,34 +98,65 @@ public final class HostClipboard {
     }
 
     public func start() {
+        timerLock.lock()
+        running = true
+        timerLock.unlock()
+
         queue.async { [weak self] in
-            guard let self, self.timer == nil else { return }
-            if self.canReadGeneral() {
-                self.lastSeenCount = self.board.changeCount
-            }
+            guard let self else { return }
+            self.timerLock.lock()
+            guard self.running, self.timer == nil else { self.timerLock.unlock(); return }
             let t = DispatchSource.makeTimerSource(queue: self.queue)
             t.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
             t.setEventHandler { [weak self] in self?.pollOnQueue() }
-            t.resume()
             self.timer = t
+            self.timerLock.unlock()
+
+            let allowed = self.canReadGeneral()
+            self.wasAllowed = allowed
+            if allowed {
+                self.lastSeenCount = self.board.changeCount
+            }
+            t.resume()
         }
     }
 
     public func stop() {
-        queue.sync {
-            timer?.cancel()
-            timer = nil
-        }
+        timerLock.lock()
+        running = false
+        let t = timer
+        timer = nil
+        timerLock.unlock()
+        t?.cancel()
     }
 
     private func pollOnQueue() {
-        guard canReadGeneral() else { return }
+        timerLock.lock()
+        let isRunning = running
+        timerLock.unlock()
+        guard isRunning else { return }
+
+        let allowed = canReadGeneral()
+        if !allowed {
+            wasAllowed = false
+            return
+        }
+        // Permission transitioned from denied/ask -> alwaysAllow: snapshot without broadcasting
+        // whatever was copied while macOS did not permit background reads.
+        if wasAllowed == false {
+            wasAllowed = true
+            lastSeenCount = board.changeCount
+            return
+        }
+        wasAllowed = true
+
         let count = board.changeCount
         guard count != lastSeenCount else { return }
         lastSeenCount = count
         if count == ownCount { return }
-        if board.string(forType: Self.ownEchoType) == launchID { return }
+        // Check concealed/password-manager skip types BEFORE reading any pasteboard item strings.
         if hasSkipType() { return }
+        if board.string(forType: Self.ownEchoType) == launchID { return }
         guard let text = board.string(forType: .string), text.utf8.count <= Self.maxBytes else { return }
         onLocalChange?(text)
     }
@@ -135,10 +180,9 @@ public final class HostClipboard {
         #else
         if #available(macOS 15.4, *) {
             let sel = NSSelectorFromString("accessBehavior")
-            if NSPasteboard.general.responds(to: sel),
-               let raw = NSPasteboard.general.value(forKey: "accessBehavior") as? Int {
-                // NSPasteboard.AccessBehavior.alwaysAllow == 2
-                return raw == 2
+            if NSPasteboard.general.responds(to: sel) {
+                // Fail closed if KVC does not return `.alwaysAllow` (raw value 2).
+                return (NSPasteboard.general.value(forKey: "accessBehavior") as? Int) == 2
             }
         }
         #endif

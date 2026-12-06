@@ -27,6 +27,7 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
         self.displayName = displayName
         self.onOpenWindow = onOpenWindow
         super.init()
+        menu.autoenablesItems = false
         menu.delegate = self
 
         Publishers.CombineLatest3(host.$isSharing, host.$sessions, host.$serveStatus)
@@ -47,6 +48,10 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
+    }
+
+    public func popUpMenu() {
+        statusItem?.button?.performClick(nil)
     }
 
     private func updateButtonAppearance() {
@@ -129,6 +134,10 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
         rotatePw.target = self
         menu.addItem(rotatePw)
 
+        let customPw = NSMenuItem(title: "Set Custom Password…", action: #selector(setCustomPassword), keyEquivalent: "")
+        customPw.target = self
+        menu.addItem(customPw)
+
         // Connected viewers
         if !host.sessions.isEmpty {
             menu.addItem(.separator())
@@ -155,11 +164,13 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         let permTitle = (screenOK && accessOK) ? "Permissions (All Granted)" : "Permissions Needed"
         let permSub = NSMenu(title: permTitle)
+        permSub.autoenablesItems = false
         let screenItem = NSMenuItem(
             title: screenOK ? "✓ Screen Recording Granted" : "Enable Screen Recording…",
             action: screenOK ? nil : #selector(openScreenRecording),
             keyEquivalent: "")
         screenItem.target = self
+        screenItem.isEnabled = !screenOK
         permSub.addItem(screenItem)
 
         let accessItem = NSMenuItem(
@@ -167,6 +178,7 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
             action: accessOK ? nil : #selector(openAccessibility),
             keyEquivalent: "")
         accessItem.target = self
+        accessItem.isEnabled = !accessOK
         permSub.addItem(accessItem)
 
         if !screenOK || !accessOK {
@@ -243,6 +255,32 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
         if a.runModal() == .alertFirstButtonReturn {
             if let pw = try? host.rotatePassword() {
                 HostClipboard.copyPassword(pw)
+            }
+        }
+    }
+
+    @objc private func setCustomPassword() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Set Custom Password"
+        a.informativeText = "Enter at least \(HostAuth.minPasswordLength) characters. Viewers using the previous password will need to sign in again."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "New password"
+        a.accessoryView = field
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = field
+        if a.runModal() == .alertFirstButtonReturn {
+            let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard value.count >= HostAuth.minPasswordLength else {
+                let err = NSAlert()
+                err.messageText = "Password too short"
+                err.informativeText = "Use at least \(HostAuth.minPasswordLength) characters."
+                err.runModal()
+                return
+            }
+            if let saved = try? host.setPassword(value) {
+                HostClipboard.copyPassword(saved)
             }
         }
     }

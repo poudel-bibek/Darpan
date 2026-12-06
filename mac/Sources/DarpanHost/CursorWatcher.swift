@@ -36,13 +36,18 @@ public struct HostCursor: Equatable {
 }
 
 /// Polls `NSCursor.currentSystem` at 20 Hz on the main queue ONLY while at least one viewer is
-/// connected (0 Hz idle). Fingerprints hotspot + point size + smallest bitmap rep so unchanged
-/// polls cost microseconds, and caches shapes by fingerprint to avoid re-encoding PNGs.
+/// connected (0 Hz idle). Scales cursor image and hotspot into the active stream's pixel space
+/// (`PROTOCOL.md §4`) and caches shapes by fingerprint to avoid re-encoding PNGs.
 public final class CursorWatcher {
     public var onChange: ((HostCursor) -> Void)?
     public private(set) var current: HostCursor?
 
+    private let stateLock = NSLock()
+    private var running = false
     private var timer: DispatchSourceTimer?
+    private var streamScale: CGFloat = 2.0
+
+    // Accessed on main queue only.
     private var lastHash: Int?
     private var nextID = 1
     private var cache: [Int: HostCursor] = [:]
@@ -50,30 +55,69 @@ public final class CursorWatcher {
     public init() {}
 
     deinit {
-        stop()
+        // Cancel directly without forming `[weak self]` or calling `DispatchQueue.main.sync`.
+        stateLock.lock()
+        let t = timer
+        timer = nil
+        running = false
+        stateLock.unlock()
+        t?.cancel()
+    }
+
+    /// Updates stream pixel-to-point ratio (`captureWidth / displayPointsWidth`) so cursor pixels
+    /// and hotspot match `PROTOCOL.md §4` on both 1× and Retina displays.
+    public func setStreamScale(_ scale: CGFloat) {
+        let clamped = max(0.5, min(4.0, scale))
+        stateLock.lock()
+        let changed = abs(clamped - streamScale) > 0.01
+        streamScale = clamped
+        stateLock.unlock()
+        if changed {
+            DispatchQueue.main.async { [weak self] in
+                self?.cache.removeAll(keepingCapacity: true)
+                self?.lastHash = nil
+            }
+        }
     }
 
     public func start() {
+        stateLock.lock()
+        running = true
+        stateLock.unlock()
+
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.timer == nil else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            guard self.running, self.timer == nil else {
+                self.stateLock.unlock()
+                return
+            }
             let t = DispatchSource.makeTimerSource(queue: .main)
             t.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(10))
             t.setEventHandler { [weak self] in self?.poll() }
-            t.resume()
             self.timer = t
+            self.stateLock.unlock()
+            t.resume()
         }
     }
 
     public func stop() {
+        stateLock.lock()
+        running = false
+        let t = timer
+        timer = nil
+        stateLock.unlock()
+        t?.cancel()
+
         if Thread.isMainThread {
-            timer?.cancel()
-            timer = nil
             lastHash = nil
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.timer?.cancel()
-                self?.timer = nil
-                self?.lastHash = nil
+                guard let self else { return }
+                self.stateLock.lock()
+                let stillStopped = !self.running
+                self.stateLock.unlock()
+                if stillStopped { self.lastHash = nil }
             }
         }
     }
@@ -109,9 +153,15 @@ public final class CursorWatcher {
     }
 
     private func poll() {
-        guard let cursor = NSCursor.currentSystem else { return }
+        stateLock.lock()
+        let isRunning = running
+        let scale = streamScale
+        stateLock.unlock()
+        guard isRunning, let cursor = NSCursor.currentSystem else { return }
+
         let image = cursor.image
-        let hash = Self.fingerprint(of: image, hotspot: cursor.hotSpot)
+        guard image.size.width > 0, image.size.height > 0 else { return }
+        let hash = Self.fingerprint(of: image, hotspot: cursor.hotSpot, scale: scale)
         guard hash != lastHash else { return }
 
         if let cached = cache[hash] {
@@ -121,21 +171,16 @@ public final class CursorWatcher {
             return
         }
 
-        let wanted = image.size.width * 2
-        guard let rep = image.representations.min(by: {
-            abs(CGFloat($0.pixelsWide) - wanted) < abs(CGFloat($1.pixelsWide) - wanted)
-        }), let png = Self.png(of: rep) else { return }
+        let targetW = max(1, Int((image.size.width * scale).rounded()))
+        let targetH = max(1, Int((image.size.height * scale).rounded()))
+        guard let png = Self.renderPNG(image: image, width: targetW, height: targetH) else { return }
 
-        let pw = max(1, rep.pixelsWide)
-        let ph = max(1, rep.pixelsHigh)
-        let sx = image.size.width > 0 ? CGFloat(pw) / image.size.width : 1
-        let sy = image.size.height > 0 ? CGFloat(ph) / image.size.height : 1
-        let hx = max(0, min(pw - 1, Int((cursor.hotSpot.x * sx).rounded())))
-        let hy = max(0, min(ph - 1, Int((cursor.hotSpot.y * sy).rounded())))
+        let hx = max(0, min(targetW - 1, Int((cursor.hotSpot.x * scale).rounded())))
+        let hy = max(0, min(targetH - 1, Int((cursor.hotSpot.y * scale).rounded())))
 
         let id = nextID
         nextID += 1
-        let item = HostCursor(id: id, width: pw, height: ph, hotX: hx, hotY: hy, png: png)
+        let item = HostCursor(id: id, width: targetW, height: targetH, hotX: hx, hotY: hy, png: png)
         if cache.count >= 128 { cache.removeAll(keepingCapacity: true) }
         cache[hash] = item
         lastHash = hash
@@ -143,13 +188,15 @@ public final class CursorWatcher {
         onChange?(item)
     }
 
-    private static func fingerprint(of image: NSImage, hotspot: NSPoint) -> Int {
+    private static func fingerprint(of image: NSImage, hotspot: NSPoint, scale: CGFloat) -> Int {
         var hasher = Hasher()
+        hasher.combine(Int((scale * 100).rounded()))
         hasher.combine(hotspot.x)
         hasher.combine(hotspot.y)
         hasher.combine(image.size.width)
         hasher.combine(image.size.height)
         let bitmaps = image.representations.compactMap { $0 as? NSBitmapImageRep }
+            .filter { $0.pixelsWide > 0 && $0.pixelsHigh > 0 }
         if let small = bitmaps.min(by: { $0.pixelsWide < $1.pixelsWide }), let bytes = small.bitmapData {
             hasher.combine(bytes: UnsafeRawBufferPointer(start: bytes, count: small.bytesPerRow * small.pixelsHigh))
         } else if let tiff = image.tiffRepresentation {
@@ -158,11 +205,35 @@ public final class CursorWatcher {
         return hasher.finalize()
     }
 
-    private static func png(of rep: NSImageRep) -> Data? {
-        if let bitmap = rep as? NSBitmapImageRep {
-            return bitmap.representation(using: .png, properties: [:])
+    private static func renderPNG(image: NSImage, width: Int, height: Int) -> Data? {
+        // Fast path: if a bitmap representation already matches the stream pixel dimensions, encode directly.
+        let validReps = image.representations.filter { $0.pixelsWide > 0 && $0.pixelsHigh > 0 }
+        if let exact = validReps.first(where: { $0.pixelsWide == width && $0.pixelsHigh == height }) {
+            if let bitmap = exact as? NSBitmapImageRep,
+               let png = bitmap.representation(using: .png, properties: [:]) {
+                return png
+            }
+            if let cg = exact.cgImage(forProposedRect: nil, context: nil, hints: nil),
+               let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+                return png
+            }
         }
-        guard let cg = rep.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+        // Rasterize the best available representation into exact stream pixels (`width × height`).
+        var rect = CGRect(origin: .zero, size: image.size)
+        let sourceCG: CGImage?
+        if let best = validReps.min(by: { abs($0.pixelsWide - width) < abs($1.pixelsWide - width) }),
+           let cg = best.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+            sourceCG = cg
+        } else {
+            sourceCG = image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        }
+        guard let cg = sourceCG else { return nil }
+        guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let scaled = ctx.makeImage() else { return nil }
+        return NSBitmapImageRep(cgImage: scaled).representation(using: .png, properties: [:])
     }
 }

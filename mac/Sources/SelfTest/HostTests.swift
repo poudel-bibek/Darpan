@@ -165,6 +165,98 @@ func hostTests() {
         let tok = auth.issueAudioToken(sessionID: "sess1", nowMs: 5000)
         eq(auth.consumeAudioToken(tok, nowMs: 6000), "sess1", "audio token consumed once")
         check(auth.consumeAudioToken(tok, nowMs: 6001) == nil, "audio token cannot be reused")
+
+        // Minimum password length (8 non-whitespace chars) & pre-auth timeout accounting.
+        var rejectedShort = false
+        do { _ = try auth.setPassword("   1234567  ") } catch { rejectedShort = true }
+        check(rejectedShort, "setPassword rejects < 8 non-whitespace chars")
+        eq(try auth.setPassword("  GoodPass9  "), "GoodPass9", "setPassword trims and accepts >= 8 chars")
+
+        for i in 1...5 {
+            auth.recordFailure(source: "peer-timeout", nowMs: Double(100_000 + i))
+        }
+        let afterTimeouts = auth.verify(proofBase64: Data(repeating: 0, count: 32).base64EncodedString(),
+                                        nonce: nonce, source: "peer-timeout", nowMs: 101_000)
+        if case .denied(let reason, let retry) = afterTimeouts {
+            eq(reason, "locked", "5 recorded pre-auth timeouts trigger source lockout")
+            check(retry >= 28 && retry <= 30, "timeout lockout retry seconds (\(retry))")
+        } else {
+            check(false, "expected locked outcome after 5 timeouts")
+        }
+    }
+
+    section("Protocol security helpers: HostRateControl, WS header trust, FsServer query, upload names") {
+        // 1. Delay-based AIMD rate control (cut on q > 45 ms, probe under load, calm climb to beforeCut).
+        let rc = HostRateControl(start: 6000, cap: 20_000, fps: 60, nowSec: 0.0)
+        eq(rc.window(), 4, "default window before first RTT sample")
+        // Seed baseline minRTT = 10 ms.
+        for i in 0..<4 {
+            rc.onAck(nowSec: 0.1 * Double(i + 1), rttSec: 0.010, sizeBytes: 5000)
+        }
+        eq(rc.window(), 3, "low-RTT window clamps to floor 3")
+        // Probe upward when usage > 60% of 6000 kbps (> 225 KB over 0.5 s) at low queue delay.
+        rc.noteSent(bytes: 320_000)
+        let probed = rc.tick(nowSec: 0.6)
+        check((probed ?? 0) > 6000, "probes bitrate upward under load (\(String(describing: probed)))")
+        let peakBeforeCut = rc.kbps
+
+        // Induce high queueing delay (120 ms RTT vs 10 ms minRTT) so EMA q > 45 ms.
+        for i in 0..<8 {
+            rc.onAck(nowSec: 0.7 + 0.05 * Double(i), rttSec: 0.120, sizeBytes: 2000)
+        }
+        let cut = rc.tick(nowSec: 1.2)
+        check(cut != nil && rc.kbps < peakBeforeCut, "high queueing delay cuts bitrate (\(rc.kbps) < \(peakBeforeCut))")
+        let afterCut = rc.kbps
+
+        // Decay EMA queue delay cleanly with steady low-RTT acks, then verify 3 s calm climbs back to beforeCut.
+        for i in 0..<16 {
+            rc.onAck(nowSec: 1.25 + 0.02 * Double(i), rttSec: 0.010, sizeBytes: 1000)
+        }
+        var t = 1.8
+        for _ in 0..<9 {
+            rc.onAck(nowSec: t, rttSec: 0.010, sizeBytes: 1000)
+            _ = rc.tick(nowSec: t + 0.01)
+            t += 0.6
+        }
+        check(rc.kbps > afterCut && rc.kbps <= peakBeforeCut,
+              "calm recovery climbs toward beforeCut (\(afterCut) < \(rc.kbps) <= \(peakBeforeCut))")
+
+        // High RTT expands window up to cap 12.
+        let rcSlow = HostRateControl(start: 6000, cap: 20_000, fps: 60, nowSec: 0.0)
+        rcSlow.onAck(nowSec: 0.1, rttSec: 0.250, sizeBytes: 1000)
+        eq(rcSlow.window(), 12, "high-RTT window clamps to ceiling 12")
+
+        // 2. WebSocket header trust boundary.
+        let rawHeaders = [
+            "X-Darpan-Proxy-Secret": "super-secret",
+            "Tailscale-User-Login": "spoofed@example.com",
+            "X-Forwarded-For": "203.0.113.9",
+            "Forwarded": "for=203.0.113.9",
+            "User-Agent": "DarpanTest",
+        ]
+        let untrusted = HostServer.sanitizeWebSocketHeaders(rawHeaders, trustedProxy: false)
+        check(untrusted["x-darpan-proxy-secret"] == nil, "proxy secret stripped on untrusted WS")
+        check(untrusted["tailscale-user-login"] == nil, "tailscale-user-* stripped on untrusted WS")
+        check(untrusted["x-forwarded-for"] == nil && untrusted["forwarded"] == nil, "forwarded headers stripped on untrusted WS")
+        eq(untrusted["user-agent"], "DarpanTest", "normal headers preserved")
+
+        let trusted = HostServer.sanitizeWebSocketHeaders(rawHeaders, trustedProxy: true)
+        check(trusted["x-darpan-proxy-secret"] == nil, "proxy secret ALWAYS stripped even on trusted WS")
+        eq(trusted["tailscale-user-login"], "spoofed@example.com", "tailscale-user-* preserved on trusted proxy WS")
+        eq(trusted["x-forwarded-for"], "203.0.113.9", "x-forwarded-for preserved on trusted proxy WS")
+
+        // 3. FsServer application/x-www-form-urlencoded query decoder (+ -> space, %2B -> literal +).
+        let q = FsServer.decodeQuery("path=/tmp/my+folder/c%2B%2B+guide.txt&exists=rename")
+        eq(q?["path"], "/tmp/my folder/c++ guide.txt", "decodeQuery maps + to space and %2B to literal +")
+        eq(q?["exists"], "rename", "decodeQuery parses subsequent params")
+
+        // 4. Legacy /ws upload filename sanitizer.
+        eq(HostUploadName.sanitize("C:\\evil\\..\\report\0\u{07}.pdf"), "report.pdf", "strips drive/backslashes/NUL/ctrl")
+        eq(HostUploadName.sanitize(".."), "file", "dotdot replaced with file")
+        eq(HostUploadName.sanitize("///"), "file", "slashes replaced with file")
+        let longEmoji = String(repeating: "😀", count: 80) // 320 UTF-8 bytes
+        let clamped = HostUploadName.sanitize(longEmoji)
+        check(clamped.utf8.count <= 200 && clamped.utf8.count >= 196, "UTF-8 clamp preserves multibyte chars (\(clamped.utf8.count) B)")
     }
 
     section("InputInjector: geometry, key map, wheel negation, surrogate-safe UTF-16 chunks") {
@@ -307,6 +399,24 @@ func hostTests() {
         let hz = Double(crossings) / (Double(decoded.count / 2) / 48_000.0)
         check(abs(hz - 440.0) < 10.0, String(format: "Opus round-trip pitch ~440 Hz (got %.1f Hz)", hz))
         check((decoded.map { abs($0) }.max() ?? 0) > 0.25, "Opus round-trip level preserved")
+
+        // Re-enter silence, then start a second burst: the first emitted packet of the second burst must also set FIRST.
+        for _ in 0..<10 { enc.push(left: silence, right: silence) }
+        enc.flush()
+        let countAfterSilence = packets.count
+        for _ in 0..<20 {
+            var l = [Float](repeating: 0, count: AudioEncoder.frameSamples)
+            for i in 0..<AudioEncoder.frameSamples {
+                l[i] = Float(0.4 * sin(2.0 * .pi * 440.0 * Double(idx) / 48_000.0))
+                idx += 1
+            }
+            enc.push(left: l, right: l)
+        }
+        enc.flush()
+        check(packets.count > countAfterSilence, "second burst emitted packets")
+        if packets.count > countAfterSilence {
+            check(packets[countAfterSilence].2 == true, "first packet of second burst after silence sets FIRST flag")
+        }
     }
 
     section("WebAssets: embedded linux/web/ loader + RFC 1952 gzip") {
@@ -508,6 +618,36 @@ func hostTests() {
             }
             check(waitUntil(timeout: 5) { resumeRes != nil }, "GET /fs/file Range resume completed")
             eq(try? Data(contentsOf: dlResume), payload, "Range/If-Range resumed download matches uploaded bytes")
+
+            // Space + literal `+` filename round-trip AND browser-style `+`-encoded query + 416 Content-Range.
+            let spacedRemote = remoteDir + "/my file + test.bin"
+            var spacedPut: Result<String, FSError>?
+            fsc.upload(localSrc, to: spacedRemote, exists: "fail", progress: { _ in }) { r in DispatchQueue.main.async { spacedPut = r } }
+            check(waitUntil(timeout: 5) { spacedPut != nil }, "PUT /fs/file with spaces and + completed")
+            eq(try? spacedPut?.get(), spacedRemote, "PUT preserved spaces and + in filename")
+
+            var qsAllowed = CharacterSet.alphanumerics
+            qsAllowed.insert(charactersIn: "/-._~")
+            let plusEncoded = (spacedRemote.addingPercentEncoding(withAllowedCharacters: qsAllowed) ?? spacedRemote)
+                .replacingOccurrences(of: "%20", with: "+")
+            if let plusURL = URL(string: "\(originStr)/fs/file?path=\(plusEncoded)"),
+               let (cPlus, _, dPlus) = httpGetSync(plusURL, headers: ["Authorization": "Bearer \(access.token)"]) {
+                eq(cPlus, 200, "GET /fs/file with URLSearchParams '+' spaces returns 200")
+                eq(dPlus, payload, "GET /fs/file with '+' spaces returns exact file bytes")
+            } else {
+                check(false, "GET /fs/file with '+' spaces succeeded")
+            }
+            if let rangeURL = URL(string: "\(originStr)/fs/file?path=\(plusEncoded)"),
+               let (c416, h416, _) = httpGetSync(rangeURL, headers: [
+                   "Authorization": "Bearer \(access.token)",
+                   "Range": "bytes=999999-",
+               ]) {
+                eq(c416, 416, "out-of-range GET returns 416")
+                let cr = h416.first { ($0.key as? String)?.lowercased() == "content-range" }?.value as? String
+                eq(cr, "bytes */\(payload.count)", "416 includes RFC 9110 Content-Range: bytes */<size>")
+            } else {
+                check(false, "GET /fs/file 416 check succeeded")
+            }
         }
 
         client.setVideoActive(false)

@@ -60,7 +60,6 @@ public final class DisplayManager {
             result.append(DisplaySnapshot(id: id, name: name, boundsPoints: bounds,
                                           pixelWidth: max(2, pw & ~1), pixelHeight: max(2, ph & ~1), primary: isMain))
         }
-        // Ensure unique names even if main display wasn't index 0.
         var seen = Set<String>()
         return result.enumerated().map { idx, d in
             let unique = seen.insert(d.name).inserted ? d.name : "Display \(idx + 1)-\(d.id)"
@@ -112,17 +111,14 @@ public final class DisplayManager {
     }
 
     /// Applies `(width, height)` on `displayID` using `.forAppOnly` so macOS reverts automatically on exit.
+    /// Mutates `nativeModes` ONLY after `CGCompleteDisplayConfiguration` succeeds.
     @discardableResult
     public func setMode(displayID: CGDirectDisplayID, width: Int, height: Int) -> Bool {
         let candidates = usableModes(for: displayID)
         guard let target = candidates.first(where: { $0.mode.w == width && $0.mode.h == height })?.cgMode else {
             return false
         }
-        lock.lock()
-        if nativeModes[displayID] == nil, let cur = CGDisplayCopyDisplayMode(displayID) {
-            nativeModes[displayID] = cur
-        }
-        lock.unlock()
+        let priorMode = CGDisplayCopyDisplayMode(displayID)
 
         var cfg: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&cfg) == .success, let cfg else { return false }
@@ -130,13 +126,21 @@ public final class DisplayManager {
             CGCancelDisplayConfiguration(cfg)
             return false
         }
-        return CGCompleteDisplayConfiguration(cfg, .forAppOnly) == .success
+        guard CGCompleteDisplayConfiguration(cfg, .forAppOnly) == .success else {
+            return false
+        }
+        lock.lock()
+        if nativeModes[displayID] == nil, let priorMode {
+            nativeModes[displayID] = priorMode
+        }
+        lock.unlock()
+        return true
     }
 
     @discardableResult
     public func restoreNative(displayID: CGDirectDisplayID) -> Bool {
         lock.lock()
-        let orig = nativeModes.removeValue(forKey: displayID)
+        let orig = nativeModes[displayID]
         lock.unlock()
         guard let orig else { return true }
         var cfg: CGDisplayConfigRef?
@@ -145,13 +149,18 @@ public final class DisplayManager {
             CGCancelDisplayConfiguration(cfg)
             return false
         }
-        return CGCompleteDisplayConfiguration(cfg, .forAppOnly) == .success
+        guard CGCompleteDisplayConfiguration(cfg, .forAppOnly) == .success else {
+            return false
+        }
+        lock.lock()
+        nativeModes.removeValue(forKey: displayID)
+        lock.unlock()
+        return true
     }
 
     public func restoreAll() {
         lock.lock()
         let saved = nativeModes
-        nativeModes.removeAll()
         lock.unlock()
         guard !saved.isEmpty else { return }
         var cfg: CGDisplayConfigRef?
@@ -159,7 +168,11 @@ public final class DisplayManager {
         for (id, mode) in saved {
             _ = CGConfigureDisplayWithDisplayMode(cfg, id, mode, nil)
         }
-        _ = CGCompleteDisplayConfiguration(cfg, .forAppOnly)
+        if CGCompleteDisplayConfiguration(cfg, .forAppOnly) == .success {
+            lock.lock()
+            for id in saved.keys { nativeModes.removeValue(forKey: id) }
+            lock.unlock()
+        }
     }
 
     public func isChanged(displayID: CGDirectDisplayID) -> Bool {

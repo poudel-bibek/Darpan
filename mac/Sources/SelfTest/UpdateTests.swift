@@ -73,6 +73,9 @@ func updateTests() {
         try Data("abc".utf8).write(to: f)
         eq(try UpdateManifest.sha256(of: f), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "file SHA-256")
         try? FileManager.default.removeItem(at: f)
+
+        eq(UpdateManifest.releasePublicKey.count, 32, "pinned release Ed25519 public key is 32 raw bytes")
+        _ = try Curve25519.Signing.PublicKey(rawRepresentation: UpdateManifest.releasePublicKey)
     }
 }
 

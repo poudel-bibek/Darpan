@@ -146,68 +146,82 @@ public final class TailnetNode: ObservableObject {
     }
 
     /// Arms HTTPS :443 reverse-proxying on the shared tsnet handle to `upstream` (`http://127.0.0.1:<port>`).
-    /// Non-blocking: if the node is not yet signed in, the Go watcher automatically binds :443 once Running.
+    /// Non-blocking and thread-safe: main-actor `@Published` / timer state is always mutated on main.
     public func startServe(upstream: String, proxySecret: String, completion: ((ServeStatus) -> Void)? = nil) {
-        #if DEBUG
-        if Self.demo {
-            let demoStatus = ServeStatus(state: "running", url: "https://mac.example.ts.net", upstream: upstream)
-            serveArmed = true
-            serveStatus = demoStatus
-            completion?(demoStatus)
-            return
-        }
-        #endif
-        serveArmed = true
-        switch phase {
-        case .off, .failed: phase = .starting
-        default: break
-        }
-        queue.async {
-            let startResult = self.startOnQueue()
-            switch startResult {
-            case .failure(let e):
-                let status = ServeStatus(state: "error", upstream: upstream, error: e.message)
-                DispatchQueue.main.async {
-                    self.phase = .failed(e.message)
-                    self.serveStatus = status
-                    self.updatePollTimer()
-                    completion?(status)
-                }
-            case .success(let proxy):
-                let rc = upstream.withCString { up in
-                    proxySecret.withCString { sec in
-                        tailscale_serve_start(self.handle, up, sec)
+        let beginOnMain = {
+            #if DEBUG
+            if Self.demo {
+                let demoStatus = ServeStatus(state: "running", url: "https://mac.example.ts.net", upstream: upstream)
+                self.serveArmed = true
+                self.serveStatus = demoStatus
+                completion?(demoStatus)
+                return
+            }
+            #endif
+            self.serveArmed = true
+            switch self.phase {
+            case .off, .failed: self.phase = .starting
+            default: break
+            }
+            self.queue.async {
+                let startResult = self.startOnQueue()
+                switch startResult {
+                case .failure(let e):
+                    let status = ServeStatus(state: "error", upstream: upstream, error: e.message)
+                    DispatchQueue.main.async {
+                        self.phase = .failed(e.message)
+                        if self.serveArmed { self.serveStatus = status }
+                        self.updatePollTimer()
+                        completion?(status)
                     }
-                }
-                let status: ServeStatus
-                if rc == 0 {
-                    status = self.serveStatusOnQueue()
-                } else {
-                    status = ServeStatus(state: "error", upstream: upstream, error: self.error(self.handle).message)
-                }
-                let nodeStatus = self.statusOnQueue()
-                DispatchQueue.main.async {
-                    self.proxy = proxy
-                    if let nodeStatus { self.apply(nodeStatus) }
-                    self.serveStatus = status
-                    self.updatePollTimer()
-                    completion?(status)
+                case .success(let proxy):
+                    let rc = upstream.withCString { up in
+                        proxySecret.withCString { sec in
+                            tailscale_serve_start(self.handle, up, sec)
+                        }
+                    }
+                    let status: ServeStatus
+                    if rc == 0 {
+                        status = self.serveStatusOnQueue()
+                    } else {
+                        status = ServeStatus(state: "error", upstream: upstream, error: self.error(self.handle).message)
+                    }
+                    let nodeStatus = self.statusOnQueue()
+                    DispatchQueue.main.async {
+                        self.proxy = proxy
+                        if let nodeStatus { self.apply(nodeStatus) }
+                        if self.serveArmed {
+                            self.serveStatus = status
+                        } else {
+                            // `stopServe()` arrived while `startServe` was in flight: disarm immediately.
+                            self.queue.async {
+                                if self.handle >= 0 { _ = tailscale_serve_stop(self.handle) }
+                            }
+                            self.serveStatus = .off
+                        }
+                        self.updatePollTimer()
+                        completion?(self.serveStatus)
+                    }
                 }
             }
         }
+        if Thread.isMainThread { beginOnMain() } else { DispatchQueue.main.async(execute: beginOnMain) }
     }
 
     /// Stops HTTPS :443 reverse-proxying while keeping the shared node open for viewer traffic.
     public func stopServe(completion: (() -> Void)? = nil) {
-        serveArmed = false
+        let disarmOnMain = {
+            self.serveArmed = false
+            self.serveStatus = .off
+            self.updatePollTimer()
+        }
+        if Thread.isMainThread { disarmOnMain() } else { DispatchQueue.main.async(execute: disarmOnMain) }
         queue.async {
             if self.handle >= 0 {
                 _ = tailscale_serve_stop(self.handle)
             }
-            DispatchQueue.main.async {
-                self.serveStatus = .off
-                self.updatePollTimer()
-                completion?()
+            if let completion {
+                DispatchQueue.main.async(execute: completion)
             }
         }
     }

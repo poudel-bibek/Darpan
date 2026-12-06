@@ -18,6 +18,9 @@ public final class HostController: ObservableObject {
     public static let shared = HostController()
 
     public static let maxSessions = 2
+    private static let maxPendingSessions = 32
+    private static let maxPendingPerSource = 4
+    private static let maxPendingAudioSockets = 16
     private static let sharingEnabledKey = "darpanHostSharingEnabled"
 
     @Published public private(set) var isSharing = false
@@ -34,9 +37,7 @@ public final class HostController: ObservableObject {
 
     /// Convenience canonical address: Tailscale HTTPS URL when serving, else local loopback URL.
     public var shareURL: String? {
-        if let url = serveStatus.url, !url.isEmpty { return url }
-        if localPort > 0 { return "http://127.0.0.1:\(localPort)" }
-        return nil
+        currentShareURL()
     }
 
     public var hostName: String {
@@ -57,9 +58,11 @@ public final class HostController: ObservableObject {
     // Accessed on `queue` only.
     private var activeSessions: [HostSession] = []
     private var pendingSessions: [HostSession] = []
+    private var pendingAudioSockets: [ObjectIdentifier: HostWebSocket] = [:]
     private var encoder: H264Encoder?
     private var audioEncoder: AudioEncoder?
     private var captureActive = false
+    private var captureTask: Task<Void, Never>?
     private var captureDisplay: DisplaySnapshot
     private var captureWidth: Int
     private var captureHeight: Int
@@ -72,9 +75,11 @@ public final class HostController: ObservableObject {
     private var currentCursor: HostCursor?
 
     private var serveSub: AnyCancellable?
+    private let sleepLock = NSLock()
     private var sleepAssertion: NSObjectProtocol?
     private let urlLock = NSLock()
     private var cachedServeURL: String?
+    private var cachedLocalPort: UInt16 = 0
     private var stopping = false
 
     public init(auth: HostAuth? = nil,
@@ -123,18 +128,39 @@ public final class HostController: ObservableObject {
         if synthetic {
             self.currentCursor = syntheticCursor
         }
-
+        updateCursorScale()
         wireCallbacks()
     }
 
     deinit {
-        stopSharing()
+        // Never call `queue.sync` or capture strong `self` in deinit (avoids deadlocks/resurrection).
+        idleEncoderTimer?.cancel()
+        restoreModeTimer?.cancel()
+        encoder?.invalidate()
+        cursorWatcher?.stop()
+        clipboard.stop()
+        endSleepAssertion()
     }
 
     /// True if the user left sharing enabled on the previous run (Full App).
     public static var savedSharingEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: sharingEnabledKey) }
         set { UserDefaults.standard.set(newValue, forKey: sharingEnabledKey) }
+    }
+
+    private func currentShareURL() -> String? {
+        urlLock.lock()
+        let serve = cachedServeURL
+        let lp = cachedLocalPort
+        urlLock.unlock()
+        if let serve, !serve.isEmpty { return serve }
+        if lp > 0 { return "http://127.0.0.1:\(lp)" }
+        return nil
+    }
+
+    private func updateCursorScale() {
+        let scale = CGFloat(captureWidth) / max(1, captureDisplay.boundsPoints.width)
+        cursorWatcher?.setStreamScale(scale)
     }
 
     private func wireCallbacks() {
@@ -169,8 +195,9 @@ public final class HostController: ObservableObject {
         capture.onVideoFrame = { [weak self] pb, pts, captureUs in
             self?.queue.async {
                 guard let self, let enc = self.encoder else { return }
-                let nowMs = Clock.nowMs()
-                guard self.activeSessions.contains(where: { $0.canAcceptVideoFrame(nowMs: nowMs, isKey: false) }) else {
+                guard self.activeSessions.contains(where: {
+                    $0.canAcceptVideoFrame(isKey: false) || ($0.needsKeyFrame && $0.canAcceptVideoFrame(isKey: true))
+                }) else {
                     return
                 }
                 enc.encode(pb, pts: pts, captureUs: captureUs)
@@ -246,6 +273,9 @@ public final class HostController: ObservableObject {
                     completion?(.failure(err))
                 }
             case .success(let boundPort):
+                self.urlLock.lock()
+                self.cachedLocalPort = boundPort
+                self.urlLock.unlock()
                 if self.useTailnet {
                     TailnetNode.shared.startServe(
                         upstream: "http://127.0.0.1:\(boundPort)",
@@ -278,6 +308,12 @@ public final class HostController: ObservableObject {
                 auth.revokeAudioTokens(for: s.id)
                 s.kick(reason: "host stopped sharing", code: 4004)
             }
+            let pendingAudio = Array(pendingAudioSockets.values)
+            pendingAudioSockets.removeAll()
+            for aws in pendingAudio {
+                aws.onClose = nil
+                aws.close(code: 4004)
+            }
 
             idleEncoderTimer?.cancel(); idleEncoderTimer = nil
             restoreModeTimer?.cancel(); restoreModeTimer = nil
@@ -291,6 +327,7 @@ public final class HostController: ObservableObject {
 
         urlLock.lock()
         cachedServeURL = nil
+        cachedLocalPort = 0
         urlLock.unlock()
 
         if useTailnet {
@@ -298,7 +335,8 @@ public final class HostController: ObservableObject {
         }
         server.stop()
 
-        let publishStop = {
+        let publishStop = { [weak self] in
+            guard let self else { return }
             self.isSharing = false
             self.localPort = 0
             self.sessions = []
@@ -345,24 +383,40 @@ public final class HostController: ObservableObject {
     // MARK: - Session & Connection Handling (queue only)
 
     private func acceptWebSocket(_ ws: HostWebSocket) {
+        let perSource = pendingSessions.filter { $0.ws.source == ws.source }.count
+        guard !stopping, pendingSessions.count < Self.maxPendingSessions, perSource < Self.maxPendingPerSource else {
+            ws.close(code: 4005)
+            return
+        }
         let s = HostSession(ws: ws, host: self, queue: queue)
         pendingSessions.append(s)
         s.start(hostName: hostName, kdf: auth.kdf)
     }
 
     private func acceptAudioSocket(_ ws: HostWebSocket) {
+        guard !stopping, pendingAudioSockets.count < Self.maxPendingAudioSockets else {
+            ws.close(code: 4005)
+            return
+        }
+        let key = ObjectIdentifier(ws)
+        pendingAudioSockets[key] = ws
+
         var authed = false
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 5)
-        timer.setEventHandler { [weak ws] in
-            if !authed { ws?.close(code: 4001) }
+        timer.setEventHandler { [weak self, weak ws] in
+            guard let self, !authed else { return }
+            self.pendingAudioSockets.removeValue(forKey: key)
+            ws?.close(code: 4001)
         }
         timer.resume()
 
+        // Wire handlers BEFORE calling `ws.start()` so early auth frames are never missed.
         ws.onText = { [weak self, weak ws] data in
             self?.queue.async {
                 guard let self, let ws, !authed else { return }
                 timer.cancel()
+                self.pendingAudioSockets.removeValue(forKey: key)
                 guard let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                       msg["t"] as? String == "auth",
                       let token = msg["token"] as? String,
@@ -377,8 +431,12 @@ public final class HostController: ObservableObject {
             }
         }
         ws.onClose = { [weak self] _ in
-            self?.queue.async { timer.cancel() }
+            self?.queue.async {
+                timer.cancel()
+                self?.pendingAudioSockets.removeValue(forKey: key)
+            }
         }
+        ws.start()
     }
 
     func canAcceptAuthenticatedSession() -> Bool {
@@ -391,6 +449,7 @@ public final class HostController: ObservableObject {
         restoreModeTimer?.cancel(); restoreModeTimer = nil
 
         if activeSessions.count == 1 {
+            updateCursorScale()
             cursorWatcher?.start()
             clipboard.start()
             beginSleepAssertion()
@@ -409,7 +468,7 @@ public final class HostController: ObservableObject {
             "enc": "videotoolbox",
             "gpu": encGPU,
         ]
-        if let url = shareURL {
+        if let url = currentShareURL() {
             ok["url"] = url
         }
         session.sendJSON(ok)
@@ -424,6 +483,7 @@ public final class HostController: ObservableObject {
     func sessionDidEnd(_ session: HostSession) {
         pendingSessions.removeAll { $0 === session }
         let wasActive = activeSessions.contains { $0 === session }
+        let wasWatching = session.watching
         activeSessions.removeAll { $0 === session }
         fs.forget(sessionID: session.id)
         auth.revokeAudioTokens(for: session.id)
@@ -438,6 +498,9 @@ public final class HostController: ObservableObject {
             stopMediaPipelineOnQueue()
             scheduleDisplayRestore(afterSeconds: 10)
         } else {
+            if wasActive && wasWatching && !activeSessions.contains(where: \.watching) {
+                scheduleDisplayRestore(afterSeconds: 10)
+            }
             reconcileMediaPipelineOnQueue()
         }
         publishSessions()
@@ -456,6 +519,7 @@ public final class HostController: ObservableObject {
             captureWidth = d.pixelWidth
             captureHeight = d.pixelHeight
             captureFps = effectiveFps()
+            updateCursorScale()
             startMediaPipelineOnQueue()
         } else {
             let api = (encoder?.isHardwareAccelerated ?? false) ? "videotoolbox" : "software"
@@ -468,13 +532,18 @@ public final class HostController: ObservableObject {
     func sessionStoppedWatching(_ session: HostSession) {
         publishSessions()
         if !activeSessions.contains(where: \.watching) {
-            // Keep the encoder warm for 15 s for instant resume, then tear down to zero idle cost.
+            // Keep the video encoder warm for 15 s for instant resume, then tear down ONLY video
+            // (preserving active `/audio` capture if any viewer is still listening).
             idleEncoderTimer?.cancel()
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now() + 15)
             t.setEventHandler { [weak self] in
                 guard let self, !self.activeSessions.contains(where: \.watching) else { return }
-                self.stopMediaPipelineOnQueue()
+                self.encoder?.invalidate()
+                self.encoder = nil
+                if !self.activeSessions.contains(where: { $0.audioWS != nil }) {
+                    self.stopMediaPipelineOnQueue()
+                }
             }
             t.resume()
             idleEncoderTimer = t
@@ -492,6 +561,10 @@ public final class HostController: ObservableObject {
             captureFps = newFps
             startMediaPipelineOnQueue()
         }
+    }
+
+    func rateControlAdjusted() {
+        encoder?.update(fps: effectiveFps(), kbps: effectiveKbps())
     }
 
     func sessionAudioChanged() {
@@ -580,12 +653,16 @@ public final class HostController: ObservableObject {
     func handleMonitorSelect(name: String, session: HostSession) {
         let all = allDisplays()
         guard let target = all.first(where: { $0.name == name }) ?? all.first else { return }
-        session.selectedMonitor = target.name
         captureDisplay = target
         captureWidth = target.pixelWidth
         captureHeight = target.pixelHeight
-        session.sendJSON(["t": "screen", "w": target.pixelWidth, "h": target.pixelHeight])
-        sendModes(to: session)
+        updateCursorScale()
+        // Keep all connected sessions aligned on the shared capture display.
+        for s in activeSessions {
+            s.selectedMonitor = target.name
+            s.sendJSON(["t": "screen", "w": target.pixelWidth, "h": target.pixelHeight])
+            sendModes(to: s)
+        }
         if activeSessions.contains(where: \.watching) {
             startMediaPipelineOnQueue()
         }
@@ -615,6 +692,7 @@ public final class HostController: ObservableObject {
         captureDisplay = updated
         captureWidth = updated.pixelWidth
         captureHeight = updated.pixelHeight
+        updateCursorScale()
         for s in activeSessions {
             s.sendJSON(["t": "screen", "w": updated.pixelWidth, "h": updated.pixelHeight])
             sendModes(to: s)
@@ -687,7 +765,7 @@ public final class HostController: ObservableObject {
                     self?.queue.async {
                         guard let self, self.pipelineGeneration == gen else { return }
                         let nowMs = Clock.nowMs()
-                        for s in self.activeSessions where s.canAcceptVideoFrame(nowMs: nowMs, isKey: isKey) {
+                        for s in self.activeSessions where s.canAcceptVideoFrame(isKey: isKey) {
                             s.sendVideoFrame(annexB: annexB, isKey: isKey, captureUs: captureUs,
                                              encodeMs: encodeMs, nowMs: nowMs)
                         }
@@ -722,12 +800,19 @@ public final class HostController: ObservableObject {
 
         captureActive = true
         let src = capture
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let previous = captureTask
+        captureTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            let stillCurrent: Bool = await withCheckedContinuation { c in
+                self.queue.async { c.resume(returning: self.pipelineGeneration == gen && !self.stopping) }
+            }
+            guard stillCurrent else { return }
             do {
                 try await src.start(displayID: displayID, width: w, height: h, fps: fps, captureAudio: wantAudio)
             } catch {
-                self?.queue.async {
-                    guard let self, self.pipelineGeneration == gen else { return }
+                self.queue.async {
+                    guard self.pipelineGeneration == gen else { return }
                     self.captureActive = false
                     for s in self.activeSessions where s.watching {
                         s.sendJSON(["t": "notice", "level": "error", "text": error.localizedDescription])
@@ -738,15 +823,18 @@ public final class HostController: ObservableObject {
     }
 
     private func stopMediaPipelineOnQueue() {
+        pipelineGeneration += 1
         encoder?.invalidate()
         encoder = nil
         audioEncoder = nil
         captureAudio = false
-        let wasActive = captureActive
+        let wasActive = captureActive || captureTask != nil
         captureActive = false
         if wasActive {
             let src = capture
-            Task.detached(priority: .utility) {
+            let previous = captureTask
+            captureTask = Task.detached(priority: .utility) {
+                await previous?.value
                 await src.stop()
             }
         }
@@ -757,8 +845,8 @@ public final class HostController: ObservableObject {
     }
 
     private func effectiveKbps() -> Int {
-        let explicit = activeSessions.filter(\.watching).map(\.kbps).filter { $0 > 0 }
-        return explicit.min() ?? 0
+        let targets = activeSessions.filter(\.watching).map { $0.rateControl.kbps }
+        return targets.min() ?? HostSession.defaultStartKbps
     }
 
     private func allDisplays() -> [DisplaySnapshot] {
@@ -781,16 +869,21 @@ public final class HostController: ObservableObject {
     }
 
     private func beginSleepAssertion() {
+        sleepLock.lock()
+        defer { sleepLock.unlock() }
         guard sleepAssertion == nil else { return }
         sleepAssertion = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
             reason: "Darpan remote desktop host session")
     }
 
     private func endSleepAssertion() {
-        if let a = sleepAssertion {
+        sleepLock.lock()
+        let a = sleepAssertion
+        sleepAssertion = nil
+        sleepLock.unlock()
+        if let a {
             ProcessInfo.processInfo.endActivity(a)
-            sleepAssertion = nil
         }
     }
 }

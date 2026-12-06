@@ -26,6 +26,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate {
         HostController.shared.startSharing()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        statusMenu?.popUpMenu()
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         HostController.shared.stopSharing()
         TailnetNode.shared.stop()

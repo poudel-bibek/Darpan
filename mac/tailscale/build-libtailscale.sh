@@ -10,7 +10,12 @@ MAC="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$MAC/.build/libtailscale"
 SRC="$OUT/src"
 
-STAMP="$COMMIT nologs gomaxprocs2 memlimit64 gogc200 nopaths serve1"
+if command -v shasum >/dev/null 2>&1; then
+    SERVE_HASH=$(shasum -a 256 "$MAC/tailscale/darpan_serve.go" | awk '{print $1}' | cut -c1-12)
+else
+    SERVE_HASH=$(sha256sum "$MAC/tailscale/darpan_serve.go" | awk '{print $1}' | cut -c1-12)
+fi
+STAMP="$COMMIT nologs gomaxprocs2 memlimit64 gogc200 nopaths serve-$SERVE_HASH"
 if [ -f "$OUT/libtailscale.a" ] && [ "$(cat "$OUT/commit" 2>/dev/null)" = "$STAMP" ]; then exit 0; fi
 
 GO="$(command -v go || true)"
