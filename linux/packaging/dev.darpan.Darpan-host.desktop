@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Darpan Host
+GenericName=Remote Desktop Host
+Comment=Share this computer with your other devices
+Exec=darpan gui
+Icon=darpan
+Terminal=false
+Categories=Network;RemoteAccess;GTK;
+Keywords=remote;desktop;teamviewer;vnc;rdp;tailscale;
+StartupNotify=true
+StartupWMClass=dev.darpan.Darpan

@@ -1,5 +1,15 @@
 #!/bin/sh
-# The Linux window's Update button, as root through pkexec: installs the newest Darpan that APT
-# already knows about. Takes no arguments.
+# The Linux window's Update button, as root through pkexec: installs the newest version of the
+# actively installed Darpan package ('darpan' or 'darpan-host') that APT already knows about.
+# Ignores removed packages left in config-files ('rc') state. Takes no arguments.
+set -eu
+pkg=""
+for cand in darpan darpan-host; do
+    if [ "$(dpkg-query -W -f='${db:Status-Status}\n' "$cand" 2>/dev/null || true)" = "installed" ]; then
+        pkg="$cand"
+        break
+    fi
+done
+[ -n "$pkg" ] || { echo "darpan: neither darpan nor darpan-host is installed" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
-exec apt-get install -y --only-upgrade -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold darpan
+exec apt-get install -y --only-upgrade -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold "$pkg"

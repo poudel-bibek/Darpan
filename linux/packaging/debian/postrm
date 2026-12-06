@@ -1,12 +1,79 @@
 #!/bin/sh
 set -e
+MARK="# Darpan: an Xorg login screen, so Darpan can show it (darpan login-screen off undoes this)"
+KEPT="# Darpan kept: "
+
+cleanup_login_screen() {
+    root="${DPKG_ROOT:-}"
+    dir="$root/etc/darpan/login-screen.d"
+    gdm="$root/etc/gdm3/custom.conf"
+    if [ -d "$dir" ]; then
+        for f in "$dir"/*; do
+            [ -f "$f" ] || continue
+            user=$(basename "$f")
+            if [ -z "$root" ] && grep -qw linger "$f" 2>/dev/null; then
+                loginctl disable-linger "$user" >/dev/null 2>&1 || true
+            fi
+            rm -f "$f"
+        done
+        rmdir "$dir" 2>/dev/null || true
+        rmdir "$root/etc/darpan" 2>/dev/null || true
+    fi
+    if [ -f "$gdm" ] && (grep -qF "$MARK" "$gdm" 2>/dev/null || grep -qF "$KEPT" "$gdm" 2>/dev/null); then
+        tmp="$gdm.darpan-new"
+        awk -v mark="$MARK" -v kept="$KEPT" '
+            $0 == mark { skip = 1; next }
+            skip && $0 == "WaylandEnable=false" { skip = 0; next }
+            {
+                skip = 0
+                if (index($0, kept) == 1) {
+                    print substr($0, length(kept) + 1)
+                } else {
+                    print
+                }
+            }
+        ' "$gdm" > "$tmp"
+        chmod --reference="$gdm" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+        mv -f "$tmp" "$gdm"
+    fi
+}
+
+other_edition_installed() {
+    other=""
+    case "${DPKG_MAINTSCRIPT_PACKAGE:-}" in
+        darpan) other="darpan-host" ;;
+        darpan-host) other="darpan" ;;
+        *) return 1 ;;
+    esac
+    if [ -n "${DPKG_ADMINDIR:-}" ]; then
+        st=$(dpkg-query --admindir="$DPKG_ADMINDIR" -W -f='${db:Status-Status}\n' "$other" 2>/dev/null || true)
+    elif [ -n "${DPKG_ROOT:-}" ]; then
+        st=$(dpkg-query --admindir="$DPKG_ROOT/var/lib/dpkg" -W -f='${db:Status-Status}\n' "$other" 2>/dev/null || true)
+    else
+        st=$(dpkg-query -W -f='${db:Status-Status}\n' "$other" 2>/dev/null || true)
+    fi
+    [ "$st" = "installed" ]
+}
+
+case "$1" in
+purge)
+    # Login-screen config is torn down only on purge (never on remove), and skipped if the
+    # companion edition (darpan <-> darpan-host) is still actively installed.
+    if ! other_edition_installed; then
+        cleanup_login_screen || true
+    fi
+    ;;
+esac
+
 case "$1" in
 remove|purge)
-    for uid in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $1}'); do
-        [ "$uid" -ge 1000 ] 2>/dev/null || continue
-        user=$(id -nu "$uid" 2>/dev/null) || continue
-        systemctl --user -M "$user@" daemon-reload >/dev/null 2>&1 || true
-    done
+    if [ -z "${DPKG_ROOT:-}" ]; then
+        for uid in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $1}'); do
+            [ "$uid" -ge 1000 ] 2>/dev/null || continue
+            user=$(id -nu "$uid" 2>/dev/null) || continue
+            systemctl --user -M "$user@" daemon-reload >/dev/null 2>&1 || true
+        done
+    fi
     ;;
 esac
 exit 0

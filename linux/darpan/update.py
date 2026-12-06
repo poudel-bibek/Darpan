@@ -4,13 +4,37 @@ import os
 import subprocess
 
 HELPER = "/opt/darpan/update"
+PACKAGES = ("darpan", "darpan-host")
 
 
-def available():
-    """The newer version APT offers, or None."""
+def installed_package(admindir=None):
+    """Return the actively installed Darpan package ('darpan' or 'darpan-host'), or None.
+
+    Checks db:Status-Status == 'installed' so a removed package left in config-files ('rc')
+    state after switching between darpan and darpan-host is ignored.
+    """
+    for pkg in PACKAGES:
+        cmd = ["dpkg-query"]
+        if admindir:
+            cmd.append("--admindir=" + admindir)
+        cmd += ["-W", "-f=${db:Status-Status}\n", pkg]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode == 0 and r.stdout.strip() == "installed":
+            return pkg
+    return None
+
+
+def available(pkg=None, admindir=None, apt_opts=()):
+    """The newer version APT offers for the installed Darpan package, or None."""
+    pkg = pkg or installed_package(admindir=admindir)
+    if not pkg:
+        return None
     env = dict(os.environ, LC_ALL="C")
     try:
-        out = subprocess.run(["apt-cache", "policy", "darpan"], capture_output=True, text=True, env=env,
+        out = subprocess.run(["apt-cache", *apt_opts, "policy", pkg], capture_output=True, text=True, env=env,
                              timeout=20).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None

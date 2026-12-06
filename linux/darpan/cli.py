@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import ctypes.util
 import getpass
+import importlib.util
 import json
 import logging
 import os
@@ -302,8 +303,32 @@ def _gui(args):
     return gui.main()
 
 
+def _connect(args):
+    if importlib.util.find_spec("darpan.viewer") is None:
+        print("The native viewer is not included in Darpan Host. Install the Full App (`darpan`) to connect.",
+              file=sys.stderr)
+        return 1
+    from . import viewer
+    return viewer.run_connect(
+        args.origin,
+        password=args.password,
+        network_mode="system" if args.direct else "tailscale",
+    )
+
+
+def _viewer_self_test(args):
+    if importlib.util.find_spec("darpan.viewer_media") is None:
+        print("The native viewer is not included in Darpan Host.", file=sys.stderr)
+        return 1
+    from . import viewer_media
+    print("Darpan Linux viewer self-test")
+    ok, _ = viewer_media.run_self_test(fixtures_dir=args.fixtures, verbose=True)
+    print("\nRESULT:", "ALL PASS" if ok else "FAILED")
+    return 0 if ok else 1
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="darpan", description="Darpan — fast, private remote desktop host")
+    ap = argparse.ArgumentParser(prog="darpan", description="Darpan — fast, private remote desktop")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("serve", help="run the host (normally started automatically)")
     p.add_argument("--port", type=int)
@@ -319,11 +344,18 @@ def main(argv=None):
     sub.add_parser("net", help="show private network (Tailscale) status and peers")
     p = sub.add_parser("login-screen", help="after a restart, show the login screen to your devices")
     p.add_argument("state", nargs="?", choices=("on", "off"))
-    sub.add_parser("gui", help="open the status window")
+    sub.add_parser("gui", help="open the Darpan window")
+    p = sub.add_parser("connect", help="connect to a remote Darpan host in the native viewer")
+    p.add_argument("origin", help="host address (e.g. workstation.example.ts.net or http://127.0.0.1:47470)")
+    p.add_argument("--password", help="access password (omit to use saved key or prompt)")
+    p.add_argument("--direct", action="store_true", help="use this PC's network instead of bundled Tailscale")
+    p = sub.add_parser("viewer-self-test", help="verify native H.264/4:4:4/Opus decoding on fixtures")
+    p.add_argument("--fixtures", help="path to fixture directory")
     sub.add_parser("version")
     args = ap.parse_args(argv)
     fn = {"serve": _serve, "status": _status, "password": _password, "setup": _setup, "doctor": _doctor,
           "disconnect": _disconnect, "net": _net, "login-screen": _login_screen, "gui": _gui,
+          "connect": _connect, "viewer-self-test": _viewer_self_test,
           "version": lambda a: print(config.VERSION)}.get(args.cmd)
     if not fn:
         if os.environ.get("DISPLAY") and sys.stdin.isatty() is False:
