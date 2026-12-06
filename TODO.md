@@ -2,24 +2,11 @@
 
 Bigger ideas that aren't scheduled yet. Want to help with one? Open an issue first.
 
-## macOS host and native Linux viewer
-
-Darpan 2.0 connects to Linux and Windows hosts from macOS, Windows, and any browser. Two directions
-remain to make every desktop OS work both ways:
-
-* **macOS host:** one switch, *Allow my other computers to connect*, off by default. The first time,
-  macOS asks for Screen Recording and Accessibility. ScreenCaptureKit capture, VideoToolbox H.264,
-  CoreAudio/ScreenCaptureKit sound, and input speaking [PROTOCOL.md](PROTOCOL.md) so Windows, Linux,
-  and browser clients connect right away.
-* **Native Linux viewer:** a lightweight GTK 4 / Vulkan / VA-API or NVDEC viewer so Linux desktops
-  can connect to other Linux, Windows, and Mac hosts without opening a browser.
-* **Same rules:** zero work while nobody is connected, and only your devices get in.
-
 ## Optional Windows Session-0 service for lock screen & UAC
 
-In Darpan 2.0, `darpan-host.exe` runs per-user in the interactive desktop session with zero UAC
-required during install; lock-screen (`Win+L`) and UAC secure-desktop prompts pause capture cleanly
-until unlocked locally.
+Today, `darpan-host.exe` runs per-user in the interactive desktop session with zero UAC required
+during install; lock-screen (`Win+L`) and UAC secure-desktop prompts pause capture cleanly until
+unlocked locally.
 
 * **The work:** an optional elevated Windows service helper (`LocalSystem`) that can read the
   `Winlogon` desktop (`OpenInputDesktop` / `SetThreadDesktop`) and inject secure-attention input so
@@ -47,10 +34,18 @@ H.264 caps coded dimensions at 4096 px a side and requires CAVLC for 4:4:4 on NV
 
 ## Authenticode, Apple notarization, and package managers
 
-Darpan 2.0 ships GPG-signed Linux APT packages and Ed25519-signed Mac and Windows update manifests.
+Darpan ships GPG-signed Linux APT packages (`darpan` and `darpan-host`) and Ed25519-signed macOS and
+Windows update manifests.
 
 * **OS trust:** add Authenticode code signing (e.g. SignPath Foundation or Azure Artifact Signing)
-  for `Darpan-Setup-*.exe` / `Darpan-Host-Setup-*.exe` so Windows SmartScreen clears cleanly, and
-  Apple Developer ID notarization for `Darpan.dmg` so macOS no longer requires *Open Anyway*.
+  for `Darpan-Windows-Full-*.exe` / `Darpan-Windows-Host-*.exe` so Windows SmartScreen clears cleanly,
+  and Apple Developer ID notarization for `Darpan-macOS-Full.dmg` / `Darpan-macOS-Host.dmg` so macOS
+  no longer requires *Open Anyway*.
 * **Package managers:** publish `winget` (`microsoft/winget-pkgs`) manifests for both Full App and
-  Host Only editions, and a Homebrew cask for macOS.
+  Host Only editions, and Homebrew casks for macOS.
+
+## Mobile viewers (iOS, iPadOS, and Android)
+
+Every host speaks [PROTOCOL.md](PROTOCOL.md) over Tailscale HTTPS, so a native iPad/iOS client
+(reusing `mac/Sources/DarpanCore` + VideoToolbox) or Android client (MediaCodec) can connect to
+macOS, Windows, and Linux hosts without host-side changes.
