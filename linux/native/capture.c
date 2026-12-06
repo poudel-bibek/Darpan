@@ -1021,6 +1021,7 @@ int main(int argc, char **argv) {
                 if (rects) XFree(rects);
             } else {
                 XDamageSubtract(cap.dpy, cap.damage, None, None);
+                XFlush(cap.dpy);
             }
         }
 

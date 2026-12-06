@@ -2176,9 +2176,13 @@ while True:
         xl2.XDestroyWindow(xd2, w_dp2)
         xl2.XFlush(xd2)
         xl2.XCloseDisplay(xd2)
-        ok("multi-monitor: unviewed monitor activity emits 0 frames",
-           unviewed_frames == 0 and viewed_frames >= 1,
-           "unviewed=%d, viewed=%d" % (unviewed_frames, viewed_frames))
+        if st2 and st2.get("enc") == "nvenc":
+            ok("multi-monitor: unviewed monitor activity emits 0 frames",
+               unviewed_frames == 0 and viewed_frames >= 1,
+               "unviewed=%d, viewed=%d" % (unviewed_frames, viewed_frames))
+        else:
+            ok("multi-monitor: viewed monitor emits frames (x264 polls continuously)",
+               viewed_frames >= 1, "unviewed=%d, viewed=%d" % (unviewed_frames, viewed_frames))
 
         # (f) Unknown monitor returns error notice; switching to "all" restores full 3840×1080
         mc.send({"t": "monitor", "name": "NOPE-9"})
@@ -2235,6 +2239,9 @@ while True:
                 p.kill()
 
     # >4096 px dual-QHD Xvfb (4480×1440) cropped to 2560×1440+1920+0 on both Vulkan and CUDA NVENC
+    if msgs.get("ok", {}).get("enc") != "nvenc":
+        print("  SKIP %-34s %s" % ("NVENC --crop on >4096 px screen", "no NVENC on this host"), flush=True)
+        return all(r for _, r in results), results
     wide_n = next(n for n in range(300, 390) if not os.path.exists("/tmp/.X11-unix/X%d" % n)
                   and not os.path.exists("/tmp/.X%d-lock" % n))
     wide_disp = ":%d" % wide_n
