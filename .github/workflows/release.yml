@@ -23,6 +23,11 @@ on:
         required: false
         default: '12'
         type: string
+      allow_version_mismatch:
+        description: 'Allow dry-run dispatch when source versions differ from tag (never used for tag pushes)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -41,50 +46,96 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      checkout_sha: ${{ steps.resolve.outputs.checkout_sha }}
+      allow_version_mismatch: ${{ steps.resolve.outputs.allow_version_mismatch }}
       build_number: ${{ steps.meta.outputs.build_number }}
     steps:
-      - name: Check out
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Privacy check
-        run: bash scripts/check-private-data.sh
-
-      - name: Resolve and validate release tag, version, and build number
-        id: meta
+      - name: Resolve release tag and target commit
+        id: resolve
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
-          INPUT_BUILD: ${{ github.event.inputs.build_number }}
+          INPUT_ALLOW_MISMATCH: ${{ github.event.inputs.allow_version_mismatch }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
-            BUILD="$INPUT_BUILD"
+            ALLOW_MISMATCH="${INPUT_ALLOW_MISMATCH:-false}"
           else
             TAG="$REF_NAME"
-            BUILD=""
-          fi
-          if [ -z "$BUILD" ]; then
-            BUILD=$(sed -n 's/^BUILD=\([0-9][0-9]*\)$/\1/p' mac/build.sh | head -1)
-            BUILD="${BUILD:-12}"
+            ALLOW_MISMATCH="false"
           fi
           if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "::error::Release tag must look like v2.0.0 (got: $TAG)"
             exit 1
           fi
           VERSION="${BASH_REMATCH[1]}"
+
+          CHECKOUT_SHA="$GITHUB_SHA"
+          if tag_sha=$(gh api "repos/${GH_REPO}/commits/${TAG}" -q .sha 2>/dev/null) && [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            CHECKOUT_SHA="$tag_sha"
+            echo "Resolved existing tag $TAG -> $CHECKOUT_SHA"
+          else
+            echo "::notice::Tag $TAG does not exist yet on origin; building from dispatch commit $CHECKOUT_SHA"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "checkout_sha=$CHECKOUT_SHA" >> "$GITHUB_OUTPUT"
+          echo "allow_version_mismatch=$ALLOW_MISMATCH" >> "$GITHUB_OUTPUT"
+
+      - name: Check out target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.checkout_sha }}
+          persist-credentials: false
+
+      - name: Validate build number and embedded source versions
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUILD: ${{ github.event.inputs.build_number }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          CHECKOUT_SHA: ${{ steps.resolve.outputs.checkout_sha }}
+          ALLOW_MISMATCH: ${{ steps.resolve.outputs.allow_version_mismatch }}
+        run: |
+          BUILD=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            BUILD="$INPUT_BUILD"
+          fi
+          if [ -z "$BUILD" ]; then
+            BUILD=$(sed -n 's/^BUILD=\([0-9][0-9]*\)$/\1/p' mac/build.sh | head -1)
+            BUILD="${BUILD:-12}"
+          fi
           if [[ ! "$BUILD" =~ ^[0-9]+$ ]]; then
             echo "::error::build_number must be an integer (got: $BUILD)"
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Guard against shipping a DMG/deb whose embedded version/build lags the signed update manifest.
+          MAC_VER=$(sed -n 's/.*static let string = "\(.*\)"/\1/p' mac/Sources/DarpanCore/Auth.swift | head -1)
+          MAC_BUILD=$(sed -n 's/^BUILD=\([0-9][0-9]*\)$/\1/p' mac/build.sh | head -1)
+          LINUX_VER=$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' linux/darpan/config.py | head -1)
+          if [ "$MAC_VER" != "$VERSION" ] || [ "$MAC_BUILD" != "$BUILD" ] || [ "$LINUX_VER" != "$VERSION" ]; then
+            msg="Embedded source metadata (mac=${MAC_VER:-?}/${MAC_BUILD:-?}, linux=${LINUX_VER:-?}) does not match release ${VERSION}/${BUILD}"
+            if [ "$ALLOW_MISMATCH" = "true" ]; then
+              echo "::warning::$msg (continuing because allow_version_mismatch=true)"
+            else
+              echo "::error::$msg — bump source versions before tagging or set allow_version_mismatch=true for dry runs"
+              exit 1
+            fi
+          fi
+
           echo "build_number=$BUILD" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=$TAG version=$VERSION build=$BUILD"
+          echo "Resolved release: tag=$TAG version=$VERSION build=$BUILD sha=$CHECKOUT_SHA"
+
+      - name: Privacy check
+        run: bash scripts/check-private-data.sh
 
   linux-release:
     name: Linux host (.deb)
@@ -95,6 +146,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
           persist-credentials: false
 
       - name: Install build and packaging dependencies
@@ -144,6 +196,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
           persist-credentials: false
 
       # mac/tailscale/build-libtailscale.sh pins tailscale.com v1.94.1 (Go 1.25).
@@ -194,9 +247,19 @@ jobs:
         env:
           DARPAN_REPO: ${{ github.repository }}
           DARPAN_SIGN_ID: ${{ secrets.MAC_SIGNING_IDENTITY }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_BUILD: ${{ needs.prepare.outputs.build_number }}
+          ALLOW_MISMATCH: ${{ needs.prepare.outputs.allow_version_mismatch }}
         run: |
           bash mac/build.sh
           test -f dist/Darpan.dmg
+          plist_ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Darpan.app/Contents/Info.plist)
+          plist_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Darpan.app/Contents/Info.plist)
+          echo "Built Darpan.app CFBundleShortVersionString=$plist_ver CFBundleVersion=$plist_build"
+          if [ "$ALLOW_MISMATCH" != "true" ] && { [ "$plist_ver" != "$RELEASE_VERSION" ] || [ "$plist_build" != "$RELEASE_BUILD" ]; }; then
+            echo "::error::Darpan.app Info.plist ($plist_ver / $plist_build) does not match release ($RELEASE_VERSION / $RELEASE_BUILD)"
+            exit 1
+          fi
           ls -lh dist/Darpan.dmg
 
       - name: Clean up temporary macOS signing keychain
@@ -237,6 +300,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
           persist-credentials: false
 
       - name: Set up Rust toolchain
@@ -413,6 +477,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          CHECKOUT_SHA: ${{ needs.prepare.outputs.checkout_sha }}
         run: |
           shopt -s nullglob
           assets=(release-assets/*)
@@ -432,7 +497,7 @@ jobs:
             gh release create "$TAG" "${assets[@]}" \
               --repo "$GH_REPO" \
               --draft \
-              --target "$GITHUB_SHA" \
+              --target "$CHECKOUT_SHA" \
               --title "Darpan ${VERSION}" \
               --notes-file release-notes.md
           fi
