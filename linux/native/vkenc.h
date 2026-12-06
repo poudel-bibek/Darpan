@@ -15,6 +15,7 @@ typedef struct {
     int chroma444;                  // 4:4:4 (High 4:4:4 Predictive): full-resolution colour
     void *src;                      // the frame buffer (BGRx), page-aligned, read by the GPU in place
     size_t src_size;                // a multiple of the page size
+    uint32_t src_w, src_h;          // source pixels in src (may exceed w, h when downscaling)
     uint32_t src_pitch;             // bytes per row
 } VkEncParams;
 

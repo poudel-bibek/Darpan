@@ -19,7 +19,7 @@ from . import config
 log = logging.getLogger("darpan.screen")
 
 _MODE_RE = re.compile(r"^\s+(\d+)x(\d+)\s+(.*)$")
-_OUT_RE = re.compile(r"^(\S+) connected( primary)?(?: (\d+)x(\d+)\+\d+\+\d+)?")
+_OUT_RE = re.compile(r"^(\S+) connected( primary)?(?: (\d+)x(\d+)\+(\d+)\+(\d+))?")
 _VMODE_RE = re.compile(r"^\s+(.+?)\s+\((0x[0-9a-f]+)\)\s+([\d.]+)MHz(.*)$")  # xrandr --verbose (any name, spaces too)
 _SIZE_RE = re.compile(r"\s(?:width|height)\s+(\d+)\s.*\stotal\s+(\d+)")       # its h: and v: lines
 SCALE_KEY = ("org.gnome.desktop.interface", "scaling-factor")   # GNOME on X11: 1 or 2 (0 = automatic)
@@ -193,14 +193,15 @@ def _screen_size(text):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def _parse(text):
-    """-> output name, current (w, h, rate) or None, [(w, h, [rates])] for the primary output."""
+def _parse_outputs(text):
+    """All connected outputs from `xrandr --query`, with active geometry (`rect`) when enabled."""
     outputs = []
     cur = None
     for line in text.splitlines():
         m = _OUT_RE.match(line)
         if m:
-            cur = {"name": m.group(1), "primary": bool(m.group(2)), "modes": [], "current": None}
+            rect = (int(m.group(5)), int(m.group(6)), int(m.group(3)), int(m.group(4))) if m.group(3) else None
+            cur = {"name": m.group(1), "primary": bool(m.group(2)), "rect": rect, "modes": [], "current": None}
             outputs.append(cur)
             continue
         if not line.startswith(" "):
@@ -222,8 +223,29 @@ def _parse(text):
             if "*" in tok:
                 cur["current"] = (w, h, r)
         cur["modes"].append((w, h, rates))
+    return outputs
+
+
+def _monitors_list(outputs):
+    """Active connected outputs with their position and size on the X screen."""
+    active = [o for o in outputs if o["rect"] is not None]
+    has_primary = any(o["primary"] for o in active)
+    return [
+        {"name": o["name"], "x": o["rect"][0], "y": o["rect"][1], "w": o["rect"][2], "h": o["rect"][3],
+         "primary": o["primary"] or (not has_primary and i == 0)}
+        for i, o in enumerate(active)
+    ]
+
+
+def _parse(text, output=None):
+    """-> output name, current (w, h, rate) or None, [(w, h, [rates])] for `output` (or the primary output)."""
+    outputs = _parse_outputs(text)
     if not outputs:
         return None, None, []
+    if output:
+        out = next((o for o in outputs if o["name"] == output), None)
+        if out:
+            return out["name"], out["current"], out["modes"]
     out = next((o for o in outputs if o["primary"]), outputs[0])
     return out["name"], out["current"], out["modes"]
 
@@ -237,8 +259,22 @@ class Screen:
         self.scaled = None               # (w, h): what the capture scales the desktop to (125-175 %), else None
         self._icons = None               # the pending desktop icons restart (see _restart_desktop_icons)
 
-    async def query(self):
-        name, current, modes = _parse(await _xrandr(self.display, "--query"))
+    async def snapshot(self):
+        """One `xrandr --query` parsed into (outputs, monitors), caching fit capability once."""
+        outputs = _parse_outputs(await _xrandr(self.display, "--query"))
+        monitors = _monitors_list(outputs)
+        if self._fits is None:
+            self._fits = await self._kind() or False
+        return outputs, monitors
+
+    def modes_for(self, outputs, monitors, output=None):
+        """The `modes` payload for `output` (or the primary output), including all active `monitors`."""
+        out_rec = next((o for o in outputs if o["name"] == output), None) if output else None
+        if not out_rec and outputs:
+            out_rec = next((o for o in outputs if o["primary"]), outputs[0])
+        name = out_rec["name"] if out_rec else None
+        current = out_rec["current"] if out_rec else None
+        modes = out_rec["modes"] if out_rec else []
         seen, lst = set(), []
         for w, h, _ in modes:
             if (w, h) not in seen:
@@ -246,22 +282,32 @@ class Screen:
                 lst.append([w, h])
         lst.sort(key=lambda m: -m[0] * m[1])
         # "native" = what {"t":"res","native":true} restores: the mode saved before the first
-        # remote change, else the current mode (not simply the largest one offered).
+        # remote change for this output, else the current mode (not simply the largest one offered).
+        native = None
         try:
             with open(self.state_file) as f:
                 orig = json.load(f)
-            native = [orig["w"], orig["h"]]
-        except (OSError, ValueError, KeyError):
+            if orig.get("output") == name:
+                native = [orig["w"], orig["h"]]
+            elif name and name in (orig.get("extra") or {}):
+                ex = orig["extra"][name]
+                native = [ex["w"], ex["h"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if native is None:
             native = list(current[:2]) if current else (lst[0] if lst else None)
         out = {"output": name, "current": list(current[:2]) if current else None,
-               "native": native, "modes": lst[:24], "changed": os.path.exists(self.state_file)}
-        if self._fits is None:
-            self._fits = await self._kind() or False
-        if self._fits:
+               "native": native, "modes": lst[:24], "changed": os.path.exists(self.state_file),
+               "monitors": monitors}
+        if self._fits and len(monitors) <= 1:
             out["fit_scales"] = FIT_SCALES
         if self.fitted:
             out["fitted"] = self.fitted
         return out
+
+    async def query(self, output=None):
+        outputs, monitors = await self.snapshot()
+        return self.modes_for(outputs, monitors, output=output)
 
     async def _metamode(self):
         """NVIDIA's current MetaMode ("DPY-1: 2560x1440_60 @2560x1440 +0+0 {…}"), or None without NVIDIA."""
@@ -298,6 +344,8 @@ class Screen:
             orig = {"output": name, "w": current[0], "h": current[1], "rate": current[2]}
             if meta:
                 orig["meta"] = meta
+        if orig.get("output") != name:
+            orig.setdefault("extra", {}).setdefault(name, {"w": current[0], "h": current[1], "rate": current[2]})
         for k, v in more.items():
             orig.setdefault(k, v)
         config.write_private(self.state_file, json.dumps(orig))
@@ -414,9 +462,9 @@ class Screen:
             elif name and await self._kind() == "randr":
                 await _xrandr(self.display, "--output", name, "--scale-from", "%dx%d" % (w, h + 2))
 
-    async def set_mode(self, w, h):
+    async def set_mode(self, w, h, output=None):
         text = await _xrandr(self.display, "--query")
-        name, current, modes = _parse(text)
+        name, current, modes = _parse(text, output=output)
         if not name or not current:
             raise RuntimeError("no active monitor")
         match = [rates for mw, mh, rates in modes if (mw, mh) == (w, h)]
@@ -461,10 +509,15 @@ class Screen:
                 log.info("restoring %s to %dx%d (%s)", orig["output"], orig["w"], orig["h"], meta)
                 await _run(self.display, "nvidia-settings", "--assign", "CurrentMetaMode=" + meta)
             else:
-                xid = _pick(_mutter_modes(await _xrandr(self.display, "--verbose"), orig["output"])[0],
+                verbose = await _xrandr(self.display, "--verbose")
+                xid = _pick(_mutter_modes(verbose, orig["output"])[0],
                             orig["w"], orig["h"], orig["rate"])
                 log.info("restoring %s to %dx%d@%.2f (%s)", orig["output"], orig["w"], orig["h"], orig["rate"], xid)
                 await _switch(self.display, orig["output"], xid, orig["w"], orig["h"], orig["rate"])
+                for ex_name, ex in (orig.get("extra") or {}).items():
+                    ex_xid = _pick(_mutter_modes(verbose, ex_name)[0], ex["w"], ex["h"], ex["rate"])
+                    log.info("restoring %s to %dx%d@%.2f (%s)", ex_name, ex["w"], ex["h"], ex["rate"], ex_xid)
+                    await _switch(self.display, ex_name, ex_xid, ex["w"], ex["h"], ex["rate"])
         except RuntimeError as e:
             log.warning("restore failed: %s", e)
             try:  # fall back to the monitor's preferred mode

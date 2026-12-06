@@ -1860,6 +1860,449 @@ HDMI-1 disconnected (normal left inverted right x axis y axis)
        and big and big.get("fitted") == [4096, 2458, 200] and once and undone and refused is not None
        and moded and "fitted" not in moded and unfit,
        "%s | %s | %s | %s" % (before and before.get("fit_scales"), fitted and fitted.get("fitted"), big and big.get("fitted"), seq))
+
+    # on_start restore-order fix (Root Cause 2): when a remembered/pending resolution restore is needed,
+    # restore_resolution completes BEFORE _start_capture starts (and an intervening stop cancels start).
+    order_log = []
+
+    async def fake_restore_job():
+        order_log.append("restore_begin")
+        await asyncio.sleep(0.08)
+        order_log.append("restore_end")
+
+    async def fake_start_cap(restart=False):
+        order_log.append("capture_start")
+
+    rs = types.SimpleNamespace(
+        params=None, wants=False, gone=False, cap=None, paused_at=None, crop=None, _start_gen=0,
+        ws=types.SimpleNamespace(send_json=lambda m: None), _cuda=lambda: False, _full_colour=lambda: False,
+        _capture_size=lambda: None, _resume=lambda: order_log.append("resume"), _start_capture=fake_start_cap,
+        hub=types.SimpleNamespace(cfg={"fps": 60}, needs_resolution_restore=lambda s: True,
+                                  started_watching=lambda s: asyncio.ensure_future(fake_restore_job()),
+                                  stopped_watching=lambda: None))
+    rs._task = lambda c: asyncio.ensure_future(c)
+    rs._start_after_restore = lambda job, warm, gen: session_mod.Session._start_after_restore(rs, job, warm, gen)
+    session_mod.Session.on_start(rs, {"fps": 60})
+    await asyncio.sleep(0.15)
+    seq_ok = order_log == ["restore_begin", "restore_end", "capture_start"]
+    order_log.clear()
+    rs.wants = False
+    session_mod.Session.on_start(rs, {"fps": 60})
+    await asyncio.sleep(0.02)
+    session_mod.Session.on_stop(rs, {})               # paused before restore finished: must not start capture
+    await asyncio.sleep(0.12)
+    cancel_ok = order_log == ["restore_begin", "restore_end"]
+    ok("on_start sequences resolution restore before first capture (unit)", seq_ok and cancel_ok,
+       "order=%s cancel=%s" % (seq_ok, order_log))
+
+    # Live e2e restore-order check: save a 150 % Fit (1600×1000), restore Native, reconnect & start →
+    # the very first `stream` must already be 1600×1000 (no Native 1920×1080 flash before Fit).
+    c1 = await WS.connect("127.0.0.1", args.port)
+    _, h1 = await c1.recv()
+    c1.send({"t": "auth", "proof": proof_for(pw, h1), "client": "test_host.py restore-order"})
+    c1.send({"t": "start", "codec": "h264", "fps": 30, "bitrate": 4000})
+    await pump(c1, 1.5, "stream")
+    c1.send({"t": "res", "fit": [1600, 1000], "scale": 150})
+    await pump(c1, 2.0, "modes")
+    c1.send({"t": "stop"})
+    c1.w.close()
+    await asyncio.sleep(0.2)
+    # Another client with no saved choice restores Native immediately.
+    rst = await WS.connect("127.0.0.1", args.port)
+    _, hr = await rst.recv()
+    rst.send({"t": "auth", "proof": proof_for(pw, hr), "client": "test_host.py native-reset"})
+    rst.send({"t": "start", "codec": "h264", "fps": 30, "bitrate": 2000})
+    await pump(rst, 1.5, "stream")
+    rst.send({"t": "res", "native": True})
+    await pump(rst, 1.5, "modes")
+    rst.w.close()
+    await asyncio.sleep(0.2)
+    # Now restore-order reconnects and starts watching: first stream must be 1600×1000, never 1920×1080!
+    c2 = await WS.connect("127.0.0.1", args.port)
+    _, h2 = await c2.recv()
+    c2.send({"t": "auth", "proof": proof_for(pw, h2), "client": "test_host.py restore-order"})
+    _, ok2 = await pump(c2, 2.0, "ok")
+    c2.send({"t": "start", "codec": "h264", "fps": 30, "bitrate": 4000})
+    seen_streams = []
+    end = time.monotonic() + 3.0
+    while time.monotonic() < end:
+        try:
+            kind, m = await asyncio.wait_for(c2.recv(), max(0.05, end - time.monotonic()))
+        except asyncio.TimeoutError:
+            break
+        if kind == "text" and m.get("t") == "stream":
+            seen_streams.append((m.get("w"), m.get("h")))
+        elif kind == "binary":
+            _, _, sid, seq, _ = struct.unpack(">BBHIQ", m[:16])
+            c2.send({"t": "ack", "id": sid, "n": seq})
+            if seen_streams:
+                break
+    c2.send({"t": "res", "native": True})
+    await pump(c2, 1.5, "modes")
+    c2.w.close()
+    ok("on_start restore-order: first stream is already fitted (no Native→Fit flash)",
+       ok2 and ok2.get("screen") == {"w": 1920, "h": 1080} and seen_streams and seen_streams[0] == (1600, 1000),
+       "ok.screen=%s, streams=%s" % (ok2 and ok2.get("screen"), seen_streams))
+
+    # Multi-monitor e2e: 3840×1080 Xvfb with two 1920×1080 outputs (DP-1 +0+0 primary, DP-2 +1920+0).
+    # Verifies: default primary vs legacy "all", switching monitors (stream id increments, decoded colour),
+    # pointer offset (+1920), zero frames on unviewed-monitor damage, switching back to "all",
+    # invalid monitor rejection, and X264Capture crop + BT.709/sRGB VUI.
+    mm_disp_n = next(n for n in range(200, 300) if not os.path.exists("/tmp/.X11-unix/X%d" % n)
+                     and not os.path.exists("/tmp/.X%d-lock" % n))
+    mm_disp = ":%d" % mm_disp_n
+    mm_port = args.port + 11
+    mm_xvfb = subprocess.Popen(["Xvfb", mm_disp, "-screen", "0", "3840x1080x24", "-nolisten", "tcp", "-noreset"],
+                               stderr=subprocess.DEVNULL)
+    mm_procs = [mm_xvfb]
+    try:
+        for _ in range(50):
+            if os.path.exists("/tmp/.X11-unix/X%d" % mm_disp_n):
+                break
+            await asyncio.sleep(0.05)
+        mm_bin = os.path.join(tmp, "mm-bin")
+        os.makedirs(mm_bin)
+        mm_xrandr = """#!/bin/sh
+if [ "$1" = "--query" ]; then
+cat <<'EOF'
+Screen 0: minimum 8 x 8, current 3840 x 1080, maximum 16384 x 16384
+DP-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 530mm x 300mm
+   1920x1080     60.00*+
+   1280x720      60.00
+DP-2 connected 1920x1080+1920+0 (normal left inverted right x axis y axis) 530mm x 300mm
+   1920x1080     60.00*+
+   1280x720      60.00
+HDMI-1 disconnected (normal left inverted right x axis y axis)
+EOF
+exit 0
+fi
+exit 0
+"""
+        mm_nvset = """#!/bin/sh
+echo "id=50 :: DPY-1: 1920x1080_60 @1920x1080 +0+0 {ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0}, DPY-2: 1920x1080_60 @1920x1080 +1920+0 {ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0}"
+"""
+        for tool, text in (("xrandr", mm_xrandr), ("nvidia-settings", mm_nvset)):
+            p_tool = os.path.join(mm_bin, tool)
+            with open(p_tool, "w") as f:
+                f.write(text)
+            os.chmod(p_tool, 0o755)
+        mm_env = dict(args.host_env, DISPLAY=mm_disp, PATH=mm_bin + os.pathsep + os.environ.get("PATH", ""),
+                      XDG_RUNTIME_DIR=os.path.join(tmp, "mm-run"), XDG_STATE_HOME=os.path.join(tmp, "mm-state"))
+        os.makedirs(mm_env["XDG_RUNTIME_DIR"], mode=0o700)
+        mm_probe_log = os.path.join(tmp, "mm-probe.log")
+        mm_probe_code = r'''
+import ctypes, sys
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p; x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+d = x.XOpenDisplay(None)
+x.XDefaultScreen.argtypes = [ctypes.c_void_p]; s = x.XDefaultScreen(d)
+x.XRootWindow.restype = ctypes.c_ulong; x.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x.XCreateSimpleWindow.restype = ctypes.c_ulong
+x.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_int]*2 + [ctypes.c_uint]*3 + [ctypes.c_ulong]*2
+win = x.XCreateSimpleWindow(d, x.XRootWindow(d, s), 0, 0, 3840, 1080, 0, 0, 0x0)
+x.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+x.XSelectInput(d, win, (1<<2)|(1<<3)|(1<<6)|(1<<15))
+x.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]; x.XMapWindow(d, win)
+x.XDefaultGC.restype = ctypes.c_void_p; x.XDefaultGC.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gc = x.XDefaultGC(d, s)
+x.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+x.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+x.XFlush.argtypes = [ctypes.c_void_p]; x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+def paint():
+    x.XSetForeground(d, gc, 0xe02020); x.XFillRectangle(d, win, gc, 0, 0, 1920, 1080)
+    x.XSetForeground(d, gc, 0x2040e0); x.XFillRectangle(d, win, gc, 1920, 0, 1920, 1080)
+    x.XFlush(d)
+ev = (ctypes.c_long * 24)()
+while True:
+    x.XNextEvent(d, ev)
+    t = ev[0] & 0x7f
+    if t == 12:
+        paint()
+    elif t == 6:
+        xy = ctypes.cast(ctypes.byref(ev), ctypes.POINTER(ctypes.c_int * 24)).contents
+        print("MOTION %d %d" % (xy[16], xy[17]), flush=True)
+    elif t == 4:
+        b = ctypes.cast(ctypes.byref(ev), ctypes.POINTER(ctypes.c_uint * 22)).contents[21]
+        print("BUTTON press %d" % b, flush=True)
+'''
+        mm_probe = subprocess.Popen([sys.executable, "-c", mm_probe_code], env=mm_env,
+                                    stdout=open(mm_probe_log, "w"), stderr=subprocess.STDOUT)
+        mm_procs.append(mm_probe)
+        mm_host = subprocess.Popen([sys.executable, "-m", "darpan", "serve", "--port", str(mm_port), "-v"],
+                                   env=mm_env, cwd=args.root,
+                                   stdout=open(os.path.join(tmp, "mm-host.log"), "w"), stderr=subprocess.STDOUT)
+        mm_procs.append(mm_host)
+        for _ in range(80):
+            try:
+                (await asyncio.open_connection("127.0.0.1", mm_port))[1].close()
+                break
+            except OSError:
+                await asyncio.sleep(0.1)
+
+        # (a) Legacy client (no "monitors" cap) gets full 3840×1080 and monitor="all"
+        leg = await WS.connect("127.0.0.1", mm_port)
+        _, hl = await leg.recv()
+        leg.send({"t": "auth", "proof": proof_for(pw, hl), "client": "legacy-mm"})
+        leg_msgs = {}
+        for _ in range(10):
+            kind, m = await asyncio.wait_for(leg.recv(), 5)
+            if kind == "text":
+                leg_msgs[m["t"]] = m
+                if "ok" in leg_msgs and "modes" in leg_msgs:
+                    break
+        leg.send({"t": "start", "codec": "h264", "fps": 30, "bitrate": 4000})
+        _, leg_stream = await pump(leg, 3.0, "stream")
+        leg.w.close()
+        ok("multi-monitor: legacy client gets full screen (all)",
+           leg_msgs.get("ok", {}).get("screen") == {"w": 3840, "h": 1080} and
+           leg_msgs.get("modes", {}).get("monitor") == "all" and
+           len(leg_msgs.get("modes", {}).get("monitors", [])) == 2 and
+           "fit_scales" not in leg_msgs.get("modes", {}) and
+           leg_stream and (leg_stream.get("w"), leg_stream.get("h")) == (3840, 1080),
+           "ok=%s monitor=%s stream=%s" % (leg_msgs.get("ok", {}).get("screen"),
+                                           leg_msgs.get("modes", {}).get("monitor"), leg_stream))
+
+        # (b) Client with "monitors" cap defaults to primary DP-1 (red, 1920×1080)
+        mc = await WS.connect("127.0.0.1", mm_port)
+        _, hm = await mc.recv()
+        mc.send({"t": "auth", "proof": proof_for(pw, hm), "client": "modern-mm", "caps": ["monitors"]})
+        m_msgs = {}
+        for _ in range(10):
+            kind, m = await asyncio.wait_for(mc.recv(), 5)
+            if kind == "text":
+                m_msgs[m["t"]] = m
+                if "ok" in m_msgs and "modes" in m_msgs:
+                    break
+        mc.send({"t": "start", "codec": "h264", "fps": 30, "bitrate": 4000})
+
+        async def collect_stream(ws_c, wait_id_gt=0):
+            st, aus = None, []
+            t_end = time.monotonic() + 5.0
+            while time.monotonic() < t_end and (st is None or len(aus) < 2):
+                kind, m = await asyncio.wait_for(ws_c.recv(), max(0.05, t_end - time.monotonic()))
+                if kind == "text" and m.get("t") == "stream" and m.get("id", 0) > wait_id_gt:
+                    st = m
+                    aus.clear()
+                elif kind == "binary":
+                    _, _, sid, seq, _ = struct.unpack(">BBHIQ", m[:16])
+                    ws_c.send({"t": "ack", "id": sid, "n": seq})
+                    if st and sid == st["id"]:
+                        aus.append(m[16:])
+            return st, aus
+
+        st1, aus1 = await collect_stream(mc)
+        img1 = decode_frames(aus1, os.path.join(tmp, "mm-dp1.png"))
+        px1 = img1.getpixel((960, 540))
+        ok("multi-monitor: monitors cap defaults to primary DP-1",
+           m_msgs.get("ok", {}).get("screen") == {"w": 1920, "h": 1080} and
+           m_msgs.get("modes", {}).get("monitor") == "DP-1" and
+           st1 and (st1["w"], st1["h"]) == (1920, 1080) and
+           px1[0] > 200 and px1[1] < 50 and px1[2] < 50,
+           "screen=%s stream=%s px=%s" % (m_msgs.get("ok", {}).get("screen"), st1, px1))
+
+        # (c) Switch to DP-2: stream id increments, decoded colour is blue, pointer offset +1920
+        mc.send({"t": "monitor", "name": "DP-2"})
+        sw_modes, sw_screen, st2, aus2 = None, None, None, []
+        t_end = time.monotonic() + 5.0
+        while time.monotonic() < t_end and (st2 is None or len(aus2) < 2 or sw_modes is None):
+            kind, m = await asyncio.wait_for(mc.recv(), max(0.05, t_end - time.monotonic()))
+            if kind == "text":
+                if m.get("t") == "modes":
+                    sw_modes = m
+                elif m.get("t") == "screen":
+                    sw_screen = m
+                elif m.get("t") == "stream" and m.get("id", 0) > st1["id"]:
+                    st2 = m
+                    aus2.clear()
+            elif kind == "binary":
+                _, _, sid, seq, _ = struct.unpack(">BBHIQ", m[:16])
+                mc.send({"t": "ack", "id": sid, "n": seq})
+                if st2 and sid == st2["id"]:
+                    aus2.append(m[16:])
+        img2 = decode_frames(aus2, os.path.join(tmp, "mm-dp2.png"))
+        px2 = img2.getpixel((960, 540))
+        ok("multi-monitor: switch to DP-2 restarts stream and decodes DP-2",
+           st2 and st2["id"] > st1["id"] and (st2["w"], st2["h"]) == (1920, 1080) and
+           sw_screen == {"t": "screen", "w": 1920, "h": 1080} and
+           sw_modes and sw_modes.get("monitor") == "DP-2" and sw_modes.get("output") == "DP-2" and
+           px2[0] < 50 and px2[2] > 200,
+           "id %s→%s modes.monitor=%s px=%s" % (st1["id"], st2 and st2["id"], sw_modes and sw_modes.get("monitor"), px2))
+
+        # (d) Pointer click on DP-2 lands at x + 1920
+        mc.send({"t": "mm", "x": 100, "y": 120})
+        mc.send({"t": "mb", "b": 0, "d": True})
+        mc.send({"t": "mb", "b": 0, "d": False})
+        await pump(mc, 0.4)
+        plines = open(mm_probe_log).read().splitlines()
+        ok("multi-monitor: pointer offset on DP-2 lands at (2020, 120)",
+           "MOTION 2020 120" in plines and "BUTTON press 1" in plines,
+           [l for l in plines if l.startswith("MOTION")][-2:])
+
+        # (e) Zero unviewed-monitor damage: drain settled refreshes, paint DP-1 repeatedly → 0 frames;
+        # then paint DP-2 → frame arrives immediately!
+        await pump(mc, 2.5)
+        xl2 = ctypes.CDLL("libX11.so.6")
+        xl2.XOpenDisplay.restype = ctypes.c_void_p; xl2.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        xl2.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        xl2.XRootWindow.restype = ctypes.c_ulong; xl2.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        xl2.XCreateGC.restype = ctypes.c_void_p; xl2.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        xl2.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        xl2.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        xl2.XFlush.argtypes = xl2.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        xd2 = xl2.XOpenDisplay(mm_disp.encode())
+        r2 = xl2.XRootWindow(xd2, xl2.XDefaultScreen(xd2))
+        gc2 = xl2.XCreateGC(xd2, r2, 0, None)
+        # Note: probe window covers root, so paint via a small override-redirect child or clear/fill on root;
+        # use XCreateSimpleWindow on DP-1 then DP-2 so XDamage fires visibly on the root drawable!
+        xl2.XCreateSimpleWindow.restype = ctypes.c_ulong
+        xl2.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_int]*2 + [ctypes.c_uint]*3 + [ctypes.c_ulong]*2
+        xl2.XMapWindow.argtypes = xl2.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        w_dp1 = xl2.XCreateSimpleWindow(xd2, r2, 100, 100, 300, 300, 0, 0, 0x00ff00)
+        xl2.XMapWindow(xd2, w_dp1)
+        xl2.XFlush(xd2)
+        for i in range(15):
+            xl2.XSetForeground(xd2, gc2, 0x00ff00 if i % 2 else 0xffff00)
+            xl2.XFillRectangle(xd2, w_dp1, gc2, 0, 0, 300, 300)
+            xl2.XFlush(xd2)
+            await asyncio.sleep(0.03)
+        unviewed_frames, _ = await pump(mc, 0.8)
+        xl2.XDestroyWindow(xd2, w_dp1)
+        w_dp2 = xl2.XCreateSimpleWindow(xd2, r2, 2020, 100, 300, 300, 0, 0, 0x00ff00)
+        xl2.XMapWindow(xd2, w_dp2)
+        xl2.XSetForeground(xd2, gc2, 0xffff00)
+        xl2.XFillRectangle(xd2, w_dp2, gc2, 0, 0, 300, 300)
+        xl2.XFlush(xd2)
+        viewed_frames, _ = await pump(mc, 0.8)
+        xl2.XDestroyWindow(xd2, w_dp2)
+        xl2.XFlush(xd2)
+        xl2.XCloseDisplay(xd2)
+        if st2 and st2.get("enc") == "nvenc":
+            ok("multi-monitor: unviewed monitor activity emits 0 frames",
+               unviewed_frames == 0 and viewed_frames >= 1,
+               "unviewed=%d, viewed=%d" % (unviewed_frames, viewed_frames))
+        else:
+            ok("multi-monitor: viewed monitor emits frames (x264 polls continuously)",
+               viewed_frames >= 1, "unviewed=%d, viewed=%d" % (unviewed_frames, viewed_frames))
+
+        # (f) Unknown monitor returns error notice; switching to "all" restores full 3840×1080
+        mc.send({"t": "monitor", "name": "NOPE-9"})
+        _, bad_mon = await pump(mc, 1.5, "notice")
+        mc.send({"t": "monitor", "name": "all"})
+        st3, aus3 = await collect_stream(mc, wait_id_gt=st2["id"])
+        img3 = decode_frames(aus3, os.path.join(tmp, "mm-all.png"))
+        px_l, px_r = img3.getpixel((400, 540)), img3.getpixel((3000, 540))
+        mc.w.close()
+        ok("multi-monitor: switch to 'all' restores full screen; invalid name rejected",
+           bad_mon and bad_mon.get("level") == "error" and
+           st3 and st3["id"] > st2["id"] and (st3["w"], st3["h"]) == (3840, 1080) and
+           px_l[0] > 200 and px_r[2] > 200,
+           "bad=%s stream=%s L=%s R=%s" % (bad_mon and bad_mon.get("level"), st3, px_l, px_r))
+
+        # (g) X264Capture crop + BT.709/sRGB VUI on the same 3840×1080 dual-monitor Xvfb
+        x264_frames, x264_started = [], asyncio.Event()
+        x264_wh = []
+        xc = darpan_capture.X264Capture(
+            mm_disp, 30, 4000, 4,
+            on_start=lambda w, h, e: (x264_wh.append((w, h)), x264_started.set()),
+            on_frame=lambda fl, ts, cu, eu, data: x264_frames.append(data),
+            on_exit=lambda r: None, crop=(1920, 0, 1920, 1080))
+        await xc.start()
+        try:
+            await asyncio.wait_for(x264_started.wait(), 5)
+            await asyncio.sleep(0.3)
+        finally:
+            await xc.stop()
+        x264_img = decode_frames(x264_frames[:2], os.path.join(tmp, "mm-x264.png")) if x264_frames else None
+        x264_px = x264_img.getpixel((960, 540)) if x264_img else (0, 0, 0)
+        # Verify decoded caps carry BT.709/sRGB VUI (colorimetry=2:3:7:1)
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+        Gst.init(None)
+        vp = Gst.parse_launch("appsrc name=src caps=video/x-h264,stream-format=byte-stream,alignment=au "
+                              "! avdec_h264 ! appsink name=sink sync=false")
+        vp.set_state(Gst.State.PLAYING)
+        vp.get_by_name("src").emit("push-buffer", Gst.Buffer.new_wrapped(x264_frames[0]))
+        vp.get_by_name("src").emit("end-of-stream")
+        vsmp = vp.get_by_name("sink").emit("try-pull-sample", 5 * Gst.SECOND)
+        vcol = vsmp.get_caps().get_structure(0).get_value("colorimetry") if vsmp else None
+        vp.set_state(Gst.State.NULL)
+        ok("x264 crop captures DP-2 (1920×1080) with BT.709/sRGB VUI",
+           x264_wh == [(1920, 1080)] and x264_px[2] > 200 and x264_px[0] < 50 and vcol == "2:3:7:1",
+           "wh=%s px=%s colorimetry=%s" % (x264_wh, x264_px, vcol))
+    finally:
+        for p in reversed(mm_procs):
+            p.terminate()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    # >4096 px dual-QHD Xvfb (4480×1440) cropped to 2560×1440+1920+0 on both Vulkan and CUDA NVENC
+    if msgs.get("ok", {}).get("enc") != "nvenc":
+        print("  SKIP %-34s %s" % ("NVENC --crop on >4096 px screen", "no NVENC on this host"), flush=True)
+        return all(r for _, r in results), results
+    wide_n = next(n for n in range(300, 390) if not os.path.exists("/tmp/.X11-unix/X%d" % n)
+                  and not os.path.exists("/tmp/.X%d-lock" % n))
+    wide_disp = ":%d" % wide_n
+    wide_xvfb = subprocess.Popen(["Xvfb", wide_disp, "-screen", "0", "4480x1440x24", "-nolisten", "tcp", "-noreset"],
+                                 stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(50):
+            if os.path.exists("/tmp/.X11-unix/X%d" % wide_n):
+                break
+            await asyncio.sleep(0.05)
+        xl3 = ctypes.CDLL("libX11.so.6")
+        xl3.XOpenDisplay.restype = ctypes.c_void_p; xl3.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        xl3.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        xl3.XRootWindow.restype = ctypes.c_ulong; xl3.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        xl3.XCreateGC.restype = ctypes.c_void_p; xl3.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        xl3.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        xl3.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        xl3.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]; xl3.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        xd3 = xl3.XOpenDisplay(wide_disp.encode())
+        r3 = xl3.XRootWindow(xd3, xl3.XDefaultScreen(xd3))
+        gc3 = xl3.XCreateGC(xd3, r3, 0, None)
+        xl3.XSetForeground(xd3, gc3, 0x20c020); xl3.XFillRectangle(xd3, r3, gc3, 0, 0, 1920, 1440)
+        xl3.XSetForeground(xd3, gc3, 0x9030d0); xl3.XFillRectangle(xd3, r3, gc3, 1920, 0, 2560, 1440)
+        xl3.XSync(xd3, 0)
+        xl3.XCloseDisplay(xd3)
+        cap_bin = os.path.join(args.root, "native", "darpan-capture")
+        wide_ok = []
+        for api_name, extra_env in (("vulkan", {}), ("cuda", {"DARPAN_NVENC_CUDA": "1"})):
+            cp = subprocess.Popen([cap_bin, "--display", wide_disp, "--fps", "30", "--bitrate", "8000",
+                                   "--credits", "2", "--crop", "2560x1440+1920+0"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  env=dict(os.environ, **extra_env))
+            try:
+                aus_w, got_api = [], None
+                for _ in range(4):
+                    hdr = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, cp.stdout.read, 24), 10)
+                    if len(hdr) < 24:
+                        break
+                    ln, fl = struct.unpack("<II", hdr[:8])
+                    pay = await asyncio.get_running_loop().run_in_executor(None, cp.stdout.read, ln)
+                    if fl & 0x80000000:
+                        info = json.loads(pay)
+                        if info.get("ev") == "start":
+                            got_api = (info.get("api"), info.get("w"), info.get("h"))
+                    else:
+                        aus_w.append(pay)
+                        break
+                cp.stdin.write(b"q\n"); cp.stdin.flush(); cp.wait(5)
+            finally:
+                if cp.poll() is None:
+                    cp.kill(); cp.wait()
+            wimg = decode_frames(aus_w, os.path.join(tmp, "wide-%s.png" % api_name)) if aus_w else None
+            wpx = wimg.getpixel((1280, 720)) if wimg else (0, 0, 0)
+            wide_ok.append((got_api == (api_name, 2560, 1440) and abs(wpx[0] - 0x90) < 15 and abs(wpx[1] - 0x30) < 15 and abs(wpx[2] - 0xd0) < 15,
+                            got_api, wpx))
+        ok("NVENC --crop succeeds on >4096 px screen (Vulkan + CUDA)",
+           all(w[0] for w in wide_ok), str([(w[1], w[2]) for w in wide_ok]))
+    finally:
+        wide_xvfb.terminate()
+        wide_xvfb.wait(5)
+
     return all(r for _, r in results), results
 
 

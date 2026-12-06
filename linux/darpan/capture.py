@@ -87,9 +87,10 @@ def driver_restart_needed():
 
 
 class _Source:
-    def __init__(self, display, fps, kbps, credits, on_start, on_frame, on_exit, size=None):
+    def __init__(self, display, fps, kbps, credits, on_start, on_frame, on_exit, size=None, crop=None):
         self.display, self.fps_, self.kbps, self.credits = display, fps, kbps, credits
         self.size = size                 # (w, h) to scale the screen to, or None (as it is)
+        self.crop = crop                 # (x, y, w, h) monitor sub-rectangle, or None (whole screen)
         self.on_start, self.on_frame, self.on_exit = on_start, on_frame, on_exit
         self.stopped = False
         self.api = None                  # how it encodes: "vulkan", "cuda" or "software"
@@ -114,6 +115,9 @@ class NvencCapture(_Source):
             args += ["--chroma", "444"]
         if self.size:
             args += ["--size", "%dx%d" % self.size]
+        if self.crop:
+            cx, cy, cw, ch = self.crop
+            args += ["--crop", "%dx%d+%d+%d" % (cw, ch, cx, cy)]
         self.proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None,
             limit=1 << 20, env=dict(os.environ, DARPAN_NVENC_CUDA="1") if self.cuda else None)
@@ -222,16 +226,22 @@ class X264Capture(_Source):
         self.Gst = Gst
         self.loop = asyncio.get_running_loop()
         disp = ('display-name="%s" ' % self.display) if self.display else ""
+        crop = ""
+        if self.crop:
+            cx, cy, cw, ch = self.crop
+            cw, ch = cw & ~1, ch & ~1
+            crop = "startx=%d starty=%d endx=%d endy=%d " % (cx, cy, cx + cw - 1, cy + ch - 1)
         scale = ("! videoscale method=bilinear n-threads=4 ! video/x-raw,width=%d,height=%d " % self.size) if self.size else ""
+        # colorimetry=2:3:7:1 = limited range (16..235), BT.709 matrix, sRGB transfer (VUI 13), BT.709 primaries
         desc = (
-            "ximagesrc %s use-damage=false show-pointer=false ! video/x-raw,framerate=%d/1 "
+            "ximagesrc %s%suse-damage=false show-pointer=false ! video/x-raw,framerate=%d/1 "
             "! queue max-size-buffers=1 leaky=downstream ! videoconvert n-threads=4 name=conv "
-            "! video/x-raw,format=I420 " + scale +
+            "! video/x-raw,format=I420,colorimetry=2:3:7:1 " + scale +
             "! x264enc name=enc tune=zerolatency speed-preset=superfast bitrate=%d vbv-buf-capacity=300 "
             "key-int-max=0 bframes=0 threads=4 "
             "! video/x-h264,stream-format=byte-stream,alignment=au,profile=high "
             "! appsink name=sink emit-signals=true sync=false max-buffers=8 drop=false"
-        ) % (disp, self.fps_, self.kbps)
+        ) % (disp, crop, self.fps_, self.kbps)
         self.pipe = Gst.parse_launch(desc)
         enc = self.pipe.get_by_name("enc")
         enc.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self._gate)
