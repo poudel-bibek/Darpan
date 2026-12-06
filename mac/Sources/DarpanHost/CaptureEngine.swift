@@ -62,12 +62,12 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
     }
 
     public func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, captureAudio: Bool) async throws {
-        stateLock.lock()
-        generation &+= 1
-        let myGen = generation
-        let oldStream = stream
-        stream = nil
-        stateLock.unlock()
+        let (myGen, oldStream): (UInt64, SCStream?) = stateLock.withLock {
+            generation &+= 1
+            let old = stream
+            stream = nil
+            return (generation, old)
+        }
 
         if let oldStream {
             try? await oldStream.stopCapture()
@@ -108,39 +108,39 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
             try created.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
 
-        stateLock.lock()
-        guard generation == myGen else {
-            stateLock.unlock()
-            return
+        let stillCurrent: Bool = stateLock.withLock {
+            guard generation == myGen else { return false }
+            stream = created
+            return true
         }
-        stream = created
-        stateLock.unlock()
+        guard stillCurrent else { return }
 
         do {
             try await created.startCapture()
         } catch {
-            stateLock.lock()
-            if stream === created { stream = nil }
-            stateLock.unlock()
+            stateLock.withLock {
+                if stream === created { stream = nil }
+            }
             throw error
         }
 
         // If `stop()` or a newer `start()` arrived while `startCapture()` was awaiting, tear down now.
         if !isCurrent(myGen) {
-            stateLock.lock()
-            if stream === created { stream = nil }
-            stateLock.unlock()
+            stateLock.withLock {
+                if stream === created { stream = nil }
+            }
             try? await created.stopCapture()
             await drainQueues()
         }
     }
 
     public func stop() async {
-        stateLock.lock()
-        generation &+= 1
-        let current = stream
-        stream = nil
-        stateLock.unlock()
+        let current: SCStream? = stateLock.withLock {
+            generation &+= 1
+            let cur = stream
+            stream = nil
+            return cur
+        }
 
         guard let current else { return }
         try? await current.stopCapture()
@@ -179,7 +179,7 @@ public final class CaptureEngine: NSObject, CaptureSource, SCStreamOutput, SCStr
             onVideoFrame?(pixelBuffer, pts, captureUs)
         case .audio:
             onAudioSample?(sampleBuffer, captureUs)
-        @unknown default:
+        default:
             break
         }
     }

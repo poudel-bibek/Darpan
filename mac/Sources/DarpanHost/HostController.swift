@@ -14,7 +14,7 @@ import Foundation
 /// - While sharing is OFF: no listener, no serve, no capture, no encoder, no timers.
 /// - While sharing is ON with 0 viewers: only the loopback TCP listener + Tailscale `:443` serve
 ///   sleep waiting for connections; 0 SCStreams, 0 encoders, 0 audio/cursor/clipboard timers.
-public final class HostController: ObservableObject {
+public final class HostController: ObservableObject, @unchecked Sendable {
     public static let shared = HostController()
 
     public static let maxSessions = 2
@@ -455,7 +455,10 @@ public final class HostController: ObservableObject {
             beginSleepAssertion()
         }
 
-        let d = currentDisplaySnapshot(for: session.selectedMonitor)
+        // Align joining viewers with the currently shared display when another viewer is active
+        // (or capture is still running on a non-primary monitor) instead of snapping back to primary.
+        let preferredMonitor = session.selectedMonitor ?? ((activeSessions.count > 1 || captureActive) ? captureDisplay.name : nil)
+        let d = currentDisplaySnapshot(for: preferredMonitor)
         session.selectedMonitor = d.name
         let encGPU = synthetic ? "Synthetic" : "Apple"
 
@@ -512,19 +515,29 @@ public final class HostController: ObservableObject {
         publishSessions()
 
         let d = currentDisplaySnapshot(for: session.selectedMonitor)
-        let needRestart = !captureActive || encoder == nil ||
-            captureDisplay.id != d.id || captureWidth != d.pixelWidth || captureHeight != d.pixelHeight
+        let newFps = effectiveFps()
+        let displayChanged = captureDisplay.id != d.id || captureWidth != d.pixelWidth || captureHeight != d.pixelHeight
+        let needRestart = !captureActive || encoder == nil || displayChanged || captureFps != newFps
         if needRestart {
             captureDisplay = d
             captureWidth = d.pixelWidth
             captureHeight = d.pixelHeight
-            captureFps = effectiveFps()
+            captureFps = newFps
             updateCursorScale()
+            if displayChanged {
+                for s in activeSessions {
+                    s.selectedMonitor = d.name
+                    if s !== session {
+                        s.sendJSON(["t": "screen", "w": d.pixelWidth, "h": d.pixelHeight])
+                        sendModes(to: s)
+                    }
+                }
+            }
             startMediaPipelineOnQueue()
         } else {
             let api = (encoder?.isHardwareAccelerated ?? false) ? "videotoolbox" : "software"
             session.announceStream(width: captureWidth, height: captureHeight, fps: captureFps, api: api)
-            encoder?.update(fps: effectiveFps(), kbps: effectiveKbps())
+            encoder?.update(fps: newFps, kbps: effectiveKbps())
             encoder?.requestKeyFrame()
         }
     }
@@ -765,9 +778,23 @@ public final class HostController: ObservableObject {
                     self?.queue.async {
                         guard let self, self.pipelineGeneration == gen else { return }
                         let nowMs = Clock.nowMs()
-                        for s in self.activeSessions where s.canAcceptVideoFrame(isKey: isKey) {
-                            s.sendVideoFrame(annexB: annexB, isKey: isKey, captureUs: captureUs,
-                                             encodeMs: encodeMs, nowMs: nowMs)
+                        var needKFFor: HostSession?
+                        for s in self.activeSessions where s.authed && s.watching && !s.closed && s.streamID != 0 {
+                            if s.canAcceptVideoFrame(isKey: isKey) {
+                                s.sendVideoFrame(annexB: annexB, isKey: isKey, captureUs: captureUs,
+                                                 encodeMs: encodeMs, nowMs: nowMs)
+                            } else {
+                                // Dropping an already-encoded frame breaks this viewer's H.264 reference chain:
+                                // withhold subsequent P-frames until a fresh IDR arrives, and request one cleanly.
+                                let alreadyWaiting = s.needsKeyFrame
+                                s.needsKeyFrame = true
+                                if !alreadyWaiting && needKFFor == nil {
+                                    needKFFor = s
+                                }
+                            }
+                        }
+                        if let s = needKFFor {
+                            self.requestKeyFrame(from: s)
                         }
                     }
                 }

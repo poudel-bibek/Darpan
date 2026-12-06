@@ -506,6 +506,9 @@ final class HostSession {
                 rateControl.onAck(nowSec: nowMs / 1000.0, rttSec: sampleMs / 1000.0, sizeBytes: info.bytes)
             }
             inflight = inflight.filter { $0.key > n }
+            if needsKeyFrame && canAcceptVideoFrame(isKey: true) {
+                host?.requestKeyFrame(from: self)
+            }
 
         case "ping":
             ws.sendJSON([

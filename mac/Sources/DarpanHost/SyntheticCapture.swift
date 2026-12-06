@@ -6,7 +6,7 @@ import Foundation
 
 /// Deterministic synthetic video + audio source for headless macOS CI and `SelfTest` (no Screen
 /// Recording TCC required). Emits zero work when stopped.
-public final class SyntheticCapture: CaptureSource {
+public final class SyntheticCapture: CaptureSource, @unchecked Sendable {
     public var onVideoFrame: ((CVPixelBuffer, CMTime, UInt64) -> Void)?
     public var onAudioSample: ((CMSampleBuffer, UInt64) -> Void)?
     public var onAudioPCM: (([Float], [Float], UInt64) -> Void)?
@@ -28,10 +28,10 @@ public final class SyntheticCapture: CaptureSource {
     }
 
     public func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, captureAudio: Bool) async throws {
-        genLock.lock()
-        generation &+= 1
-        let myGen = generation
-        genLock.unlock()
+        let myGen: UInt64 = genLock.withLock {
+            generation &+= 1
+            return generation
+        }
 
         let w = max(64, width & ~1)
         let h = max(64, height & ~1)
@@ -94,9 +94,9 @@ public final class SyntheticCapture: CaptureSource {
     }
 
     public func stop() async {
-        genLock.lock()
-        generation &+= 1
-        genLock.unlock()
+        genLock.withLock {
+            generation &+= 1
+        }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             queue.async { [weak self] in
                 self?.videoTimer?.cancel()

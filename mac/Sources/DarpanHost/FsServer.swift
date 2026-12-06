@@ -351,11 +351,11 @@ public final class FsServer {
     private func handlePut(connection: HostHTTPConn, path: String, mode: String, remaining: inout Int64) throws -> String {
         let dir = (path as NSString).deletingLastPathComponent
         var dirSt = stat()
-        guard Darwin.stat(dir, &dirSt) == 0 else { throw Self.posixError(errno) }
+        guard stat(dir, &dirSt) == 0 else { throw Self.posixError(errno) }
         guard (dirSt.st_mode & S_IFMT) == S_IFDIR else { throw FSErr(status: 409, code: "notdir") }
 
         var dstSt = stat()
-        let exists = (Darwin.stat(path, &dstSt) == 0)
+        let exists = (stat(path, &dstSt) == 0)
         if exists && mode != "rename" {
             if (dstSt.st_mode & S_IFMT) == S_IFDIR { throw FSErr(status: 409, code: "isdir") }
             if mode == "fail" { throw FSErr(status: 409, code: "exists") }
@@ -514,7 +514,7 @@ public final class FsServer {
         var lst = stat()
         let isLink = (Darwin.lstat(fullPath, &lst) == 0) && ((lst.st_mode & S_IFMT) == S_IFLNK)
         var st = stat()
-        if Darwin.stat(fullPath, &st) == 0 {
+        if stat(fullPath, &st) == 0 {
             let ftype = st.st_mode & S_IFMT
             let kind = ftype == S_IFDIR ? "d" : (ftype == S_IFREG ? "f" : "o")
             let size = kind == "f" ? Int64(st.st_size) : 0
@@ -526,7 +526,7 @@ public final class FsServer {
 
     private static func checkRegularFile(_ path: String) throws {
         var st = stat()
-        guard Darwin.stat(path, &st) == 0 else { throw posixError(errno) }
+        guard stat(path, &st) == 0 else { throw posixError(errno) }
         let ftype = st.st_mode & S_IFMT
         if ftype == S_IFDIR { throw FSErr(status: 409, code: "isdir") }
         if ftype != S_IFREG { throw FSErr(status: 409, code: "notfile") }
