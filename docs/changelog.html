@@ -21,6 +21,16 @@
     <h1>Changelog</h1>
     <p class="lede">What's new in Darpan. Desktop apps update themselves.</p>
   </header>
+  <article class="release" id="v2.1.1">
+    <h2>Windows Host onboarding &amp; Tailscale sign-in</h2>
+    <p class="meta"><b>Version 2.1.1</b> · <time datetime="2026-12-06">December 6, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.1.1">Downloads</a></p>
+    <p class="intro">Makes first-time setup on Windows Host effortless and fixes a startup race where the Tailscale sign-in link could fail to appear.</p>
+    <ul>
+      <li><b>Bare-minimal setup &amp; status window for Windows Host:</b> opens automatically on first launch when not yet signed into Tailscale, showing your live address, <em>Sign in with Tailscale</em> button, and password with privacy-protected copy. Closing the window hides it to the system tray (now showing the Darpan icon) at 0&nbsp;% idle CPU; left-clicking the tray icon reopens it anytime.</li>
+      <li><b>Reliable Tailscale sign-in on Windows:</b> <code>darpan-net</code> now triggers <code>StartLoginInteractive</code> automatically whenever <code>NeedsLogin</code> has an empty auth URL and exposes <code>POST /login</code>; <code>darpan-host</code> adds resilient retry backoff, 30&nbsp;s startup tolerance for first-run antivirus scans, PID+token-guarded <code>host-ctl.json</code> cleanup, and always-visible Tailscale sign-in/HTTPS/error items in the tray menu.</li>
+      <li><b>End-to-end Windows CI coverage:</b> added a live <code>darpan-host.exe</code> + <code>darpan-net.exe</code> Tailscale sign-in and graceful shutdown E2E test on both Windows x64 and ARM64 runners.</li>
+    </ul>
+  </article>
   <article class="release" id="v2.1.0">
     <h2>Darpan 2.1: Full App &amp; Host Only on macOS, Windows, and Linux</h2>
     <p class="meta"><b>Version 2.1.0</b> · <time datetime="2026-12-06">December 6, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.1.0">Downloads</a></p>

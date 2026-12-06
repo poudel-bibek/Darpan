@@ -1,6 +1,6 @@
 [package]
 name = "darpan-host"
-version = "2.1.0"
+version = "2.1.1"
 edition.workspace = true
 license.workspace = true
 description = "Native Rust Windows host for Darpan (DXGI/GDI capture, Media Foundation H.264, WASAPI+Opus, SendInput, POSIX /fs/, embedded web client)"
