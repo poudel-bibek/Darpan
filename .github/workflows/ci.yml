@@ -70,7 +70,21 @@ jobs:
         run: make -C linux/native
 
       - name: Browser client CDP end-to-end tests (real host on private Xvfb)
-        run: node linux/tools/webclient_test.mjs
+        run: |
+          log="$(mktemp)"
+          set +e
+          node linux/tools/webclient_test.mjs 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          # Headless Chrome child helpers can still be flushing its temp profile for a few
+          # hundred ms after browser SIGKILL, causing cleanup() rmSync ENOTEMPTY even after
+          # all assertions succeeded. Fail normally if RESULT: ALL PASS was not printed.
+          if [ "$rc" -ne 0 ] && grep -q '^RESULT: ALL PASS$' "$log" && grep -q 'ENOTEMPTY:.*darpan-chrome-' "$log"; then
+            echo "::notice::webclient_test.mjs passed all assertions; ignoring post-test Chrome profile cleanup ENOTEMPTY race"
+            rc=0
+          fi
+          rm -f "$log"
+          exit "$rc"
 
       - name: Signed APT index tests
         run: python3 linux/tools/apt_test.py

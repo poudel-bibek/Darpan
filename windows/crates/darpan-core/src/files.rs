@@ -1481,21 +1481,100 @@ mod tests {
 
     #[test]
     fn receive_conflicts_case_insensitive_on_windows_send_stays_case_sensitive() {
+        // Use an in-memory case-sensitive remote (simulating Linux) so the test works
+        // identically on case-insensitive Windows NTFS runners as well as Linux.
+        struct MemRemote {
+            files: BTreeMap<String, Vec<u8>>,
+        }
+        impl RemoteFs for MemRemote {
+            fn list(&mut self, path: &str, _deep: bool) -> Result<Listing, FSError> {
+                let prefix = format!("{}/", path.trim_end_matches('/'));
+                let entries = self
+                    .files
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let name = k.strip_prefix(&prefix)?;
+                        if name.contains('/') {
+                            return None;
+                        }
+                        Some(FileEntry::new(
+                            name,
+                            FileKind::File,
+                            v.len() as u64,
+                            0,
+                            false,
+                        ))
+                    })
+                    .collect();
+                Ok(Listing {
+                    path: path.to_string(),
+                    entries,
+                    more: false,
+                })
+            }
+            fn mkdir(&mut self, path: &str) -> Result<String, FSError> {
+                Ok(path.to_string())
+            }
+            fn upload(
+                &mut self,
+                local_file: &Path,
+                remote_path: &str,
+                exists: &str,
+                on_progress: &mut dyn FnMut(u64),
+            ) -> Result<String, FSError> {
+                if self.files.contains_key(remote_path) && exists == "fail" {
+                    return Err(FSError::Host {
+                        code: "exists".into(),
+                        status: 409,
+                    });
+                }
+                let data = fs::read(local_file).unwrap();
+                on_progress(data.len() as u64);
+                self.files.insert(remote_path.to_string(), data);
+                Ok(remote_path.to_string())
+            }
+            fn download(
+                &mut self,
+                remote_path: &str,
+                local_dest: &Path,
+                _resume_etag: Option<&str>,
+                on_progress: &mut dyn FnMut(u64, u64),
+            ) -> DownloadOutcome {
+                let Some(data) = self.files.get(remote_path) else {
+                    return DownloadOutcome {
+                        result: Err(FSError::Host {
+                            code: "notfound".into(),
+                            status: 404,
+                        }),
+                        etag: None,
+                    };
+                };
+                fs::write(local_dest, data).unwrap();
+                on_progress(data.len() as u64, data.len() as u64);
+                DownloadOutcome {
+                    result: Ok(local_dest.to_path_buf()),
+                    etag: Some("etag-mem".into()),
+                }
+            }
+        }
+
         let tmp = temp_dir("ci");
-        let host_dir = tmp.join("host");
         let local_dir = tmp.join("local");
-        fs::create_dir_all(host_dir.join("srv")).unwrap();
         fs::create_dir_all(&local_dir).unwrap();
 
         // Local directory already has Report.txt and REPORT (1).txt.
         fs::write(local_dir.join("Report.txt"), b"existing").unwrap();
         fs::write(local_dir.join("REPORT (1).txt"), b"existing-1").unwrap();
-        // Remote Linux folder has report.txt plus two case-colliding files dup.txt and DUP.txt.
-        fs::write(host_dir.join("srv/report.txt"), b"new-report").unwrap();
-        fs::write(host_dir.join("srv/dup.txt"), b"lower").unwrap();
-        fs::write(host_dir.join("srv/DUP.txt"), b"upper").unwrap();
 
-        let mut remote = FolderRemote::new(host_dir.clone());
+        // Case-sensitive remote Linux folder has report.txt plus dup.txt and DUP.txt.
+        let mut remote = MemRemote {
+            files: BTreeMap::from([
+                ("/srv/report.txt".to_string(), b"new-report".to_vec()),
+                ("/srv/dup.txt".to_string(), b"lower".to_vec()),
+                ("/srv/DUP.txt".to_string(), b"upper".to_vec()),
+            ]),
+        };
+
         let mut rx = Transfers::new().with_local_case_insensitive(true);
         let mut asked = Vec::new();
         rx.enqueue_receive(
@@ -1538,6 +1617,14 @@ mod tests {
             (Conflict::Skip, false)
         });
         assert!(send_asked.is_empty());
+        assert_eq!(
+            remote.files.get("/srv/Report.txt").map(Vec::as_slice),
+            Some(&b"existing"[..])
+        );
+        assert_eq!(
+            remote.files.get("/srv/report.txt").map(Vec::as_slice),
+            Some(&b"new-report"[..])
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
