@@ -349,11 +349,11 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             .map(str::to_string);
         match pw_opt {
             Some(pw) => {
-                set_text(ui.pw_edit, &pw);
+                set_text(ui.pw_edit, &format!(" {pw}"));
                 let _ = EnableWindow(ui.copy_pw_btn, true);
             }
             None => {
-                set_text(ui.pw_edit, "(Custom password set)");
+                set_text(ui.pw_edit, " (Custom password set)");
                 let _ = EnableWindow(ui.copy_pw_btn, false);
             }
         }
@@ -578,11 +578,13 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         .ok()?;
         apply_font(pw_hdr, font_body);
 
+        // Non-copyable STATIC control so password copies strictly go through the protected
+        // "Copy password" button (which sets Windows Clipboard History / Cloud / remote exclusions).
         let pw_edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("EDIT"),
+            w!("STATIC"),
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(0x0200), // SS_CENTERIMAGE
             pad,
             sc(208),
             sc(216),

@@ -531,7 +531,6 @@ jobs:
           PY
 
       - name: Real darpan-host.exe + darpan-net.exe Tailscale sign-in E2E
-        shell: pwsh
         run: |
           python - "${{ matrix.arch }}" <<'PY'
           import json, os, shutil, subprocess, sys, tempfile, time, urllib.request
