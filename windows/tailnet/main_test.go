@@ -219,6 +219,130 @@ func TestSocks5AuthAndRelay(t *testing.T) {
 	<-done
 }
 
+// nonTCPConn mimics gVisor gonet.TCPConn (not *net.TCPConn) to verify interface{ CloseWrite() error }
+// and half-close drain timeout prevent goroutine/connection leaks when the peer stays quiet.
+type nonTCPConn struct {
+	net.Conn
+	closeWriteCalled chan struct{}
+}
+
+func (n *nonTCPConn) CloseWrite() error {
+	select {
+	case n.closeWriteCalled <- struct{}{}:
+	default:
+	}
+	if cw, ok := n.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+type plainConn struct {
+	net.Conn
+}
+
+func TestSocks5HalfCloseNoLeak(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		withCW    bool
+	}{
+		{"custom_closewriter_quiet_peer", true},
+		{"no_closewriter_quiet_peer", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Peer accepts connection, reads until EOF, then deliberately stays open & silent.
+			peerHold := make(chan struct{})
+			defer close(peerHold)
+			peerLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peerLn.Close()
+			go func() {
+				c, err := peerLn.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				_, _ = io.Copy(io.Discard, c)
+				<-peerHold
+			}()
+
+			cwCalled := make(chan struct{}, 1)
+			var d net.Dialer
+			dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+				raw, err := d.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				if tc.withCW {
+					return &nonTCPConn{Conn: raw, closeWriteCalled: cwCalled}, nil
+				}
+				return &plainConn{Conn: raw}, nil
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			srv, err := newSocksServer("u", "p", dial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv.halfCloseTimeout = 150 * time.Millisecond
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- srv.Serve(ctx) }()
+
+			c, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = c.Write([]byte{0x05, 0x01, 0x02})
+			var resp [2]byte
+			if _, err := io.ReadFull(c, resp[:]); err != nil || resp != [2]byte{0x05, 0x02} {
+				t.Fatalf("method select: %v %v", resp, err)
+			}
+			_, _ = c.Write([]byte{0x01, 1, 'u', 1, 'p'})
+			if _, err := io.ReadFull(c, resp[:]); err != nil || resp != [2]byte{0x01, 0x00} {
+				t.Fatalf("auth: %v %v", resp, err)
+			}
+			tcpAddr := peerLn.Addr().(*net.TCPAddr)
+			connectReq := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0}
+			binary.BigEndian.PutUint16(connectReq[8:10], uint16(tcpAddr.Port))
+			_, _ = c.Write(connectReq)
+			var reply [10]byte
+			if _, err := io.ReadFull(c, reply[:]); err != nil || reply[1] != 0x00 {
+				t.Fatalf("connect: %v %v", reply, err)
+			}
+
+			// Client closes while peer stays open/quiet; handleConn MUST exit without waiting on ctx.
+			_, _ = c.Write([]byte("bye"))
+			_ = c.Close()
+
+			if tc.withCW {
+				select {
+				case <-cwCalled:
+				case <-time.After(2 * time.Second):
+					t.Fatal("expected CloseWrite() on non-*net.TCPConn remote")
+				}
+			}
+
+			// Verify handleConn finishes promptly while srv is still running (before cancel()).
+			wgDone := make(chan struct{})
+			go func() {
+				srv.wg.Wait()
+				close(wgDone)
+			}()
+			select {
+			case <-wgDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handleConn leaked goroutine on quiet peer after client close")
+			}
+
+			cancel()
+			<-serveDone
+		})
+	}
+}
+
 func TestControlAPIAuthEventsAndShutdown(t *testing.T) {
 	initial := StatusSnapshot{
 		BackendState: "NeedsLogin",

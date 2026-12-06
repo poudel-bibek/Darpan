@@ -162,6 +162,9 @@ impl UpdateManifest {
         };
         if parsed_url.scheme() != "https"
             || parsed_url.host_str() != Some("github.com")
+            || parsed_url.port().is_some()
+            || !parsed_url.username().is_empty()
+            || parsed_url.password().is_some()
             || parsed_url.query().is_some()
             || parsed_url.fragment().is_some()
             || !path_lower.starts_with(&expected_prefix)
@@ -411,6 +414,26 @@ mod tests {
                 ),
                 None
             ),
+            Err(UpdateProblem::Url)
+        );
+        assert_eq!(
+            run(
+                &make(
+                    "1.6.0",
+                    "4",
+                    Some("https://github.com:8443/someone/Darpan/releases/download/v1.6.0/Darpan-Setup-x64.exe"),
+                    "10.0.19041"
+                ),
+                None
+            ),
+            Err(UpdateProblem::Url)
+        );
+        let cred_url = format!(
+            "https://user:pw@{}/someone/Darpan/releases/download/v1.6.0/Darpan-Setup-x64.exe",
+            "github.com"
+        );
+        assert_eq!(
+            run(&make("1.6.0", "4", Some(&cred_url), "10.0.19041"), None),
             Err(UpdateProblem::Url)
         );
         // Repo compared case-insensitively.

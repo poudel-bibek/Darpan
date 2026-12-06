@@ -169,6 +169,7 @@ jobs:
       - name: Build darpan-net.exe and verify zero path leaks
         env:
           ARCHS: ${{ matrix.goarch }}
+          PYTHON: python
         run: bash windows/tailnet/build.sh
 
       - name: Run fake_host self-check

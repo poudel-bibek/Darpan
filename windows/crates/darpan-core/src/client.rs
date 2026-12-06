@@ -466,6 +466,8 @@ impl SessionEngine {
 
     /// Reports completion of a [`DecodeJob`], emitting the protocol credit `ack` and updating
     /// latency/decode statistics (or triggering keyframe recovery on error).
+    /// Callbacks for a superseded stream ID are ignored so an aborted old job cannot reset
+    /// the current stream.
     pub fn on_frame_decoded(
         &mut self,
         header: VideoHeader,
@@ -476,6 +478,9 @@ impl SessionEngine {
     ) -> Vec<Action> {
         let mut out = Vec::new();
         self.inflight_frames = self.inflight_frames.saturating_sub(1);
+        if self.stream.as_ref().map(|s| s.id) != Some(header.stream) {
+            return out;
+        }
         if ok {
             self.frames += 1;
             self.frames_total += 1;
@@ -1140,6 +1145,14 @@ mod tests {
             eng.select_monitor("HDMI-1"),
             vec![Action::SendText(r#"{"name":"HDMI-1","t":"monitor"}"#.into())]
         );
+
+        // Announce stream 1; a stale decode error from stream 99 must be ignored completely.
+        eng.on_text(
+            br#"{"t":"stream","id":1,"codec":"h264","w":640,"h":360,"fps":60,"enc":"nvenc","api":"vulkan","chroma":420}"#,
+            1100.0,
+        );
+        let stale_hdr = VideoHeader::new(0, 99, 0, 1000);
+        assert!(eng.on_frame_decoded(stale_hdr, 1105.0, 1110.0, false, true).is_empty());
 
         // 7 decode error bursts spaced 300 ms apart trigger decoder warning notice; kf rate-limited.
         let hdr = VideoHeader::new(0, 1, 0, 1000);

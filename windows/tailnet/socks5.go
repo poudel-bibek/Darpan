@@ -35,13 +35,18 @@ var copyBufPool = sync.Pool{
 
 type dialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
 // socksServer is a minimal authenticated loopback SOCKS5 CONNECT proxy tuned for low-latency
 // streaming (TCP_NODELAY, 256 KiB buffers, pooled 64 KiB io.CopyBuffer).
 type socksServer struct {
-	ln   net.Listener
-	user []byte
-	pass []byte
-	dial dialContextFunc
+	ln               net.Listener
+	user             []byte
+	pass             []byte
+	dial             dialContextFunc
+	halfCloseTimeout time.Duration
 
 	wg sync.WaitGroup
 }
@@ -52,10 +57,11 @@ func newSocksServer(user, pass string, dial dialContextFunc) (*socksServer, erro
 		return nil, err
 	}
 	return &socksServer{
-		ln:   ln,
-		user: []byte(user),
-		pass: []byte(pass),
-		dial: dial,
+		ln:               ln,
+		user:             []byte(user),
+		pass:             []byte(pass),
+		dial:             dial,
+		halfCloseTimeout: 2 * time.Second,
 	}, nil
 }
 
@@ -223,24 +229,38 @@ func (s *socksServer) handleConn(ctx context.Context, client net.Conn) {
 	_ = client.SetDeadline(time.Time{})
 
 	// 4. Bidirectional zero-polling relay using pooled 64 KiB buffers.
-	done := make(chan struct{}, 2)
+	// Use interface{ CloseWrite() error } so gVisor gonet.TCPConn (tsnet.Server.Dial) is
+	// supported, and bound half-close drain so a quiet peer can never leak a goroutine/conn.
+	done := make(chan bool, 2)
 	relay := func(dst, src net.Conn) {
 		bp := copyBufPool.Get().(*[]byte)
 		_, _ = io.CopyBuffer(dst, src, *bp)
 		copyBufPool.Put(bp)
-		if tc, ok := dst.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		closedWrite := false
+		if cw, ok := dst.(closeWriter); ok {
+			closedWrite = cw.CloseWrite() == nil
 		}
-		done <- struct{}{}
+		done <- closedWrite
 	}
 	go relay(remote, client)
 	go relay(client, remote)
 
 	select {
-	case <-done:
-		// One half finished; wait briefly for the reverse half or tear down on shutdown.
+	case cwOK := <-done:
+		if !cwOK {
+			_ = client.Close()
+			_ = remote.Close()
+			<-done
+			return
+		}
+		drain := time.NewTimer(s.halfCloseTimeout)
+		defer drain.Stop()
 		select {
 		case <-done:
+		case <-drain.C:
+			_ = client.Close()
+			_ = remote.Close()
+			<-done
 		case <-ctx.Done():
 			_ = client.Close()
 			_ = remote.Close()

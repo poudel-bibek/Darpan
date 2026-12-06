@@ -255,12 +255,21 @@ func run(ctx context.Context, backend tailnetBackend, stdout io.Writer, stdin io
 		_ = ctl.Serve()
 	}()
 
-	// Exit cleanly when parent closes stdin (or crashes).
+	// Exit cleanly when parent closes stdin (or crashes). Guard against invalid stdin
+	// handles when a -H=windowsgui binary is launched standalone without a redirected pipe.
 	if stdin != nil {
-		go func() {
-			_, _ = io.Copy(io.Discard, stdin)
-			cancel()
-		}()
+		watchStdin := true
+		if f, ok := stdin.(*os.File); ok {
+			if _, statErr := f.Stat(); statErr != nil {
+				watchStdin = false
+			}
+		}
+		if watchStdin {
+			go func() {
+				_, _ = io.Copy(io.Discard, stdin)
+				cancel()
+			}()
+		}
 	}
 
 	// Emit the single startup JSON line on stdout.

@@ -152,9 +152,12 @@ impl FileNames {
         name.to_string()
     }
 
-    /// Strict traversal guard for names received from a remote host:
-    /// * Rejects empty, leading `/`, NUL bytes, backslashes, Windows drive prefixes (`C:`),
-    ///   empty path segments (`a//b`, trailing `/`), `.`, and `..`.
+    /// Strict traversal & Windows filesystem safety guard for names received from a remote host:
+    /// * Rejects empty, leading `/`, NUL/control chars (`< 0x20`), backslashes, Win32-illegal
+    ///   chars (`:`, `<`, `>`, `"`, `|`, `?`, `*` — covering drive prefixes and NTFS Alternate
+    ///   Data Streams), trailing `.` or `' '`, empty segments (`a//b`, trailing `/`), `.`, `..`,
+    ///   and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+    ///   `LPT1`–`LPT9`, bare or before `.`, case-insensitive).
     /// * Rejects `/` unless `nested == true`.
     pub fn is_safe_relative(name: &str, nested: bool) -> bool {
         if name.is_empty()
@@ -168,17 +171,56 @@ impl FileNames {
         if !nested && parts.len() != 1 {
             return false;
         }
-        parts.iter().all(|&seg| {
-            !seg.is_empty()
-                && seg != "."
-                && seg != ".."
-                && !Self::has_windows_drive_prefix(seg)
-        })
+        parts.iter().all(|&seg| Self::is_safe_segment(seg))
     }
 
-    fn has_windows_drive_prefix(seg: &str) -> bool {
-        let b = seg.as_bytes();
-        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    fn is_safe_segment(seg: &str) -> bool {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return false;
+        }
+        if seg
+            .bytes()
+            .any(|b| b < 0x20 || matches!(b, b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+        {
+            return false;
+        }
+        let stem = seg.split('.').next().unwrap_or("");
+        if Self::is_windows_reserved_device(stem) {
+            return false;
+        }
+        true
+    }
+
+    fn is_windows_reserved_device(stem: &str) -> bool {
+        let upper = stem.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
     }
 
     /// Joins a remote POSIX folder and relative name with `/`.
@@ -1203,6 +1245,24 @@ mod tests {
             r"a\b",
             "C:evil.txt",
             "sub/D:evil.txt",
+            "foo.txt:stream",
+            "sub/bar:$DATA",
+            "CON",
+            "con",
+            "NUL.txt",
+            "sub/Com1.log",
+            "LPT9",
+            "prn.a.b",
+            "aux",
+            "trailing.",
+            "trailing ",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "ctrl\x07bell",
             "a\0b",
         ] {
             assert!(
@@ -1211,6 +1271,8 @@ mod tests {
             );
         }
         assert!(FileNames::is_safe_relative("a/b c/..d.txt", true));
+        assert!(FileNames::is_safe_relative("console.txt", false));
+        assert!(FileNames::is_safe_relative("com10.txt", false));
         assert!(!FileNames::is_safe_relative("a/b", false));
         assert!(FileNames::is_safe_relative("..hidden", false));
 

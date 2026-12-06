@@ -20,7 +20,14 @@ mkdir -p "$OUT"
 export CGO_ENABLED=0
 export GOTOOLCHAIN=local
 
-PY="${PYTHON:-$(command -v python3 || command -v python || true)}"
+PY=""
+for cand in "${PYTHON:-}" python3 python; do
+    [ -n "$cand" ] || continue
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys' >/dev/null 2>&1; then
+        PY="$cand"
+        break
+    fi
+done
 [ -n "$PY" ] || { echo "Python 3 is needed for path-leak verification" >&2; exit 1; }
 
 ARCHS="${ARCHS:-amd64 arm64}"
