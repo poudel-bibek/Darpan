@@ -98,17 +98,32 @@ $RemapFlags = @(
 if ($env:USERPROFILE) {
     $RemapFlags += "--remap-path-prefix=$($env:USERPROFILE)="
 }
-$OldRustFlags = $env:RUSTFLAGS
+$OldEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $OldRepo = $env:DARPAN_REPO
+$Sep = [string][char]0x1f
+$ExistingFlags = @()
+if ($OldEncodedRustFlags) {
+    $ExistingFlags = $OldEncodedRustFlags -split [regex]::Escape($Sep)
+} elseif ($env:RUSTFLAGS) {
+    $ExistingFlags = ($env:RUSTFLAGS -split '\s+') | Where-Object { $_ }
+}
 Push-Location $WinDir
 try {
-    $env:RUSTFLAGS = (($OldRustFlags, ($RemapFlags -join ' ')) | Where-Object { $_ }) -join ' '
+    $env:CARGO_ENCODED_RUSTFLAGS = (@($ExistingFlags) + $RemapFlags) -join $Sep
     if ($Repo) { $env:DARPAN_REPO = $Repo }
     & cargo build --release --target $RustTarget -p darpan-win
     if ($LASTEXITCODE -ne 0) { throw "cargo build darpan-win failed" }
 } finally {
-    $env:RUSTFLAGS = $OldRustFlags
-    $env:DARPAN_REPO = $OldRepo
+    if ($null -eq $OldEncodedRustFlags) {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_ENCODED_RUSTFLAGS = $OldEncodedRustFlags
+    }
+    if ($null -eq $OldRepo) {
+        Remove-Item Env:DARPAN_REPO -ErrorAction SilentlyContinue
+    } else {
+        $env:DARPAN_REPO = $OldRepo
+    }
     Pop-Location
 }
 

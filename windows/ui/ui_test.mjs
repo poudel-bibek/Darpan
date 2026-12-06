@@ -5,10 +5,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const UI_DIR = dirname(fileURLToPath(import.meta.url));
+const UI_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -55,7 +55,7 @@ function lines(stream, onLine) {
 const server = createServer((req, res) => {
   const clean = (req.url || '/').split('?')[0].replace(/^\/+/, '') || 'connect.html';
   const file = resolve(UI_DIR, clean);
-  if (!file.startsWith(UI_DIR + '/')) {
+  if (!file.startsWith(UI_DIR + sep)) {
     res.writeHead(403);
     res.end();
     return;
@@ -278,11 +278,24 @@ try {
     msgs[0]?.t === 'connect' && msgs[0]?.origin === 'https://workstation.example.ts.net' && msgs[0]?.useSaved === true,
     JSON.stringify(msgs[0]));
 
-  // Unsaved computer opens inline password drawer & submits
+  // Unsaved computer opens inline password drawer, preserves draft/focus across SSE state pushes, & submits
   await clearSent();
   await ev(`document.querySelector('#computersList .comp-item:nth-child(2) .comp-main').click()`);
   const pwFocused = await ev(`document.activeElement?.dataset?.pwOrigin === 'https://lab.example.ts.net'`);
   ok('unsaved computer opens & focuses password drawer', pwFocused);
+  await ev(`(() => {
+    const inp = document.querySelector('[data-pw-origin="https://lab.example.ts.net"]');
+    inp.value = 'test-pass-';
+    inp.setSelectionRange(10, 10);
+  })()`);
+  await receive(runningState);
+  const pwPreserved = await ev(`(() => {
+    const inp = document.querySelector('[data-pw-origin="https://lab.example.ts.net"]');
+    return { val: inp?.value, focused: document.activeElement === inp, sel: inp?.selectionStart };
+  })()`);
+  ok('SSE state push preserves password draft & focus',
+    pwPreserved.val === 'test-pass-' && pwPreserved.focused && pwPreserved.sel === 10,
+    JSON.stringify(pwPreserved));
   await ev(`(() => {
     const inp = document.querySelector('[data-pw-origin="https://lab.example.ts.net"]');
     inp.value = 'test-pass-123';
@@ -293,15 +306,27 @@ try {
     msgs[0]?.t === 'connect' && msgs[0]?.origin === 'https://lab.example.ts.net' && msgs[0]?.password === 'test-pass-123' && msgs[0]?.useSaved === false && msgs[0]?.remember === true,
     JSON.stringify(msgs[0]));
 
-  // Inline rename & emoji editor
+  // Inline rename & emoji editor focuses name input, survives state pushes, & sends rename IPC
   await clearSent();
   await ev(`document.querySelector('#computersList .comp-item:nth-child(1) [data-action="rename"]').click()`);
+  const renameFocused = await ev(`document.activeElement?.dataset?.renameName === 'https://workstation.example.ts.net'`);
+  ok('rename button focuses rename name input', renameFocused);
   await ev(`(() => {
     document.querySelector('[data-emoji="🚀"]').click();
     const inp = document.querySelector('[data-rename-name="https://workstation.example.ts.net"]');
     inp.value = 'Main Rig';
-    inp.closest('form').requestSubmit();
+    inp.focus();
   })()`);
+  await receive(runningState);
+  const renamePreserved = await ev(`(() => {
+    const n = document.querySelector('[data-rename-name="https://workstation.example.ts.net"]');
+    const e = document.querySelector('[data-rename-emoji="https://workstation.example.ts.net"]');
+    return { name: n?.value, emoji: e?.value, focused: document.activeElement === n };
+  })()`);
+  ok('SSE state push preserves rename draft & focus',
+    renamePreserved.name === 'Main Rig' && renamePreserved.emoji === '🚀' && renamePreserved.focused,
+    JSON.stringify(renamePreserved));
+  await ev(`document.querySelector('[data-rename-name="https://workstation.example.ts.net"]').closest('form').requestSubmit()`);
   msgs = await sent();
   ok('inline rename sends rename IPC',
     msgs[0]?.t === 'rename' && msgs[0]?.origin === 'https://workstation.example.ts.net' && msgs[0]?.name === 'Main Rig' && msgs[0]?.emoji === '🚀',
@@ -333,8 +358,13 @@ try {
   const tickedText = await ev(`document.getElementById('errorText').textContent`);
   ok('lockout countdown ticks down', /2 s/.test(tickedText), tickedText);
 
-  // Clear error and check manual entry + gear menu
+  // Clear error cleanly with empty message, and verify omitted tailnet fields reset stale account
   await receive({ t: 'connect_error', origin: '', message: '', retryAfter: 0 });
+  ok('empty connect_error clears error bar', await ev(`document.getElementById('errorBar').hidden`));
+  await receive({ ...runningState, tailnet: { state: 'needs_login' } });
+  ok('omitted tailnet fields clear stale account on logout',
+    await ev(`document.getElementById('menuAccountGroup').hidden && document.getElementById('accountLabel').hidden`));
+  await receive(runningState);
   await clearSent();
   await ev(`document.getElementById('btnToggleManual').click()`);
   await ev(`
@@ -403,9 +433,9 @@ try {
       { name: '.env', kind: 'f', size: 128, modified: '2026-10-03T10:00:00Z' },
     ],
     remoteEntries: [
-      { name: 'build', kind: 'd', size: 0, modified: '2026-10-04T15:00:00Z' },
-      { name: 'README.md', kind: 'f', size: 4096, modified: '2026-10-03T11:00:00Z' },
-      { name: 'video.mp4', kind: 'f', size: 52_428_800, modified: '2026-10-05T14:00:00Z' },
+      { name: 'build', kind: 'Directory', size: 0, modified: '2026-10-04T15:00:00Z' },
+      { name: 'README.md', kind: 'File', size: 4096, modified: '2026-10-03T11:00:00Z' },
+      { name: 'video.mp4', kind: 'File', size: 52_428_800, modified: '2026-10-05T14:00:00Z' },
     ],
     transfers: [
       { id: 1, name: 'archive.zip', dir: 'upload', done: 7_864_320, total: 15_728_640, state: 'running', error: '' },

@@ -183,15 +183,54 @@
     return svg;
   }
 
-  function renderComputers() {
-    const account = $('accountLabel');
-    if (state.tailnet?.account) {
-      account.textContent = state.tailnet.account;
-      account.hidden = false;
-    } else {
-      account.hidden = true;
+  function snapshotDrawerDraft() {
+    const draft = {
+      pwOrigin: state.passwordOrigin,
+      pwValue: null,
+      renameOrigin: state.renameOrigin,
+      renameName: null,
+      renameEmoji: null,
+      focus: null,
+      selStart: null,
+      selEnd: null,
+    };
+    const active = document.activeElement;
+    if (active && active.dataset) {
+      if (active.dataset.pwOrigin) draft.focus = { kind: 'pw', origin: active.dataset.pwOrigin };
+      else if (active.dataset.renameName) draft.focus = { kind: 'renameName', origin: active.dataset.renameName };
+      else if (active.dataset.renameEmoji) draft.focus = { kind: 'renameEmoji', origin: active.dataset.renameEmoji };
+      if (draft.focus && typeof active.selectionStart === 'number') {
+        draft.selStart = active.selectionStart;
+        draft.selEnd = active.selectionEnd;
+      }
     }
+    if (state.passwordOrigin) {
+      const inp = document.querySelector(`[data-pw-origin="${CSS.escape(state.passwordOrigin)}"]`);
+      if (inp) draft.pwValue = inp.value;
+    }
+    if (state.renameOrigin) {
+      const nameInp = document.querySelector(`[data-rename-name="${CSS.escape(state.renameOrigin)}"]`);
+      const emojiInp = document.querySelector(`[data-rename-emoji="${CSS.escape(state.renameOrigin)}"]`);
+      if (nameInp) draft.renameName = nameInp.value;
+      if (emojiInp) draft.renameEmoji = emojiInp.value;
+    }
+    return draft;
+  }
 
+  function restoreDrawerFocus(draft) {
+    if (!draft || !draft.focus) return;
+    const { kind, origin } = draft.focus;
+    const attr = kind === 'pw' ? 'data-pw-origin' : kind === 'renameName' ? 'data-rename-name' : 'data-rename-emoji';
+    const el = document.querySelector(`[${attr}="${CSS.escape(origin)}"]`);
+    if (!el) return;
+    el.focus();
+    if (draft.selStart != null && typeof el.setSelectionRange === 'function') {
+      try { el.setSelectionRange(draft.selStart, draft.selEnd ?? draft.selStart); } catch {}
+    }
+  }
+
+  function renderComputers() {
+    const draft = snapshotDrawerDraft();
     const empty = $('computersEmpty');
     const list = $('computersList');
     list.textContent = '';
@@ -276,7 +315,7 @@
         state.renameOrigin = state.renameOrigin === c.origin ? null : c.origin;
         renderComputers();
         if (state.renameOrigin) {
-          const inp = item.parentElement?.querySelector(`[data-rename-name="${CSS.escape(c.origin)}"]`);
+          const inp = document.querySelector(`[data-rename-name="${CSS.escape(c.origin)}"]`);
           if (inp) inp.focus();
         }
       });
@@ -305,13 +344,18 @@
       item.appendChild(row);
 
       if (state.passwordOrigin === c.origin) {
-        item.appendChild(buildPasswordDrawer(c));
+        item.appendChild(buildPasswordDrawer(c, draft.pwOrigin === c.origin ? draft.pwValue : null));
       } else if (state.renameOrigin === c.origin) {
-        item.appendChild(buildRenameDrawer(c));
+        const renameDraft = draft.renameOrigin === c.origin
+          ? { name: draft.renameName, emoji: draft.renameEmoji }
+          : null;
+        item.appendChild(buildRenameDrawer(c, renameDraft));
       }
 
       list.appendChild(item);
     }
+
+    restoreDrawerFocus(draft);
   }
 
   function handleComputerClick(c) {
@@ -338,7 +382,7 @@
     }
   }
 
-  function buildPasswordDrawer(c) {
+  function buildPasswordDrawer(c, draftPw = null) {
     const form = document.createElement('form');
     form.className = 'drawer';
     form.noValidate = true;
@@ -349,6 +393,7 @@
     input.placeholder = 'Password';
     input.autocomplete = 'current-password';
     input.dataset.pwOrigin = c.origin;
+    if (draftPw !== null) input.value = draftPw;
     form.appendChild(input);
 
     const hint = document.createElement('p');
@@ -400,12 +445,12 @@
     return form;
   }
 
-  function buildRenameDrawer(c) {
+  function buildRenameDrawer(c, draft = null) {
     const form = document.createElement('form');
     form.className = 'drawer';
     form.noValidate = true;
 
-    let chosenEmoji = c.emoji || '';
+    let chosenEmoji = draft && draft.emoji !== null ? draft.emoji : (c.emoji || '');
 
     const inputs = document.createElement('div');
     inputs.className = 'rename-inputs';
@@ -422,7 +467,7 @@
     nameInput.type = 'text';
     nameInput.className = 'input';
     nameInput.placeholder = hostDisplayName(c.origin);
-    nameInput.value = c.name || '';
+    nameInput.value = draft && draft.name !== null ? draft.name : (c.name || '');
     nameInput.maxLength = 40;
     nameInput.setAttribute('aria-label', 'Display name');
     nameInput.dataset.renameName = c.origin;
@@ -533,6 +578,7 @@
       $('menuAccountLabel').textContent = `Signed in as ${state.tailnet.account}`;
       acctGroup.hidden = false;
     } else {
+      $('menuAccountLabel').textContent = '';
       acctGroup.hidden = true;
     }
 
@@ -543,6 +589,14 @@
   function render() {
     DarpanBridge.applyTheme(state.theme);
     $('versionLabel').textContent = state.version ? `v${state.version}` : '';
+    const account = $('accountLabel');
+    if (state.tailnet?.account) {
+      account.textContent = state.tailnet.account;
+      account.hidden = false;
+    } else {
+      account.textContent = '';
+      account.hidden = true;
+    }
 
     const isTailnet = state.network === 'tailnet';
     const running = tailnetStatusKind() === 'running';
@@ -700,7 +754,9 @@
       if (typeof msg.version === 'string') state.version = msg.version;
       if (typeof msg.theme === 'string') state.theme = msg.theme;
       if (msg.network === 'tailnet' || msg.network === 'system') state.network = msg.network;
-      if (msg.tailnet && typeof msg.tailnet === 'object') state.tailnet = { ...state.tailnet, ...msg.tailnet };
+      if (msg.tailnet && typeof msg.tailnet === 'object') {
+        state.tailnet = { state: 'starting', authUrl: '', account: '', device: '', error: '', ...msg.tailnet };
+      }
       if (Array.isArray(msg.computers)) {
         state.computers = msg.computers;
         if (state.passwordOrigin) {
@@ -712,11 +768,15 @@
       if ('update' in msg) state.update = msg.update;
       render();
     } else if (msg.t === 'connect_error') {
-      setError({
-        origin: msg.origin || '',
-        message: msg.message || 'Could not connect.',
-        retryAfter: Number(msg.retryAfter) || 0,
-      });
+      if (msg.message === '') {
+        setError(null);
+      } else {
+        setError({
+          origin: msg.origin || '',
+          message: msg.message == null ? 'Could not connect.' : String(msg.message),
+          retryAfter: Number(msg.retryAfter) || 0,
+        });
+      }
     }
   });
 

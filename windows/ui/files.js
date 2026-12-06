@@ -104,7 +104,8 @@
   }
 
   function isDir(e) {
-    return e.kind === 'd' || e.kind === 'dir' || e.kind === 'directory' || e.isDir === true || e.dir === true;
+    const k = String(e.kind || '').toLowerCase();
+    return k === 'd' || k === 'dir' || k === 'directory' || e.isDir === true || e.dir === true;
   }
 
   function modifiedMs(e) {
