@@ -21,7 +21,7 @@ fn main() {
             res.set_icon("../../packaging/Darpan.ico");
             res.set_manifest_file("../../packaging/app.manifest");
             res.set("ProductName", "Darpan");
-            res.set("FileDescription", "Darpan — remote desktop for your Linux computer");
+            res.set("FileDescription", "Darpan — fast, private remote desktop");
             res.set("LegalCopyright", "MIT License");
             if let Err(err) = res.compile() {
                 panic!("failed to compile Windows resources: {err}");

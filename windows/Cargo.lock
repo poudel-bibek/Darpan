@@ -217,6 +217,7 @@ dependencies = [
  "url",
  "windows",
  "windows-core",
+ "winresource",
 ]
 
 [[package]]

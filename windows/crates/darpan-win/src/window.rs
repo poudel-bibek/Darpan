@@ -638,7 +638,15 @@ fn handle_connect_ipc(app: &Rc<RefCell<SharedApp>>, raw_json: &str) {
                 let _ = a
                     .tailnet
                     .ensure_started(a.rt.handle(), a.host_ctl.is_installed());
-                a.tailnet.snapshot().auth_url
+                let cur = a.tailnet.snapshot().auth_url;
+                if !is_safe_https_url(&cur) {
+                    a.tailnet.request_login(a.rt.handle(), |url| {
+                        if is_safe_https_url(&url) {
+                            open_external_url(&url);
+                        }
+                    });
+                }
+                cur
             };
             if is_safe_https_url(&auth_url) {
                 open_external_url(&auth_url);
@@ -796,6 +804,11 @@ fn handle_connect_ipc(app: &Rc<RefCell<SharedApp>>, raw_json: &str) {
 fn open_external_url(url: &str) {
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
+        let com = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED
+                | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE,
+        );
         ShellExecuteW(
             None,
             w!("open"),
@@ -804,6 +817,9 @@ fn open_external_url(url: &str) {
             PCWSTR::null(),
             SW_SHOW,
         );
+        if com.is_ok() {
+            windows::Win32::System::Com::CoUninitialize();
+        }
     }
 }
 

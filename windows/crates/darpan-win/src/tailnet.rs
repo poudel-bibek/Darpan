@@ -8,7 +8,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -113,6 +113,7 @@ pub struct TailnetController {
     tx: watch::Sender<TailnetSnapshot>,
     rx: watch::Receiver<TailnetSnapshot>,
     sse_gen: AtomicU64,
+    login_in_flight: AtomicBool,
     stop_sse: Arc<Notify>,
     on_update: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -125,6 +126,7 @@ impl TailnetController {
             tx,
             rx,
             sse_gen: AtomicU64::new(0),
+            login_in_flight: AtomicBool::new(false),
             stop_sse: Arc::new(Notify::new()),
             on_update: Mutex::new(None),
         })
@@ -316,6 +318,63 @@ impl TailnetController {
         });
 
         Ok(())
+    }
+
+    pub fn request_login(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        on_url: impl FnOnce(String) + Send + 'static,
+    ) {
+        let Some((ctl, token)) = self.control_endpoint() else {
+            return;
+        };
+        if !is_loopback_http_url(&ctl) || token.bytes().any(|b| b < 0x21 || b >= 0x7f) {
+            return;
+        }
+        if self.login_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = Arc::clone(self);
+        let url = format!("{}/login", ctl.trim_end_matches('/'));
+        let mut rx = self.rx.clone();
+        rt.spawn(async move {
+            struct Guard(Arc<TailnetController>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.login_in_flight.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard(this);
+
+            let client = HttpClient::new();
+            let _ = client
+                .post_empty(&url, Some(&token), None, Duration::from_secs(5))
+                .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let snap = rx.borrow().clone();
+                if snap.backend_state == "Running" {
+                    return;
+                }
+                if url::Url::parse(&snap.auth_url)
+                    .ok()
+                    .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some())
+                {
+                    let auth = snap.auth_url;
+                    // Run ShellExecuteW off the Tokio worker pool on a dedicated STA thread.
+                    let _ = std::thread::spawn(move || on_url(auth));
+                    return;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return;
+                }
+                match tokio::time::timeout(rem, rx.changed()).await {
+                    Ok(Ok(())) => {}
+                    _ => return,
+                }
+            }
+        });
     }
 
     pub fn logout(self: &Arc<Self>, rt: &tokio::runtime::Handle) {

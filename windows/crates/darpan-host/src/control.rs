@@ -23,7 +23,23 @@ use tokio::task::JoinHandle;
 use crate::auth::write_private_file;
 use crate::default_tailnet_hostname;
 use crate::session::{HostHub, TailnetSnapshot};
-use crate::random_bytes;
+use crate::{random_bytes, unix_secs};
+
+/// Appends a single timestamped diagnostic line to `<data_dir>/host.log` (capped at 256 KiB).
+pub fn append_host_log(data_dir: &Path, msg: &str) {
+    use std::io::Write;
+    let _ = fs::create_dir_all(data_dir);
+    let path = data_dir.join("host.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 256 * 1024 {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let clean = msg.replace(['\r', '\n'], " ");
+        let _ = writeln!(f, "[{}] {clean}", unix_secs());
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostControlInfo {
@@ -32,17 +48,25 @@ pub struct HostControlInfo {
     pub token: String,
 }
 
-/// Active control server metadata & cleanup guard (`host-ctl.json` deleted on drop).
+/// Active control server metadata & cleanup guard (`host-ctl.json` deleted on drop only if it
+/// still belongs to this process's PID).
 pub struct ControlServerHandle {
     pub addr: SocketAddr,
     pub token: String,
+    pid: u32,
     ctl_file: Option<PathBuf>,
 }
 
 impl Drop for ControlServerHandle {
     fn drop(&mut self) {
         if let Some(ref p) = self.ctl_file {
-            let _ = fs::remove_file(p);
+            let owned = fs::read(p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<HostControlInfo>(&b).ok())
+                .is_some_and(|info| info.pid == self.pid && info.token == self.token);
+            if owned {
+                let _ = fs::remove_file(p);
+            }
         }
     }
 }
@@ -56,15 +80,21 @@ pub async fn start_control_server(
     let addr = listener.local_addr()?;
     let token = B64URL.encode(random_bytes::<24>());
     let ctl_url = format!("http://{addr}");
+    let pid = std::process::id();
 
     if let Some(ref p) = ctl_file {
         let info = HostControlInfo {
-            pid: std::process::id(),
+            pid,
             ctl: ctl_url,
             token: token.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&info) {
-            let _ = write_private_file(p, &bytes);
+            if let Err(e) = write_private_file(p, &bytes) {
+                append_host_log(
+                    &hub.cfg.data_dir,
+                    &format!("failed to write {}: {e}", p.display()),
+                );
+            }
         }
     }
 
@@ -90,6 +120,7 @@ pub async fn start_control_server(
     Ok(ControlServerHandle {
         addr,
         token,
+        pid,
         ctl_file,
     })
 }
@@ -385,77 +416,160 @@ pub fn find_tailnet_binary() -> Option<PathBuf> {
     None
 }
 
+/// Triggers an interactive Tailscale login URL refresh (`POST /login`) on the running sidecar,
+/// or wakes the tailnet supervisor for an immediate retry if no sidecar is currently attached.
+pub async fn request_tailnet_login(hub: &HostHub) -> bool {
+    if let Some((ctl, tok)) = hub.sidecar_endpoint() {
+        if post_sidecar_json(&ctl, &tok, "/login", &json!({}))
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    hub.request_tailnet_retry();
+    false
+}
+
 /// Manages attachment to a shared `darpan-net.exe` via `runtime.json` or spawning a dedicated
-/// sidecar, subscribing to its `GET /events` SSE stream (`#81 §1`). Returns a `JoinHandle` so
-/// `main()` can await clean `/serve/stop` + child shutdown before exiting.
+/// sidecar, subscribing to its `GET /events` SSE stream (`#81 §1`), with bounded retry backoff
+/// on transient startup/SSE drops and clean `/serve/stop` + child shutdown on exit.
 pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHandle<()> {
     tokio::spawn(async move {
         let state_dir = hub.cfg.data_dir.join("tailnet");
         let runtime_path = state_dir.join("runtime.json");
         let upstream = format!("http://127.0.0.1:{upstream_port}");
         let mut shutdown_rx = hub.subscribe_shutdown();
+        let mut retry_rx = hub.subscribe_tailnet_retry();
+        let mut backoff_secs: u64 = 2;
 
-        // 1) Try attaching to an already-running shared darpan-net.exe (500 ms probe).
-        let attached = try_attach_runtime(&runtime_path, &upstream).await;
-        let (ctl_url, token, mut child_opt, is_shared) = if let Some((ctl, tok)) = attached {
-            (ctl, tok, None, true)
-        } else {
-            // 2) Spawn darpan-net.exe beside our executable.
-            let Some(bin) = find_tailnet_binary() else {
-                hub.set_proxy_trusted(false);
-                hub.update_tailnet(TailnetSnapshot {
-                    serve_state: "error".into(),
-                    serve_error: "darpan-net.exe not found next to darpan-host.exe".into(),
-                    ..Default::default()
-                });
-                return;
-            };
-            match spawn_sidecar(&bin, &state_dir, &upstream).await {
-                Ok((ctl, tok, child, shared)) => (ctl, tok, Some(child), shared),
-                Err(e) => {
-                    // Retry attach once in case Full App raced us to spawn it.
+        loop {
+            hub.set_sidecar_endpoint(None);
+            hub.set_proxy_trusted(false);
+
+            // 1) Try attaching to an already-running shared darpan-net.exe or spawn one,
+            //    cancelling immediately if shutdown is requested during startup.
+            let missing_bin = find_tailnet_binary().is_none();
+            let conn = tokio::select! {
+                _ = shutdown_rx.recv() => return,
+                res = async {
                     if let Some((ctl, tok)) = try_attach_runtime(&runtime_path, &upstream).await {
-                        (ctl, tok, None, true)
-                    } else {
-                        hub.set_proxy_trusted(false);
-                        hub.update_tailnet(TailnetSnapshot {
-                            serve_state: "error".into(),
-                            serve_error: e,
-                            ..Default::default()
-                        });
+                        return Ok((ctl, tok, None, true));
+                    }
+                    let Some(bin) = find_tailnet_binary() else {
+                        return Err("darpan-net.exe not found next to darpan-host.exe".to_string());
+                    };
+                    match spawn_sidecar(&bin, &state_dir, &upstream).await {
+                        Ok((ctl, tok, child, shared)) => Ok((ctl, tok, Some(child), shared)),
+                        Err(e) => {
+                            // Retry attach once in case Full App raced us to spawn it.
+                            if let Some((ctl, tok)) =
+                                try_attach_runtime(&runtime_path, &upstream).await
+                            {
+                                Ok((ctl, tok, None, true))
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    }
+                } => res,
+            };
+
+            match conn {
+                Err(e) => {
+                    append_host_log(&hub.cfg.data_dir, &format!("tailnet error: {e}"));
+                    hub.set_proxy_trusted(false);
+                    hub.set_sidecar_endpoint(None);
+                    hub.update_tailnet(TailnetSnapshot {
+                        serve_state: "error".into(),
+                        serve_error: e,
+                        ..Default::default()
+                    });
+                    // Zero-idle guarantee: if darpan-net.exe is missing on disk, park until
+                    // shutdown or manual retry rather than waking every 30s forever.
+                    if missing_bin {
+                        tokio::select! {
+                            _ = shutdown_rx.recv() => return,
+                            _ = retry_rx.recv() => {
+                                backoff_secs = 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Ok((ctl_url, token, mut child_opt, is_shared)) => {
+                    let started_at = std::time::Instant::now();
+                    hub.set_sidecar_endpoint(Some((ctl_url.clone(), token.clone())));
+                    append_host_log(
+                        &hub.cfg.data_dir,
+                        &format!("tailnet sidecar attached (shared={is_shared})"),
+                    );
+
+                    // 3) Follow GET /events SSE (0 Hz idle) until shutdown, manual retry, or SSE drop.
+                    let should_exit = tokio::select! {
+                        _ = shutdown_rx.recv() => {
+                            hub.set_proxy_trusted(false);
+                            hub.set_sidecar_endpoint(None);
+                            let _ = post_sidecar_json(&ctl_url, &token, "/serve/stop", &json!({})).await;
+                            // Only terminate standalone (non-shared) sidecars we exclusively own;
+                            // shared helpers may also be serving Darpan.exe and self-exit via idle timeout.
+                            if !is_shared {
+                                if let Some(mut c) = child_opt.take() {
+                                    let _ = post_sidecar_json(&ctl_url, &token, "/shutdown", &json!({})).await;
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+                                    let _ = c.kill().await;
+                                }
+                            }
+                            true
+                        }
+                        _ = retry_rx.recv() => {
+                            append_host_log(&hub.cfg.data_dir, "tailnet manual retry requested");
+                            hub.set_proxy_trusted(false);
+                            hub.set_sidecar_endpoint(None);
+                            if !is_shared {
+                                if let Some(mut c) = child_opt.take() {
+                                    let _ = post_sidecar_json(&ctl_url, &token, "/shutdown", &json!({})).await;
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+                                    let _ = c.kill().await;
+                                }
+                            }
+                            backoff_secs = 2;
+                            continue;
+                        }
+                        _ = follow_sidecar_sse(Arc::clone(&hub), &ctl_url, &token) => {
+                            append_host_log(&hub.cfg.data_dir, "tailnet SSE stream ended; scheduling reconnect");
+                            hub.set_proxy_trusted(false);
+                            hub.set_sidecar_endpoint(None);
+                            hub.update_tailnet(TailnetSnapshot {
+                                serve_state: "off".into(),
+                                ..Default::default()
+                            });
+                            if !is_shared {
+                                if let Some(mut c) = child_opt.take() {
+                                    let _ = c.kill().await;
+                                }
+                            }
+                            if started_at.elapsed() >= Duration::from_secs(10) {
+                                backoff_secs = 2;
+                            }
+                            false
+                        }
+                    };
+                    if should_exit {
                         return;
                     }
                 }
             }
-        };
 
-        // 3) Follow GET /events SSE (0 Hz idle) until shutdown or SSE drop.
-        tokio::select! {
-            _ = shutdown_rx.recv() => {
-                hub.set_proxy_trusted(false);
-                let _ = post_sidecar_json(&ctl_url, &token, "/serve/stop", &json!({})).await;
-                // Only terminate standalone (non-shared) sidecars we exclusively own; shared
-                // helpers may also be serving Darpan.exe and self-exit via idle timeout.
-                if !is_shared {
-                    if let Some(mut c) = child_opt.take() {
-                        let _ = post_sidecar_json(&ctl_url, &token, "/shutdown", &json!({})).await;
-                        let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
-                        let _ = c.kill().await;
-                    }
+            // Wait with bounded backoff before retrying; wake immediately on shutdown or manual retry.
+            let wait = Duration::from_secs(backoff_secs);
+            backoff_secs = (backoff_secs * 2).min(30);
+            tokio::select! {
+                _ = shutdown_rx.recv() => return,
+                _ = retry_rx.recv() => {
+                    backoff_secs = 2;
                 }
-            }
-            _ = follow_sidecar_sse(Arc::clone(&hub), &ctl_url, &token) => {
-                // SSE stream dropped: clear any stale serve state & proxy trust immediately.
-                hub.set_proxy_trusted(false);
-                hub.update_tailnet(TailnetSnapshot {
-                    serve_state: "off".into(),
-                    ..Default::default()
-                });
-                if !is_shared {
-                    if let Some(mut c) = child_opt.take() {
-                        let _ = c.kill().await;
-                    }
-                }
+                _ = tokio::time::sleep(wait) => {}
             }
         }
     })
@@ -464,6 +578,9 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
 async fn try_attach_runtime(runtime_path: &Path, upstream: &str) -> Option<(String, String)> {
     let bytes = fs::read(runtime_path).ok()?;
     let rt: SidecarRuntime = serde_json::from_slice(&bytes).ok()?;
+    if !is_safe_bearer_token(&rt.token) {
+        return None;
+    }
     let _ = parse_loopback_host_port(&rt.ctl)?;
     let ok = tokio::time::timeout(
         Duration::from_millis(500),
@@ -516,13 +633,13 @@ async fn spawn_sidecar(
             .args(["--serve-upstream", upstream])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
     } else {
         cmd.arg("--no-socks")
             .args(["--serve-upstream", upstream])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
     }
 
@@ -537,16 +654,70 @@ async fn spawn_sidecar(
         .stdout
         .take()
         .ok_or_else(|| "darpan-net stdout missing".to_string())?;
+    let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf_c = Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = stderr.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut s) = buf_c.lock() {
+                    if s.len() < 4096 {
+                        let text = String::from_utf8_lossy(&chunk[..n]);
+                        for ch in text.chars() {
+                            if s.len() + ch.len_utf8() > 4096 {
+                                break;
+                            }
+                            s.push(ch);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let format_err = |base: String| -> String {
+        let extra = stderr_buf
+            .lock()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if extra.is_empty() {
+            base
+        } else {
+            format!("{base} ({extra})")
+        }
+    };
+
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-        .await
-        .map_err(|_| "darpan-net startup timed out".to_string())?
-        .map_err(|e| format!("read darpan-net startup: {e}"))?;
-    let info: SidecarRuntime = serde_json::from_str(line.trim())
-        .map_err(|e| format!("parse darpan-net startup JSON: {e}"))?;
-    if parse_loopback_host_port(&info.ctl).is_none() {
-        return Err("darpan-net reported non-loopback control URL".into());
+    match tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line)).await {
+        Ok(Ok(0)) => {
+            let _ = tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = child.kill().await;
+            return Err(format_err("darpan-net exited before startup JSON".into()));
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format_err(format!("read darpan-net startup: {e}")));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(format_err("darpan-net startup timed out (30s)".into()));
+        }
+    }
+    let info: SidecarRuntime = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = child.kill().await;
+            return Err(format_err(format!("parse darpan-net startup JSON: {e}")));
+        }
+    };
+    if parse_loopback_host_port(&info.ctl).is_none() || !is_safe_bearer_token(&info.token) {
+        let _ = child.kill().await;
+        return Err("darpan-net reported invalid control URL or token".into());
     }
     // Drain any subsequent stdout lines in background so darpan-net never blocks on a full pipe.
     tokio::spawn(async move {
@@ -561,14 +732,18 @@ async fn spawn_sidecar(
     Ok((info.ctl, info.token, child, full_app_present))
 }
 
+fn is_safe_bearer_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
 /// Validates that a sidecar control URL uses plain `http` on a strict loopback address
-/// (loopback IPv4, `::1`, or `localhost`), defeating SSRF via tampered `runtime.json`.
+/// with an explicit non-zero port, defeating SSRF via tampered `runtime.json`.
 pub(crate) fn parse_loopback_host_port(ctl_url: &str) -> Option<String> {
     let u = url::Url::parse(ctl_url).ok()?;
     if u.scheme() != "http" {
         return None;
     }
-    let port = u.port_or_known_default()?;
+    let port = u.port().filter(|&p| p > 0)?;
     match u.host()? {
         url::Host::Ipv4(ip) if ip.is_loopback() => Some(format!("{ip}:{port}")),
         url::Host::Ipv6(ip) if ip.is_loopback() => Some(format!("[{ip}]:{port}")),
@@ -942,5 +1117,45 @@ mod tests {
         let v: Value = serde_json::from_str(&got[0]).unwrap();
         assert_eq!(v["serve_state"], "running");
         assert_eq!(v["pad"].as_str().unwrap().len(), 4500);
+    }
+
+    #[tokio::test]
+    async fn ctl_handle_drop_preserves_newer_pid_file() {
+        let auth = AuthStore::memory_only("initial-pw-99").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "darpan-host-pid-test-{}",
+            crate::hex_encode(&random_bytes::<6>())
+        ));
+        let ctl_file = dir.join("host-ctl.json");
+        let cfg = HostConfig {
+            synthetic: true,
+            synthetic_size: (640, 360),
+            data_dir: dir.clone(),
+            listening_port: 47470,
+            fs_backend: FsBackend::host_default(),
+        };
+        let hub = HostHub::new(cfg, auth);
+        let handle = start_control_server(Arc::clone(&hub), Some(ctl_file.clone()))
+            .await
+            .unwrap();
+        assert!(ctl_file.exists());
+
+        // Simulate a newer darpan-host instance overwriting host-ctl.json with its own PID.
+        let newer = HostControlInfo {
+            pid: std::process::id().wrapping_add(1),
+            ctl: "http://127.0.0.1:59999".into(),
+            token: "newer-token".into(),
+        };
+        fs::write(&ctl_file, serde_json::to_vec(&newer).unwrap()).unwrap();
+
+        // Dropping the older handle must NOT delete the newer instance's host-ctl.json.
+        drop(handle);
+        assert!(ctl_file.exists());
+        let after: HostControlInfo =
+            serde_json::from_slice(&fs::read(&ctl_file).unwrap()).unwrap();
+        assert_eq!(after.pid, newer.pid);
+
+        hub.request_shutdown("test done");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

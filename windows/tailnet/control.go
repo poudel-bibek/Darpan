@@ -230,6 +230,7 @@ type tailnetBackend interface {
 	Dial(ctx context.Context, network, addr string) (net.Conn, error)
 	Status(ctx context.Context) (StatusSnapshot, error)
 	Logout(ctx context.Context) error
+	StartLoginInteractive(ctx context.Context) error
 	Watch(ctx context.Context, onChange func(StatusSnapshot))
 	ListenTLS(network, addr string) (net.Listener, error)
 	WarmCert(ctx context.Context, domain string) error
@@ -287,6 +288,7 @@ func newControlServer(
 	mux.HandleFunc("/status", c.auth(c.handleStatus))
 	mux.HandleFunc("/events", c.auth(c.handleEvents))
 	mux.HandleFunc("/peers", c.auth(c.handlePeers))
+	mux.HandleFunc("/login", c.auth(c.handleLogin))
 	mux.HandleFunc("/logout", c.auth(c.handleLogout))
 	mux.HandleFunc("/shutdown", c.auth(c.handleShutdown))
 	mux.HandleFunc("/serve/start", c.auth(c.handleServeStart))
@@ -443,6 +445,18 @@ func (c *controlServer) handleServeStop(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	c.serve.Stop()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (c *controlServer) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := c.backend.StartLoginInteractive(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
