@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreGraphics
 import CoreMedia
@@ -668,5 +669,33 @@ func hostTests() {
         check(diags.contains { $0.hasPrefix("connected:") }, "diag logged connected: \(diags)")
         check(diags.contains { $0.hasPrefix("stream:") && $0.contains("api=") }, "diag logged stream with api: \(diags)")
         check(diags.contains("disconnect: user"), "diag logged user disconnect: \(diags)")
+    }
+
+    section("menu bar template icon") {
+        let icon = StatusBarIcon.make(accessibilityDescription: "Darpan")
+        check(icon.isTemplate, "status bar icon is a macOS template image")
+        eq(icon.size, StatusBarIcon.pointSize, "status bar icon uses 18x18 pt menu bar size")
+        eq(icon.accessibilityDescription, "Darpan", "status bar icon preserves accessibility description")
+
+        let px = 36
+        var rgba = [UInt8](repeating: 0, count: px * px * 4)
+        let ok: Bool = rgba.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(
+                data: buf.baseAddress,
+                width: px,
+                height: px,
+                bitsPerComponent: 8,
+                bytesPerRow: px * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            StatusBarIcon.draw(in: ctx, rect: CGRect(x: 0, y: 0, width: px, height: px))
+            return true
+        }
+        check(ok, "status bar icon renders into a 2x RGBA bitmap")
+        let opaquePixels = stride(from: 3, to: rgba.count, by: 4).reduce(0) { $0 + (rgba[$1] > 128 ? 1 : 0) }
+        // Crisp silhouette should fill a balanced fraction of the 36x36 box (neither empty nor solid).
+        check(opaquePixels > 200 && opaquePixels < 900, "balanced icon coverage at 2x Retina (\(opaquePixels) px)")
+        eq(rgba[3], 0, "corner remains transparent")
     }
 }
