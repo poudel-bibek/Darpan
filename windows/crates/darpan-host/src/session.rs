@@ -944,7 +944,7 @@ impl HostHub {
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(64);
         let (video_tx, mut video_rx) = mpsc::channel::<Message>(4);
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             loop {
                 let msg = tokio::select! {
                     biased;
@@ -1100,26 +1100,42 @@ impl HostHub {
                         }
                         StreamPoll::Output(StreamOutput::Cursor(cur), permit) => {
                             drop(permit);
-                            let msg = match cur {
-                                CursorUpdate::Hidden => Some(json!({"t":"cur","id":0})),
+                            match cur {
+                                CursorUpdate::Hidden => {
+                                    if !try_send_ctrl_best_effort(
+                                        &ctrl_tx,
+                                        Message::Text(json!({"t":"cur","id":0}).to_string().into()),
+                                    ) {
+                                        break;
+                                    }
+                                }
                                 CursorUpdate::Cached { id } => {
-                                    if sent_cursor_ids.contains(&id) {
-                                        Some(json!({"t":"cur","id":id}))
-                                    } else {
-                                        None
+                                    if sent_cursor_ids.contains(&id)
+                                        && !try_send_ctrl_best_effort(
+                                            &ctrl_tx,
+                                            Message::Text(
+                                                json!({"t":"cur","id":id}).to_string().into(),
+                                            ),
+                                        )
+                                    {
+                                        break;
                                     }
                                 }
                                 CursorUpdate::Shape { id, w, h, hx, hy, png_b64 } => {
-                                    if sent_cursor_ids.insert(id) {
-                                        Some(json!({"t":"cur","id":id,"w":w,"h":h,"hx":hx,"hy":hy,"png":png_b64}))
-                                    } else {
-                                        Some(json!({"t":"cur","id":id}))
+                                    if !sent_cursor_ids.contains(&id) {
+                                        // Reliably enqueue full cursor PNG definitions before recording `id`
+                                        // so a dropped message can never leave future cached refs undefined.
+                                        let m = json!({"t":"cur","id":id,"w":w,"h":h,"hx":hx,"hy":hy,"png":png_b64});
+                                        if !send_ctrl(&ctrl_tx, Message::Text(m.to_string().into())).await {
+                                            break;
+                                        }
+                                        sent_cursor_ids.insert(id);
+                                    } else if !try_send_ctrl_best_effort(
+                                        &ctrl_tx,
+                                        Message::Text(json!({"t":"cur","id":id}).to_string().into()),
+                                    ) {
+                                        break;
                                     }
-                                }
-                            };
-                            if let Some(m) = msg {
-                                if !try_send_ctrl_best_effort(&ctrl_tx, Message::Text(m.to_string().into())) {
-                                    break;
                                 }
                             }
                         }
@@ -1580,11 +1596,18 @@ impl HostHub {
             }
         }
 
-        // Session teardown: flush any queued close frame, release held input, stop stream, clean up uploads.
+        // Session teardown: release held input immediately, flush close frame (aborting wedged
+        // writer on timeout), stop capture/encode asynchronously, clean up temp uploads.
+        input_state.release_all();
         drop(ctrl_tx);
         drop(video_tx);
-        let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
-        input_state.release_all();
+        if tokio::time::timeout(Duration::from_secs(1), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
         stop_stream(&mut streamer, &mut frame_rx).await;
         legacy_uploads.clear();
         self.log(&format!("session {sid}: disconnected"));
@@ -2102,6 +2125,7 @@ fn run_stream_worker(
     let mut last_encode_at: Option<Instant> = None;
     let mut empty_polls_without_frame: u32 = 0;
     let mut priming_retries: u32 = 0;
+    let mut consecutive_empty_encodes: u32 = 0;
     let mut consecutive_enc_errors: u32 = 0;
     let mut lock_probe_ticks: u32 = 0;
 
@@ -2433,16 +2457,32 @@ fn run_stream_worker(
             continue;
         };
 
-        let aus = match encode_res {
+        let encode_res = match encode_res {
             Ok(v) if v.is_empty() => {
-                consecutive_enc_errors = 0;
-                // A pipelined async HW MFT requested another input before emitting output;
-                // ensure a static screen still flushes out the latest frame promptly.
-                priming_retries = 2;
-                continue;
+                consecutive_empty_encodes = consecutive_empty_encodes.saturating_add(1);
+                if consecutive_empty_encodes <= 3 {
+                    // A pipelined async HW MFT requested another input before emitting output;
+                    // flush up to 3 priming frames promptly on a static desktop.
+                    priming_retries = 1;
+                    continue;
+                } else if consecutive_empty_encodes >= 6 {
+                    priming_retries = 0;
+                    Err(crate::encode::EncodeError::Other(format!(
+                        "encoder emitted {consecutive_empty_encodes} consecutive empty outputs"
+                    )))
+                } else {
+                    // Respect normal FPS pacing instead of unpaced spinning.
+                    priming_retries = 0;
+                    continue;
+                }
             }
+            other => other,
+        };
+
+        let aus = match encode_res {
             Ok(v) => {
                 consecutive_enc_errors = 0;
+                consecutive_empty_encodes = 0;
                 priming_retries = 0;
                 v
             }
@@ -2467,6 +2507,8 @@ fn run_stream_worker(
                         ));
                         encoder = sw_enc;
                         consecutive_enc_errors = 0;
+                        consecutive_empty_encodes = 0;
+                        priming_retries = 0;
                         let new_id = hub.next_stream_id();
                         {
                             let mut st = shared.0.lock().unwrap();
@@ -2492,17 +2534,19 @@ fn run_stream_worker(
                         }
                         continue;
                     }
-                } else if consecutive_enc_errors >= 3 {
+                } else if consecutive_enc_errors >= 3 || consecutive_empty_encodes >= 6 {
                     // Software encoder wedged: recreate it fresh with a new stream ID instead of
                     // looping silently on a broken MFT forever.
                     if let Ok(mut sw_enc) = open_software_video_encoder(enc_w, enc_h, fps, cur_br) {
                         sw_enc.set_stop_flag(Arc::clone(&stop_flag));
                         hub.log(&format!(
-                            "recreated {} after {consecutive_enc_errors} consecutive errors",
+                            "recreated {} after encoder stall/errors (errors={consecutive_enc_errors}, empty={consecutive_empty_encodes})",
                             sw_enc.detail()
                         ));
                         encoder = sw_enc;
                         consecutive_enc_errors = 0;
+                        consecutive_empty_encodes = 0;
+                        priming_retries = 0;
                         let new_id = hub.next_stream_id();
                         {
                             let mut st = shared.0.lock().unwrap();
