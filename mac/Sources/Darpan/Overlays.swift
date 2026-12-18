@@ -35,6 +35,7 @@ final class ViewerContentView: NSView {
     let stats = StatsView()
     let toasts = ToastStack()
     let overlay = BlockingOverlay()
+    let inactiveOverlay = InactivePauseOverlay()
     let drop = DropOverlay()
     let composition = CompositionView()
     /// The small arrow at the toolbar's grip while the first-connection tip shows.
@@ -46,9 +47,10 @@ final class ViewerContentView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        for v in [video, stats, composition, toasts, drop, toolbar, gripHint, overlay] as [NSView] { addSubview(v) }
+        for v in [video, stats, composition, toasts, drop, inactiveOverlay, toolbar, gripHint, overlay] as [NSView] { addSubview(v) }
         gripHint.isHidden = true
         stats.isHidden = true
+        inactiveOverlay.isHidden = true
         overlay.isHidden = true
         drop.isHidden = true
         composition.isHidden = true
@@ -64,6 +66,7 @@ final class ViewerContentView: NSView {
         let b = bounds
         video.frame = b
         toasts.frame = b
+        inactiveOverlay.frame = b
         overlay.frame = b
         drop.frame = b.insetBy(dx: 12, dy: 12)
         let s = stats.fittingSize
@@ -566,6 +569,65 @@ final class BlockingOverlay: NSView {
     override func mouseDown(with event: NSEvent) {}
     override func rightMouseDown(with event: NSEvent) {}
     override func otherMouseDown(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+}
+
+/// Frosted blur shown over the last video frame while paused in the background; clicking resumes.
+final class InactivePauseOverlay: NSView {
+    var onResume: (() -> Void)?
+
+    private let blur = NSVisualEffectView()
+    private let pill = NSView()
+    private let icon = NSImageView()
+    private let label = NSTextField(labelWithString: "Paused in background — click to resume")
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        blur.material = .hudWindow
+        blur.blendingMode = .withinWindow
+        blur.state = .active
+        blur.appearance = NSAppearance(named: .darkAqua)
+        blur.alphaValue = 0.82
+        addSubview(blur)
+
+        pill.wantsLayer = true
+        pill.layer?.backgroundColor = NSColor(srgbRed: 18 / 255, green: 20 / 255, blue: 24 / 255, alpha: 0.80).cgColor
+        pill.layer?.cornerRadius = 18
+        pill.layer?.borderWidth = 1
+        pill.layer?.borderColor = Palette.line.cgColor
+        icon.image = NSImage(systemSymbolName: "pause.circle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+        icon.contentTintColor = NSColor(white: 0.92, alpha: 1)
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = NSColor(white: 0.95, alpha: 1)
+        label.isSelectable = false
+        pill.addSubview(icon)
+        pill.addSubview(label)
+        addSubview(pill)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        blur.frame = bounds
+        let t = label.fittingSize
+        let padX: CGFloat = 16, iconW: CGFloat = 16, gap: CGFloat = 8
+        let w = min(max(0, bounds.width - 32), padX + iconW + gap + ceil(t.width) + padX)
+        let h: CGFloat = 36
+        pill.frame = CGRect(x: ((bounds.width - w) / 2).rounded(), y: ((bounds.height - h) / 2).rounded(), width: w, height: h)
+        icon.frame = CGRect(x: padX, y: ((h - 18) / 2).rounded(), width: iconW, height: 18)
+        let labelW = max(0, w - padX - iconW - gap - padX)
+        label.frame = CGRect(x: padX + iconW + gap, y: ((h - ceil(t.height)) / 2).rounded(), width: labelW, height: ceil(t.height))
+    }
+
+    override func mouseDown(with event: NSEvent) { onResume?() }
+    override func rightMouseDown(with event: NSEvent) { onResume?() }
+    override func otherMouseDown(with event: NSEvent) { onResume?() }
     override func scrollWheel(with event: NSEvent) {}
 }
 

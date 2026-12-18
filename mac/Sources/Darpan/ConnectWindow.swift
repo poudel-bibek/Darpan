@@ -633,6 +633,7 @@ struct ConnectView: View {
                 }
                 Divider()
                 Toggle("Keep in Menu Bar", isOn: $settings.keepInMenuBar)
+                Toggle("Pause Video When Inactive", isOn: $settings.pauseWhenInactive)
                 Toggle("Check for Updates Automatically", isOn: $settings.checkUpdates)
             } label: {
                 Image(systemName: "gearshape")

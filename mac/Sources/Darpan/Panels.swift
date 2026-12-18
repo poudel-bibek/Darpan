@@ -98,6 +98,7 @@ struct DisplayPanel: View {
     @ObservedObject var model: ViewerModel
     /// This window's computer: its choices are its own.
     @ObservedObject var computer: ComputerSettings
+    @ObservedObject var settings = Settings.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -204,6 +205,12 @@ struct DisplayPanel: View {
                     Text("Sharper when scrolling fast.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            PanelSection(title: "Background") {
+                Toggle("Pause video when inactive", isOn: $settings.pauseWhenInactive)
+                    .toggleStyle(.switch).controlSize(.small).font(.system(size: 12))
+                Text("Pauses video after 15 seconds in the background. Sound keeps playing.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
