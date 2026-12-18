@@ -27,11 +27,13 @@ use tokio_tungstenite::WebSocketStream;
 use crate::audio::AudioHub;
 use crate::auth::{AuthStore, RateLimiter};
 use crate::capture::{
-    open_capture_source, primary_gpu_name, CaptureError, CursorCache, CursorUpdate,
+    grab_screen_snapshot, open_capture_source_with_diag, primary_gpu_name,
+    probe_input_desktop_accessible, CaptureError, CaptureSource, CursorCache, CursorUpdate,
 };
 use crate::clipboard::ClipboardHub;
+use crate::control::append_host_log;
 use crate::display::DisplayManager;
-use crate::encode::{open_software_video_encoder, open_video_encoder};
+use crate::encode::{open_software_video_encoder, open_video_encoder_with_diag, VideoEncoder};
 use crate::fs_server::{place_legacy_fput, sanitize_fput_name, FsBackend, FsService};
 use crate::input::{Rect, SessionInputState};
 use crate::{hostname, now_s, now_us, random_bytes, unix_secs, HOST_VERSION};
@@ -467,12 +469,20 @@ impl HostHub {
         }
     }
 
+    /// Appends a privacy-clean lifecycle/error line to `<data_dir>/host.log`.
+    pub fn log(&self, msg: &str) {
+        if !self.cfg.synthetic {
+            append_host_log(&self.cfg.data_dir, msg);
+        }
+    }
+
     /// Called by `tray.rs` WTS/WinEventHook on lock screen or UAC desktop switch (`#94 §3`).
     pub fn set_desktop_locked(&self, locked: bool) {
         let prev = self.desktop_locked.swap(locked, Ordering::AcqRel);
         if prev == locked {
             return;
         }
+        self.log(&format!("desktop_locked: {prev} -> {locked}"));
         if locked {
             self.broadcast_notice(
                 "warn",
@@ -927,13 +937,43 @@ impl HostHub {
             ))
             .await;
 
+        self.log(&format!("session {sid}: connected"));
+
+        // Split WebSocket into an independent prioritized writer task + reader loop so TCP/Tailscale
+        // video write backpressure can NEVER starve inbound `ping`, `ack`, `kf`, or mouse/keyboard input.
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(64);
+        let (video_tx, mut video_rx) = mpsc::channel::<Message>(4);
+        let writer_task = tokio::spawn(async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    m = ctrl_rx.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    },
+                    v = video_rx.recv() => match v {
+                        Some(m) => m,
+                        None => break,
+                    },
+                };
+                let is_close = matches!(msg, Message::Close(_));
+                if ws_sink.send(msg).await.is_err() || is_close {
+                    break;
+                }
+            }
+        });
+
         // Session-local runtime state
         let mut clip_rx = self.clipboard.subscribe();
         let mut input_state = SessionInputState::new();
         let cursor_cache = Arc::new(Mutex::new(CursorCache::new()));
         let mut streamer: Option<StreamPipeline> = None;
         let mut frame_rx: Option<mpsc::Receiver<StreamOutput>> = None;
+        let mut watching = false;
+        let mut worker_restarts: u32 = 0;
         let mut warm_stop_deadline: Option<tokio::time::Instant> = None;
+        let mut restart_stream_deadline: Option<tokio::time::Instant> = None;
         let mut requested_fps: u32 = 60;
         let mut requested_bitrate: u32 = 0;
         let mut last_kf_sent: Option<Instant> = None;
@@ -943,7 +983,13 @@ impl HostHub {
         let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
         stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // Main session event loop
+        enum StreamPoll<'a> {
+            Output(StreamOutput, mpsc::Permit<'a, Message>),
+            WorkerExited,
+            WriterClosed,
+        }
+
+        // Main session event loop (fair select; outbound TCP writes run in `writer_task`).
         loop {
             let warm_sleep = async {
                 if let Some(dl) = warm_stop_deadline {
@@ -953,30 +999,46 @@ impl HostHub {
                 }
             };
 
+            let restart_sleep = async {
+                if let Some(dl) = restart_stream_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            // Only pull from `frame_rx` once `video_tx` has a free slot so send backpressure
+            // stays in the stream pipeline instead of blocking inbound reads/pings/input.
             let next_stream_out = async {
                 if let Some(ref mut rx) = frame_rx {
-                    rx.recv().await
+                    let Ok(permit) = video_tx.reserve().await else {
+                        return StreamPoll::WriterClosed;
+                    };
+                    match rx.recv().await {
+                        Some(out) => StreamPoll::Output(out, permit),
+                        None => StreamPoll::WorkerExited,
+                    }
                 } else {
-                    std::future::pending::<Option<StreamOutput>>().await
+                    std::future::pending::<StreamPoll<'_>>().await
                 }
             };
 
             tokio::select! {
-                biased;
+                _ = ctrl_tx.closed() => break,
 
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(SessionCommand::SendText(t)) => {
-                            if ws.send(Message::Text(t.into())).await.is_err() {
+                            if !send_ctrl(&ctrl_tx, Message::Text(t.into())).await {
                                 break;
                             }
                         }
                         Some(SessionCommand::Kick { code, reason }) => {
-                            let _ = ws.send(Message::Text(json!({"t":"bye","reason":reason}).to_string().into())).await;
-                            let _ = ws.close(Some(CloseFrame {
+                            let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"bye","reason":reason}).to_string().into())).await;
+                            let _ = send_ctrl(&ctrl_tx, Message::Close(Some(CloseFrame {
                                 code: CloseCode::Library(code),
                                 reason: reason.into(),
-                            })).await;
+                            }))).await;
                             break;
                         }
                         None => break,
@@ -988,32 +1050,56 @@ impl HostHub {
                     stop_stream(&mut streamer, &mut frame_rx).await;
                 }
 
-                out = next_stream_out => {
-                    match out {
-                        Some(StreamOutput::StreamHeader(hdr_json)) => {
-                            if ws.send(Message::Text(hdr_json.into())).await.is_err() {
+                _ = restart_sleep => {
+                    restart_stream_deadline = None;
+                    if watching && streamer.is_none() {
+                        let (_, rect) = self.display.lock().unwrap().resolve_selection(&selected_monitor);
+                        view_rect = rect;
+                        let new_id = self.next_stream_id();
+                        self.log(&format!("session {sid}: respawning stream worker (stream_id={new_id})"));
+                        let (pipe, rx) = StreamPipeline::spawn(
+                            Arc::clone(&self),
+                            new_id,
+                            selected_monitor.clone(),
+                            view_rect,
+                            requested_fps,
+                            requested_bitrate,
+                            Arc::clone(&cursor_cache),
+                        );
+                        streamer = Some(pipe);
+                        frame_rx = Some(rx);
+                    }
+                }
+
+                polled = next_stream_out => {
+                    match polled {
+                        StreamPoll::WriterClosed => break,
+                        StreamPoll::Output(StreamOutput::StreamHeader(hdr_json), permit) => {
+                            drop(permit);
+                            if !send_ctrl(&ctrl_tx, Message::Text(hdr_json.into())).await {
                                 break;
                             }
                         }
-                        Some(StreamOutput::VideoFrame(bytes)) => {
-                            if ws.send(Message::Binary(bytes.into())).await.is_err() {
-                                break;
-                            }
+                        StreamPoll::Output(StreamOutput::VideoFrame(bytes), permit) => {
+                            worker_restarts = 0;
+                            permit.send(Message::Binary(bytes.into()));
                         }
-                        Some(StreamOutput::GeometryChanged { rect, modes_json }) => {
+                        StreamPoll::Output(StreamOutput::GeometryChanged { rect, modes_json }, permit) => {
+                            drop(permit);
                             view_rect = rect;
                             let screen_m = json!({
                                 "t": "screen",
                                 "w": view_rect.w.max(1),
                                 "h": view_rect.h.max(1),
                             });
-                            if ws.send(Message::Text(screen_m.to_string().into())).await.is_err()
-                                || ws.send(Message::Text(modes_json.into())).await.is_err()
+                            if !send_ctrl(&ctrl_tx, Message::Text(screen_m.to_string().into())).await
+                                || !send_ctrl(&ctrl_tx, Message::Text(modes_json.into())).await
                             {
                                 break;
                             }
                         }
-                        Some(StreamOutput::Cursor(cur)) => {
+                        StreamPoll::Output(StreamOutput::Cursor(cur), permit) => {
+                            drop(permit);
                             let msg = match cur {
                                 CursorUpdate::Hidden => Some(json!({"t":"cur","id":0})),
                                 CursorUpdate::Cached { id } => {
@@ -1032,20 +1118,52 @@ impl HostHub {
                                 }
                             };
                             if let Some(m) = msg {
-                                if ws.send(Message::Text(m.to_string().into())).await.is_err() {
+                                if !try_send_ctrl_best_effort(&ctrl_tx, Message::Text(m.to_string().into())) {
                                     break;
                                 }
                             }
                         }
-                        Some(StreamOutput::Notice { level, text }) => {
-                            let _ = ws.send(Message::Text(json!({"t":"notice","level":level,"text":text}).to_string().into())).await;
+                        StreamPoll::Output(StreamOutput::Notice { level, text }, permit) => {
+                            drop(permit);
+                            if !send_ctrl(&ctrl_tx, Message::Text(json!({"t":"notice","level":level,"text":text}).to_string().into())).await {
+                                break;
+                            }
                         }
-                        Some(StreamOutput::EncoderApi(api)) => {
+                        StreamPoll::Output(StreamOutput::EncoderApi(api), permit) => {
+                            drop(permit);
                             *self.enc_label.lock().unwrap() = api.to_string();
                         }
-                        None => {
-                            // Stream worker exited unexpectedly; release its handle cleanly.
+                        StreamPoll::WorkerExited => {
+                            // Stream worker exited unexpectedly; release its handle and auto-restart while watching.
                             stop_stream(&mut streamer, &mut frame_rx).await;
+                            if watching {
+                                worker_restarts = worker_restarts.saturating_add(1);
+                                if worker_restarts <= 5 {
+                                    let delay_ms = 250u64 << (worker_restarts - 1).min(3);
+                                    self.log(&format!(
+                                        "session {sid}: stream worker exited unexpectedly; restarting in {delay_ms} ms (attempt {worker_restarts}/5)"
+                                    ));
+                                    restart_stream_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
+                                } else {
+                                    self.log(&format!(
+                                        "session {sid}: stream worker exited repeatedly; notifying viewer"
+                                    ));
+                                    let _ = send_ctrl(
+                                        &ctrl_tx,
+                                        Message::Text(
+                                            json!({
+                                                "t": "notice",
+                                                "level": "error",
+                                                "text": "Video stream stopped unexpectedly — reconnect to retry"
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                 }
@@ -1053,7 +1171,9 @@ impl HostHub {
                 clip = clip_rx.recv() => {
                     if let Ok(ev) = clip {
                         if ev.origin_sid.as_deref() != Some(sid.as_str()) {
-                            let _ = ws.send(Message::Text(json!({"t":"clip","text":ev.text}).to_string().into())).await;
+                            if !try_send_ctrl_best_effort(&ctrl_tx, Message::Text(json!({"t":"clip","text":ev.text}).to_string().into())) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1071,7 +1191,7 @@ impl HostHub {
                                     reg.summary.fps = fps;
                                     reg.summary.kbps = kbps;
                                 }
-                                if ws.send(Message::Text(stats_json.into())).await.is_err() {
+                                if !try_send_ctrl_best_effort(&ctrl_tx, Message::Text(stats_json.into())) {
                                     break;
                                 }
                             }
@@ -1079,19 +1199,21 @@ impl HostHub {
                     }
                 }
 
-                incoming = ws.next() => {
+                incoming = ws_stream.next() => {
                     match incoming {
                         None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = ws.send(Message::Pong(p)).await;
+                            if !send_ctrl(&ctrl_tx, Message::Pong(p)).await {
+                                break;
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {}
                         Some(Ok(Message::Binary(bin))) => {
                             if bin.len() > MAX_BINARY_MESSAGE {
-                                let _ = ws.close(Some(CloseFrame {
+                                let _ = send_ctrl(&ctrl_tx, Message::Close(Some(CloseFrame {
                                     code: CloseCode::Library(close_code::PROTOCOL_ERROR),
                                     reason: "oversized binary".into(),
-                                })).await;
+                                }))).await;
                                 break;
                             }
                             if let Some((fid, data)) = FileChunk::parse(&bin) {
@@ -1099,19 +1221,27 @@ impl HostHub {
                                     match up.write_chunk(data) {
                                         Err(e) => {
                                             let _ = legacy_uploads.remove(&fid);
-                                            let _ = ws.send(Message::Text(json!({"t":"ferr","id":fid,"e":e.to_string()}).to_string().into())).await;
+                                            if !send_ctrl(&ctrl_tx, Message::Text(json!({"t":"ferr","id":fid,"e":e.to_string()}).to_string().into())).await {
+                                                break;
+                                            }
                                         }
                                         Ok(()) => {
                                             let received = up.received;
-                                            let _ = ws.send(Message::Text(json!({"t":"fack","id":fid,"n":received}).to_string().into())).await;
+                                            if !send_ctrl(&ctrl_tx, Message::Text(json!({"t":"fack","id":fid,"n":received}).to_string().into())).await {
+                                                break;
+                                            }
                                             if up.received == up.size {
                                                 let up = legacy_uploads.remove(&fid).unwrap();
                                                 match up.finish(self.fs.backend()) {
                                                     Ok(final_path) => {
-                                                        let _ = ws.send(Message::Text(json!({"t":"fdone","id":fid,"path":final_path}).to_string().into())).await;
+                                                        if !send_ctrl(&ctrl_tx, Message::Text(json!({"t":"fdone","id":fid,"path":final_path}).to_string().into())).await {
+                                                            break;
+                                                        }
                                                     }
                                                     Err(e) => {
-                                                        let _ = ws.send(Message::Text(json!({"t":"ferr","id":fid,"e":e}).to_string().into())).await;
+                                                        if !send_ctrl(&ctrl_tx, Message::Text(json!({"t":"ferr","id":fid,"e":e}).to_string().into())).await {
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1122,10 +1252,10 @@ impl HostHub {
                         }
                         Some(Ok(Message::Text(txt))) => {
                             if txt.len() > MAX_TEXT_MESSAGE {
-                                let _ = ws.close(Some(CloseFrame {
+                                let _ = send_ctrl(&ctrl_tx, Message::Close(Some(CloseFrame {
                                     code: CloseCode::Library(close_code::PROTOCOL_ERROR),
                                     reason: "oversized text".into(),
-                                })).await;
+                                }))).await;
                                 break;
                             }
                             let Ok(v) = serde_json::from_str::<Value>(&txt) else {
@@ -1138,12 +1268,15 @@ impl HostHub {
                                 "ping" => {
                                     let c = v.get("c").cloned().unwrap_or(json!(0));
                                     let pong = json!({ "t": "pong", "c": c, "s": now_us() });
-                                    if ws.send(Message::Text(pong.to_string().into())).await.is_err() {
+                                    if !send_ctrl(&ctrl_tx, Message::Text(pong.to_string().into())).await {
                                         break;
                                     }
                                 }
                                 "start" => {
                                     warm_stop_deadline = None;
+                                    restart_stream_deadline = None;
+                                    watching = true;
+                                    worker_restarts = 0;
                                     self.restore_gen.fetch_add(1, Ordering::AcqRel);
                                     requested_fps = v.get("fps").and_then(Value::as_u64).unwrap_or(60).clamp(1, 120) as u32;
                                     requested_bitrate = v.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -1170,6 +1303,8 @@ impl HostHub {
                                     }
                                 }
                                 "stop" => {
+                                    watching = false;
+                                    restart_stream_deadline = None;
                                     if let Some(ref s) = streamer {
                                         s.pause();
                                     }
@@ -1276,12 +1411,16 @@ impl HostHub {
                                 }
                                 "fs" => {
                                     let reply = self.fs.hello(&sid);
-                                    let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                                    if !send_ctrl(&ctrl_tx, Message::Text(reply.to_string().into())).await {
+                                        break;
+                                    }
                                 }
                                 "audio" => {
                                     if v.get("on").and_then(Value::as_bool) == Some(true) {
                                         let reply = self.audio.issue_token(&sid);
-                                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                                        if !send_ctrl(&ctrl_tx, Message::Text(reply.to_string().into())).await {
+                                            break;
+                                        }
                                     } else {
                                         self.audio.forget_session(&sid);
                                     }
@@ -1292,7 +1431,9 @@ impl HostHub {
                                         disp.refresh();
                                         disp.modes_message(&selected_monitor)
                                     };
-                                    let _ = ws.send(Message::Text(msg.to_string().into())).await;
+                                    if !send_ctrl(&ctrl_tx, Message::Text(msg.to_string().into())).await {
+                                        break;
+                                    }
                                 }
                                 "monitor" => {
                                     if let Some(name) = v.get("name").and_then(Value::as_str) {
@@ -1310,11 +1451,16 @@ impl HostHub {
                                             "w": view_rect.w.max(1),
                                             "h": view_rect.h.max(1),
                                         });
-                                        let _ = ws.send(Message::Text(screen_m.to_string().into())).await;
-                                        let _ = ws.send(Message::Text(modes_m.to_string().into())).await;
-                                        let was_active = streamer.as_ref().is_some_and(|s| s.is_active());
+                                        if !send_ctrl(&ctrl_tx, Message::Text(screen_m.to_string().into())).await
+                                            || !send_ctrl(&ctrl_tx, Message::Text(modes_m.to_string().into())).await
+                                        {
+                                            break;
+                                        }
+                                        let was_active = watching || streamer.as_ref().is_some_and(|s| s.is_active());
+                                        restart_stream_deadline = None;
                                         stop_stream(&mut streamer, &mut frame_rx).await;
                                         if was_active {
+                                            worker_restarts = 0;
                                             let new_id = self.next_stream_id();
                                             let (pipe, rx) = StreamPipeline::spawn(
                                                 Arc::clone(&self),
@@ -1344,7 +1490,7 @@ impl HostHub {
                                         match set_res {
                                             Ok(ok) => ok,
                                             Err(e) => {
-                                                let _ = ws.send(Message::Text(json!({"t":"notice","level":"warn","text":e}).to_string().into())).await;
+                                                let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"notice","level":"warn","text":e}).to_string().into())).await;
                                                 false
                                             }
                                         }
@@ -1358,11 +1504,16 @@ impl HostHub {
                                             (r, disp.modes_message(&selected_monitor))
                                         };
                                         view_rect = rect;
-                                        let _ = ws.send(Message::Text(json!({"t":"screen","w":view_rect.w.max(1),"h":view_rect.h.max(1)}).to_string().into())).await;
-                                        let _ = ws.send(Message::Text(modes_m.to_string().into())).await;
-                                        let was_active = streamer.as_ref().is_some_and(|s| s.is_active());
+                                        if !send_ctrl(&ctrl_tx, Message::Text(json!({"t":"screen","w":view_rect.w.max(1),"h":view_rect.h.max(1)}).to_string().into())).await
+                                            || !send_ctrl(&ctrl_tx, Message::Text(modes_m.to_string().into())).await
+                                        {
+                                            break;
+                                        }
+                                        let was_active = watching || streamer.as_ref().is_some_and(|s| s.is_active());
+                                        restart_stream_deadline = None;
                                         stop_stream(&mut streamer, &mut frame_rx).await;
                                         if was_active {
+                                            worker_restarts = 0;
                                             let new_id = self.next_stream_id();
                                             let (pipe, rx) = StreamPipeline::spawn(
                                                 Arc::clone(&self),
@@ -1386,22 +1537,22 @@ impl HostHub {
                                     ) {
                                         let fid = id as u32;
                                         if legacy_uploads.contains_key(&fid) {
-                                            let _ = ws.send(Message::Text(json!({"t":"ferr","id":fid,"e":"duplicate upload id"}).to_string().into())).await;
+                                            let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"ferr","id":fid,"e":"duplicate upload id"}).to_string().into())).await;
                                         } else if legacy_uploads.len() >= MAX_LEGACY_UPLOADS {
-                                            let _ = ws.send(Message::Text(json!({"t":"ferr","id":fid,"e":"too many concurrent uploads"}).to_string().into())).await;
+                                            let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"ferr","id":fid,"e":"too many concurrent uploads"}).to_string().into())).await;
                                         } else if size > MAX_LEGACY_UPLOAD_SIZE {
-                                            let _ = ws.send(Message::Text(json!({"t":"ferr","id":fid,"e":"file too large"}).to_string().into())).await;
+                                            let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"ferr","id":fid,"e":"file too large"}).to_string().into())).await;
                                         } else {
                                             match LegacyUpload::start(self.fs.backend(), name, size) {
                                                 Ok(up) => {
-                                                    let _ = ws.send(Message::Text(json!({"t":"fok","id":fid}).to_string().into())).await;
+                                                    let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"fok","id":fid}).to_string().into())).await;
                                                     if size == 0 {
                                                         match up.finish(self.fs.backend()) {
                                                             Ok(final_path) => {
-                                                                let _ = ws.send(Message::Text(json!({"t":"fdone","id":fid,"path":final_path}).to_string().into())).await;
+                                                                let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"fdone","id":fid,"path":final_path}).to_string().into())).await;
                                                             }
                                                             Err(e) => {
-                                                                let _ = ws.send(Message::Text(json!({"t":"ferr","id":fid,"e":e}).to_string().into())).await;
+                                                                let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"ferr","id":fid,"e":e}).to_string().into())).await;
                                                             }
                                                         }
                                                     } else {
@@ -1409,7 +1560,7 @@ impl HostHub {
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    let _ = ws.send(Message::Text(json!({"t":"ferr","id":fid,"e":e}).to_string().into())).await;
+                                                    let _ = send_ctrl(&ctrl_tx, Message::Text(json!({"t":"ferr","id":fid,"e":e}).to_string().into())).await;
                                                 }
                                             }
                                         }
@@ -1429,10 +1580,14 @@ impl HostHub {
             }
         }
 
-        // Session teardown: release all held input, stop capture/encode asynchronously, clean up temp uploads.
+        // Session teardown: flush any queued close frame, release held input, stop stream, clean up uploads.
+        drop(ctrl_tx);
+        drop(video_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
         input_state.release_all();
         stop_stream(&mut streamer, &mut frame_rx).await;
         legacy_uploads.clear();
+        self.log(&format!("session {sid}: disconnected"));
         self.cleanup_session(&sid);
         self.schedule_restore_if_unwatched(RESTORE_AFTER_DISCONNECT);
     }
@@ -1454,6 +1609,24 @@ fn sanitize_header_text(raw: &str, max_chars: usize) -> String {
         .chars()
         .take(max_chars)
         .collect()
+}
+
+async fn send_ctrl(tx: &mpsc::Sender<Message>, msg: Message) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(m)) => matches!(
+            tokio::time::timeout(Duration::from_secs(2), tx.send(m)).await,
+            Ok(Ok(()))
+        ),
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+fn try_send_ctrl_best_effort(tx: &mpsc::Sender<Message>, msg: Message) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 async fn stop_stream(
@@ -1593,6 +1766,7 @@ struct StreamShared {
 
 struct StreamPipeline {
     shared: Arc<(Mutex<StreamShared>, Condvar)>,
+    stop_flag: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1633,16 +1807,25 @@ impl StreamPipeline {
             }),
             Condvar::new(),
         ));
+        let stop_flag = Arc::new(AtomicBool::new(false));
 
         let shared_w = Arc::clone(&shared);
+        let stop_w = Arc::clone(&stop_flag);
         let join = std::thread::Builder::new()
             .name("darpan-stream".into())
             .spawn(move || {
-                run_stream_worker(hub, shared_w, monitor_name, rect, cursors, tx);
+                run_stream_worker(hub, shared_w, stop_w, monitor_name, rect, cursors, tx);
             })
             .ok();
 
-        (Self { shared, join }, rx)
+        (
+            Self {
+                shared,
+                stop_flag,
+                join,
+            },
+            rx,
+        )
     }
 
     fn is_active(&self) -> bool {
@@ -1752,6 +1935,7 @@ impl StreamPipeline {
     }
 
     async fn stop_async(mut self) {
+        self.stop_flag.store(true, Ordering::Release);
         {
             let mut st = self.shared.0.lock().unwrap();
             st.stopped = true;
@@ -1769,6 +1953,7 @@ impl StreamPipeline {
 
 impl Drop for StreamPipeline {
     fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
         let mut st = self.shared.0.lock().unwrap();
         st.stopped = true;
         st.active = false;
@@ -1793,20 +1978,92 @@ struct CachedFrame {
     bgra: Vec<u8>,
 }
 
+fn open_and_log_encoder(
+    hub: &HostHub,
+    stop_flag: &Arc<AtomicBool>,
+    w: u32,
+    h: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+) -> Result<Box<dyn VideoEncoder>, crate::encode::EncodeError> {
+    let (mut enc, hw_err) = open_video_encoder_with_diag(w, h, fps, bitrate_kbps, hub.cfg.synthetic)?;
+    enc.set_stop_flag(Arc::clone(stop_flag));
+    if let Some(reason) = hw_err {
+        hub.log(&format!(
+            "HW encoder init failed ({reason}); fell back to {}",
+            enc.detail()
+        ));
+    } else {
+        hub.log(&format!(
+            "encoder opened: {} {w}x{h}@{fps}fps",
+            enc.detail()
+        ));
+    }
+    Ok(enc)
+}
+
+fn open_and_log_capture(
+    hub: &HostHub,
+    monitor_name: &str,
+    rect: Rect,
+    cursors: &Arc<Mutex<CursorCache>>,
+) -> Result<Box<dyn CaptureSource>, CaptureError> {
+    let (cap, dxgi_err) = open_capture_source_with_diag(
+        monitor_name,
+        rect,
+        hub.cfg.synthetic,
+        Arc::clone(cursors),
+    )?;
+    let (w, h) = cap.dimensions();
+    if let Some(reason) = dxgi_err {
+        hub.log(&format!(
+            "capture opened: backend={} {w}x{h} (DXGI fallback: {reason})",
+            cap.backend_name()
+        ));
+    } else {
+        hub.log(&format!(
+            "capture opened: backend={} {w}x{h}",
+            cap.backend_name()
+        ));
+    }
+    Ok(cap)
+}
+
 fn run_stream_worker(
     hub: Arc<HostHub>,
     shared: Arc<(Mutex<StreamShared>, Condvar)>,
+    stop_flag: Arc<AtomicBool>,
     monitor_name: String,
     initial_rect: Rect,
     cursors: Arc<Mutex<CursorCache>>,
     tx: mpsc::Sender<StreamOutput>,
 ) {
     let mut cur_rect = initial_rect;
-    let mut capture =
-        match open_capture_source(&monitor_name, cur_rect, hub.cfg.synthetic, Arc::clone(&cursors))
-        {
-            Ok(c) => c,
+    let mut lock_notified = false;
+    let mut capture: Option<Box<dyn CaptureSource>> =
+        match open_and_log_capture(&hub, &monitor_name, cur_rect, &cursors) {
+            Ok(c) => Some(c),
+            Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
+                hub.log("capture initial open hit AccessDenied/SessionDisconnected; waiting for desktop");
+                lock_notified = true;
+                if tx
+                    .blocking_send(StreamOutput::Notice {
+                        level: "warn",
+                        text: "Windows is on a lock screen or UAC prompt — unlock locally to resume"
+                            .to_string(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                None
+            }
+            Err(CaptureError::AccessLost) => {
+                hub.log("capture initial open hit AccessLost; retrying");
+                None
+            }
             Err(e) => {
+                hub.log(&format!("capture initial open failed: {e}"));
                 let _ = tx.blocking_send(StreamOutput::Notice {
                     level: "warn",
                     text: format!("Screen capture unavailable: {e}"),
@@ -1815,14 +2072,18 @@ fn run_stream_worker(
             }
         };
 
-    let (mut enc_w, mut enc_h) = capture.dimensions();
+    let (mut enc_w, mut enc_h) = capture
+        .as_ref()
+        .map(|c| c.dimensions())
+        .unwrap_or((cur_rect.w.max(64) as u32, cur_rect.h.max(64) as u32));
     let (init_fps, init_br) = {
         let st = shared.0.lock().unwrap();
         (st.fps, st.rate.kbps)
     };
-    let mut encoder = match open_video_encoder(enc_w, enc_h, init_fps, init_br, hub.cfg.synthetic) {
+    let mut encoder = match open_and_log_encoder(&hub, &stop_flag, enc_w, enc_h, init_fps, init_br) {
         Ok(e) => e,
         Err(e) => {
+            hub.log(&format!("encoder initial open failed: {e}"));
             let _ = tx.blocking_send(StreamOutput::Notice {
                 level: "error",
                 text: format!("Video encoder unavailable: {e}"),
@@ -1837,9 +2098,12 @@ fn run_stream_worker(
         return;
     }
 
-    let mut lock_notified = false;
     let mut last_frame: Option<CachedFrame> = None;
     let mut last_encode_at: Option<Instant> = None;
+    let mut empty_polls_without_frame: u32 = 0;
+    let mut priming_retries: u32 = 0;
+    let mut consecutive_enc_errors: u32 = 0;
+    let mut lock_probe_ticks: u32 = 0;
 
     loop {
         // Wait while paused, desktop-locked, FPS-paced, or credit window full (0% idle CPU!).
@@ -1857,8 +2121,17 @@ fn run_stream_worker(
                 if hub.is_desktop_locked() {
                     let (guard, _) = cv.wait_timeout(st, Duration::from_millis(250)).unwrap();
                     st = guard;
+                    lock_probe_ticks = lock_probe_ticks.wrapping_add(1);
+                    if !hub.cfg.synthetic
+                        && lock_probe_ticks % 2 == 0
+                        && probe_input_desktop_accessible()
+                    {
+                        hub.log("desktop_locked cleared by periodic OpenInputDesktop probe");
+                        hub.set_desktop_locked(false);
+                    }
                     continue;
                 }
+                lock_probe_ticks = 0;
                 let win = st.rate.window();
                 if st.in_flight.len() >= win {
                     let now = now_s();
@@ -1870,6 +2143,10 @@ fn run_stream_worker(
                     if now - oldest >= ACK_STALL_TIMEOUT_S {
                         // Watchdog recovery: prune stalled entries and force an IDR so a
                         // dropped/skipped ack can never permanently freeze video.
+                        hub.log(&format!(
+                            "ack stall watchdog triggered ({} frames in flight); pruning and forcing IDR",
+                            st.in_flight.len()
+                        ));
                         st.in_flight.retain(|_, &mut (t, _)| now - t < ACK_STALL_TIMEOUT_S);
                         st.kf_req_gen = st.kf_req_gen.saturating_add(1);
                     } else {
@@ -1879,7 +2156,7 @@ fn run_stream_worker(
                     }
                 }
                 let fk = st.kf_req_gen > st.kf_done_gen;
-                if !fk {
+                if !fk && priming_retries == 0 {
                     if let Some(prev) = last_encode_at {
                         let min_interval = Duration::from_secs_f64(1.0 / st.fps.max(1) as f64);
                         let elapsed = prev.elapsed();
@@ -1906,11 +2183,84 @@ fn run_stream_worker(
             encoder.set_bitrate(br);
         }
 
+        // Reopen capture cleanly if it was dropped on AccessLost / AccessDenied / initial lock.
+        if capture.is_none() {
+            let (new_rect, modes_msg) = {
+                let mut disp = hub.display.lock().unwrap();
+                disp.refresh();
+                let (_, r) = disp.resolve_selection(&monitor_name);
+                (r, disp.modes_message(&monitor_name))
+            };
+            match open_and_log_capture(&hub, &monitor_name, new_rect, &cursors) {
+                Ok(reopened) => {
+                    let (nw, nh) = reopened.dimensions();
+                    capture = Some(reopened);
+                    last_frame = None;
+                    empty_polls_without_frame = 0;
+                    priming_retries = 0;
+                    lock_notified = false;
+                    if (nw, nh) != (enc_w, enc_h) || new_rect != cur_rect {
+                        cur_rect = new_rect;
+                        if (nw, nh) != (enc_w, enc_h) {
+                            if let Ok(new_enc) =
+                                open_and_log_encoder(&hub, &stop_flag, nw, nh, fps, cur_br)
+                            {
+                                encoder = new_enc;
+                                enc_w = nw;
+                                enc_h = nh;
+                                let new_id = hub.next_stream_id();
+                                {
+                                    let mut st = shared.0.lock().unwrap();
+                                    st.stream_id = new_id;
+                                    st.seq = 0;
+                                    st.stream_announced = false;
+                                    st.in_flight.clear();
+                                    st.kf_req_gen = st.kf_req_gen.saturating_add(1);
+                                }
+                                if tx
+                                    .blocking_send(StreamOutput::EncoderApi(encoder.api_name()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        if tx
+                            .blocking_send(StreamOutput::GeometryChanged {
+                                rect: cur_rect,
+                                modes_json: modes_msg.to_string(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else {
+                        let mut st = shared.0.lock().unwrap();
+                        st.kf_req_gen = st.kf_req_gen.saturating_add(1);
+                    }
+                    continue;
+                }
+                Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
+                    if !wait_interruptible(&shared, Duration::from_millis(750)) {
+                        return;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    if !wait_interruptible(&shared, Duration::from_millis(250)) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+
         let cap_t0 = Instant::now();
-        let frame_res = capture.next_frame(100);
+        let frame_res = capture.as_mut().unwrap().next_frame(100);
         let cap_ms = cap_t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut use_cached_for_kf = false;
+        let mut use_cached_for_priming = false;
         let frame = match frame_res {
             Ok(Some(f)) => {
                 lock_notified = false;
@@ -1919,11 +2269,19 @@ fn run_stream_worker(
             Ok(None) => {
                 if force_key && last_frame.is_some() {
                     use_cached_for_kf = true;
+                } else if priming_retries > 0 && last_frame.is_some() {
+                    priming_retries -= 1;
+                    use_cached_for_priming = true;
                 }
                 None
             }
             Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
+                // Drop old capture handle FIRST so DXGI releases IDXGIOutputDuplication before reopen.
+                capture = None;
+                last_frame = None;
+                empty_polls_without_frame = 0;
                 if !lock_notified {
+                    hub.log("capture hit AccessDenied/SessionDisconnected; dropping duplication");
                     lock_notified = true;
                     if tx
                         .blocking_send(StreamOutput::Notice {
@@ -1939,125 +2297,21 @@ fn run_stream_worker(
                 if !wait_interruptible(&shared, Duration::from_millis(750)) {
                     return;
                 }
-                let (new_rect, modes_msg) = {
-                    let mut disp = hub.display.lock().unwrap();
-                    disp.refresh();
-                    let (_, r) = disp.resolve_selection(&monitor_name);
-                    (r, disp.modes_message(&monitor_name))
-                };
-                if let Ok(reopened) = open_capture_source(
-                    &monitor_name,
-                    new_rect,
-                    hub.cfg.synthetic,
-                    Arc::clone(&cursors),
-                ) {
-                    capture = reopened;
-                    last_frame = None;
-                    let (nw, nh) = capture.dimensions();
-                    if (nw, nh) != (enc_w, enc_h) || new_rect != cur_rect {
-                        cur_rect = new_rect;
-                        if (nw, nh) != (enc_w, enc_h) {
-                            if let Ok(new_enc) =
-                                open_video_encoder(nw, nh, fps, cur_br, hub.cfg.synthetic)
-                            {
-                                encoder = new_enc;
-                                enc_w = nw;
-                                enc_h = nh;
-                                let new_id = hub.next_stream_id();
-                                {
-                                    let mut st = shared.0.lock().unwrap();
-                                    st.stream_id = new_id;
-                                    st.seq = 0;
-                                    st.stream_announced = false;
-                                    st.in_flight.clear();
-                                    st.kf_req_gen = st.kf_req_gen.saturating_add(1);
-                                }
-                                if tx
-                                    .blocking_send(StreamOutput::EncoderApi(encoder.api_name()))
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        if tx
-                            .blocking_send(StreamOutput::GeometryChanged {
-                                rect: cur_rect,
-                                modes_json: modes_msg.to_string(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    } else {
-                        let mut st = shared.0.lock().unwrap();
-                        st.kf_req_gen = st.kf_req_gen.saturating_add(1);
-                    }
-                }
                 continue;
             }
             Err(CaptureError::AccessLost) => {
+                // Drop old capture handle FIRST so DuplicateOutput never fails with E_INVALIDARG.
+                hub.log("capture hit AccessLost; dropping duplication and reopening");
+                capture = None;
+                last_frame = None;
+                empty_polls_without_frame = 0;
                 if !wait_interruptible(&shared, Duration::from_millis(100)) {
                     return;
                 }
-                let (new_rect, modes_msg) = {
-                    let mut disp = hub.display.lock().unwrap();
-                    disp.refresh();
-                    let (_, r) = disp.resolve_selection(&monitor_name);
-                    (r, disp.modes_message(&monitor_name))
-                };
-                if let Ok(reopened) = open_capture_source(
-                    &monitor_name,
-                    new_rect,
-                    hub.cfg.synthetic,
-                    Arc::clone(&cursors),
-                ) {
-                    capture = reopened;
-                    last_frame = None;
-                    let (nw, nh) = capture.dimensions();
-                    if (nw, nh) != (enc_w, enc_h) || new_rect != cur_rect {
-                        cur_rect = new_rect;
-                        if (nw, nh) != (enc_w, enc_h) {
-                            if let Ok(new_enc) =
-                                open_video_encoder(nw, nh, fps, cur_br, hub.cfg.synthetic)
-                            {
-                                encoder = new_enc;
-                                enc_w = nw;
-                                enc_h = nh;
-                                let new_id = hub.next_stream_id();
-                                {
-                                    let mut st = shared.0.lock().unwrap();
-                                    st.stream_id = new_id;
-                                    st.seq = 0;
-                                    st.stream_announced = false;
-                                    st.in_flight.clear();
-                                    st.kf_req_gen = st.kf_req_gen.saturating_add(1);
-                                }
-                                if tx
-                                    .blocking_send(StreamOutput::EncoderApi(encoder.api_name()))
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        if tx
-                            .blocking_send(StreamOutput::GeometryChanged {
-                                rect: cur_rect,
-                                modes_json: modes_msg.to_string(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    } else {
-                        let mut st = shared.0.lock().unwrap();
-                        st.kf_req_gen = st.kf_req_gen.saturating_add(1);
-                    }
-                }
                 continue;
             }
-            Err(_) => {
+            Err(e) => {
+                hub.log(&format!("capture error: {e}"));
                 if !wait_interruptible(&shared, Duration::from_millis(250)) {
                     return;
                 }
@@ -2073,56 +2327,86 @@ fn run_stream_worker(
                 }
             }
             if f.changed {
-                if (f.width, f.height) != (enc_w, enc_h) {
-                    // Live dimension change (e.g. display rotation/mode change detected mid-capture).
-                    last_frame = None;
-                    let (new_rect, modes_msg) = {
-                        let mut disp = hub.display.lock().unwrap();
-                        disp.refresh();
-                        let (_, r) = disp.resolve_selection(&monitor_name);
-                        (r, disp.modes_message(&monitor_name))
-                    };
-                    match open_video_encoder(f.width, f.height, fps, cur_br, hub.cfg.synthetic) {
-                        Ok(new_enc) => {
-                            encoder = new_enc;
-                            enc_w = f.width;
-                            enc_h = f.height;
-                            cur_rect = new_rect;
-                            let new_id = hub.next_stream_id();
-                            {
-                                let mut st = shared.0.lock().unwrap();
-                                st.stream_id = new_id;
-                                st.seq = 0;
-                                st.stream_announced = false;
-                                st.in_flight.clear();
-                                st.kf_req_gen = st.kf_req_gen.saturating_add(1);
-                                kf_gen = st.kf_req_gen;
-                            }
-                            stream_id = new_id;
-                            force_key = true;
-                            if tx
-                                .blocking_send(StreamOutput::EncoderApi(encoder.api_name()))
-                                .is_err()
-                                || tx
-                                    .blocking_send(StreamOutput::GeometryChanged {
-                                        rect: cur_rect,
-                                        modes_json: modes_msg.to_string(),
-                                    })
-                                    .is_err()
-                            {
-                                return;
-                            }
-                            live_frame = Some(f);
-                        }
-                        Err(_) => continue,
-                    }
-                } else {
-                    live_frame = Some(f);
-                }
+                live_frame = Some(f);
             } else if force_key && last_frame.is_some() {
                 use_cached_for_kf = true;
+            } else if priming_retries > 0 && last_frame.is_some() {
+                priming_retries -= 1;
+                use_cached_for_priming = true;
+            }
+        }
+
+        // Static-desktop connect/reopen fix: fresh DXGI returns LastPresentTime == 0 with a black
+        // surface on poll 0 and WAIT_TIMEOUT thereafter. If DXGI has not produced a live frame
+        // within ~150-200 ms, grab a one-shot GDI BitBlt initial snapshot so the viewer gets a
+        // real keyframe immediately instead of sitting blank.
+        if live_frame.is_none() && last_frame.is_none() {
+            empty_polls_without_frame = empty_polls_without_frame.saturating_add(1);
+            if empty_polls_without_frame >= 2 {
+                empty_polls_without_frame = 0;
+                match grab_screen_snapshot(cur_rect, hub.cfg.synthetic) {
+                    Ok(snap) => {
+                        hub.log("capture: static desktop at start — using one-shot GDI snapshot");
+                        live_frame = Some(snap);
+                    }
+                    Err(CaptureError::Unsupported(_)) => {}
+                    Err(e) => {
+                        hub.log(&format!("capture: initial GDI snapshot failed: {e}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(f) = live_frame.take() {
+            empty_polls_without_frame = 0;
+            if (f.width, f.height) != (enc_w, enc_h) {
+                // Live dimension change (e.g. display rotation/mode change detected mid-capture).
+                last_frame = None;
+                let (new_rect, modes_msg) = {
+                    let mut disp = hub.display.lock().unwrap();
+                    disp.refresh();
+                    let (_, r) = disp.resolve_selection(&monitor_name);
+                    (r, disp.modes_message(&monitor_name))
+                };
+                match open_and_log_encoder(&hub, &stop_flag, f.width, f.height, fps, cur_br) {
+                    Ok(new_enc) => {
+                        encoder = new_enc;
+                        enc_w = f.width;
+                        enc_h = f.height;
+                        cur_rect = new_rect;
+                        let new_id = hub.next_stream_id();
+                        {
+                            let mut st = shared.0.lock().unwrap();
+                            st.stream_id = new_id;
+                            st.seq = 0;
+                            st.stream_announced = false;
+                            st.in_flight.clear();
+                            st.kf_req_gen = st.kf_req_gen.saturating_add(1);
+                            kf_gen = st.kf_req_gen;
+                        }
+                        stream_id = new_id;
+                        force_key = true;
+                        if tx
+                            .blocking_send(StreamOutput::EncoderApi(encoder.api_name()))
+                            .is_err()
+                            || tx
+                                .blocking_send(StreamOutput::GeometryChanged {
+                                    rect: cur_rect,
+                                    modes_json: modes_msg.to_string(),
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                        live_frame = Some(f);
+                    }
+                    Err(e) => {
+                        hub.log(&format!("encoder resize open failed: {e}"));
+                        continue;
+                    }
+                }
             } else {
-                continue;
+                live_frame = Some(f);
             }
         }
 
@@ -2135,10 +2419,10 @@ fn run_stream_worker(
                 bgra: f.bgra,
             });
             res
-        } else if use_cached_for_kf {
+        } else if use_cached_for_kf || use_cached_for_priming {
             if let Some(ref cf) = last_frame {
                 if (cf.width, cf.height) == (enc_w, enc_h) {
-                    encoder.encode_bgra(&cf.bgra, cf.stride, now_us(), true)
+                    encoder.encode_bgra(&cf.bgra, cf.stride, now_us(), use_cached_for_kf)
                 } else {
                     continue;
                 }
@@ -2150,13 +2434,39 @@ fn run_stream_worker(
         };
 
         let aus = match encode_res {
-            Ok(v) if v.is_empty() => continue,
-            Ok(v) => v,
+            Ok(v) if v.is_empty() => {
+                consecutive_enc_errors = 0;
+                // A pipelined async HW MFT requested another input before emitting output;
+                // ensure a static screen still flushes out the latest frame promptly.
+                priming_retries = 2;
+                continue;
+            }
+            Ok(v) => {
+                consecutive_enc_errors = 0;
+                priming_retries = 0;
+                v
+            }
             Err(enc_err) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
+                if consecutive_enc_errors == 1 || consecutive_enc_errors % 10 == 0 {
+                    hub.log(&format!(
+                        "encode error ({}, count={consecutive_enc_errors}): {enc_err}",
+                        encoder.detail()
+                    ));
+                }
                 // Mid-stream HW encoder failure: fall back to software Media Foundation encoder.
                 if encoder.api_name() == "mf" {
-                    if let Ok(sw_enc) = open_software_video_encoder(enc_w, enc_h, fps, cur_br) {
+                    if let Ok(mut sw_enc) = open_software_video_encoder(enc_w, enc_h, fps, cur_br) {
+                        sw_enc.set_stop_flag(Arc::clone(&stop_flag));
+                        hub.log(&format!(
+                            "HW encoder failed mid-stream ({enc_err}); switched to {}",
+                            sw_enc.detail()
+                        ));
                         encoder = sw_enc;
+                        consecutive_enc_errors = 0;
                         let new_id = hub.next_stream_id();
                         {
                             let mut st = shared.0.lock().unwrap();
@@ -2179,6 +2489,28 @@ fn run_stream_worker(
                                 .is_err()
                         {
                             return;
+                        }
+                        continue;
+                    }
+                } else if consecutive_enc_errors >= 3 {
+                    // Software encoder wedged: recreate it fresh with a new stream ID instead of
+                    // looping silently on a broken MFT forever.
+                    if let Ok(mut sw_enc) = open_software_video_encoder(enc_w, enc_h, fps, cur_br) {
+                        sw_enc.set_stop_flag(Arc::clone(&stop_flag));
+                        hub.log(&format!(
+                            "recreated {} after {consecutive_enc_errors} consecutive errors",
+                            sw_enc.detail()
+                        ));
+                        encoder = sw_enc;
+                        consecutive_enc_errors = 0;
+                        let new_id = hub.next_stream_id();
+                        {
+                            let mut st = shared.0.lock().unwrap();
+                            st.stream_id = new_id;
+                            st.seq = 0;
+                            st.stream_announced = false;
+                            st.in_flight.clear();
+                            st.kf_req_gen = st.kf_req_gen.saturating_add(1);
                         }
                         continue;
                     }
@@ -2373,7 +2705,11 @@ mod tests {
             }),
             Condvar::new(),
         ));
-        let pipe = StreamPipeline { shared, join: None };
+        let pipe = StreamPipeline {
+            shared,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            join: None,
+        };
         pipe.on_ack(7, 5);
         {
             let st = pipe.shared.0.lock().unwrap();
@@ -2399,5 +2735,58 @@ mod tests {
         assert!(!tmp_p.exists(), "LegacyUpload::drop must unlink unfinished .part");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_pipeline_sets_stop_flag_on_stop_async() {
+        let auth = AuthStore::memory_only("testpass1234").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "darpan-session-stopflag-test-{}",
+            crate::hex_encode(&random_bytes::<6>())
+        ));
+        let cfg = HostConfig {
+            synthetic: true,
+            synthetic_size: (320, 180),
+            data_dir: dir.clone(),
+            listening_port: 0,
+            fs_backend: FsBackend::host_default(),
+        };
+        let hub = HostHub::new(cfg, auth);
+        let cursors = Arc::new(Mutex::new(CursorCache::new()));
+        let (pipe, rx) = StreamPipeline::spawn(
+            Arc::clone(&hub),
+            1,
+            "SYNTH-1".into(),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 180,
+            },
+            30,
+            0,
+            cursors,
+        );
+        let flag = Arc::clone(&pipe.stop_flag);
+        assert!(!flag.load(Ordering::Acquire));
+        let mut streamer = Some(pipe);
+        let mut frame_rx = Some(rx);
+        stop_stream(&mut streamer, &mut frame_rx).await;
+        assert!(flag.load(Ordering::Acquire));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_ctrl_and_best_effort_respect_closed_channel() {
+        let (tx, mut rx) = mpsc::channel::<Message>(2);
+        assert!(send_ctrl(&tx, Message::Text("a".into())).await);
+        assert!(try_send_ctrl_best_effort(&tx, Message::Text("b".into())));
+        // Channel full: best-effort drops without blocking or erroring.
+        assert!(try_send_ctrl_best_effort(&tx, Message::Text("c".into())));
+        assert_eq!(rx.recv().await, Some(Message::Text("a".into())));
+        assert_eq!(rx.recv().await, Some(Message::Text("b".into())));
+        drop(rx);
+        assert!(!try_send_ctrl_best_effort(&tx, Message::Text("d".into())));
+        assert!(!send_ctrl(&tx, Message::Text("e".into())).await);
     }
 }
