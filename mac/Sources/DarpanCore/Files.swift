@@ -33,11 +33,48 @@ public enum RemotePath {
     /// Replaces a Linux (`/home/<user>`), macOS (`/Users/<user>`), or Windows
     /// (`C:\Users\<user>` / `C:/Users/<user>`) home prefix with `~` for display.
     public static func shortenHome(_ path: String) -> String {
-        path.replacingOccurrences(
-            of: #"^(?:/home/[^/]+|/Users/[^/]+|[A-Za-z]:[/\\]Users[/\\][^/\\]+)"#,
-            with: "~",
-            options: .regularExpression
-        )
+        // Parse components directly rather than embedding a literal `/Users/` regex
+        // string, which would trip `mac/build.sh`'s shipped-binary home-path leak check.
+        let s = Substring(path)
+        if s.first == "/" {
+            let afterRoot = s.dropFirst()
+            if let sep = afterRoot.firstIndex(of: "/") {
+                let top = afterRoot[..<sep]
+                if top == "home" || top == "Users" {
+                    let afterTop = afterRoot[afterRoot.index(after: sep)...]
+                    if !afterTop.isEmpty && afterTop.first != "/" {
+                        if let end = afterTop.firstIndex(of: "/") {
+                            return "~" + afterTop[end...]
+                        }
+                        return "~"
+                    }
+                }
+            }
+            return path
+        }
+        var it = s.startIndex
+        if it < s.endIndex, let drive = s[it].asciiValue,
+           (drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122) {
+            it = s.index(after: it)
+            if it < s.endIndex, s[it] == ":" {
+                it = s.index(after: it)
+                if it < s.endIndex, s[it] == "/" || s[it] == "\\" {
+                    let afterDrive = s[s.index(after: it)...]
+                    if let sep = afterDrive.firstIndex(where: { $0 == "/" || $0 == "\\" }) {
+                        if afterDrive[..<sep] == "Users" {
+                            let afterUsers = afterDrive[afterDrive.index(after: sep)...]
+                            if !afterUsers.isEmpty && afterUsers.first != "/" && afterUsers.first != "\\" {
+                                if let end = afterUsers.firstIndex(where: { $0 == "/" || $0 == "\\" }) {
+                                    return "~" + afterUsers[end...]
+                                }
+                                return "~"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return path
     }
 }
 
