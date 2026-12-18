@@ -13,6 +13,7 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
     private let onOpenWindow: (() -> Void)?
 
     private var statusItem: NSStatusItem?
+    private lazy var statusIcon = StatusBarIcon.make(accessibilityDescription: displayName)
     private var menu = NSMenu()
     private var bag = Set<AnyCancellable>()
 
@@ -57,10 +58,8 @@ public final class HostStatusMenu: NSObject, NSMenuDelegate {
     private func updateButtonAppearance() {
         guard let button = statusItem?.button else { return }
         let viewers = host.sessions.count
-        let symbolName = host.isSharing ? (viewers > 0 ? "display.and.arrow.down" : "display") : "display"
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: displayName) {
-            img.isTemplate = true
-            button.image = img
+        if button.image !== statusIcon {
+            button.image = statusIcon
         }
         button.title = viewers > 0 ? " \(viewers)" : ""
         button.toolTip = host.isSharing

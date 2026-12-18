@@ -15,6 +15,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private let onQuit: () -> Void
 
     private var statusItem: NSStatusItem?
+    private lazy var statusIcon = StatusBarIcon.make(accessibilityDescription: AppInfo.name)
     private var popover: NSPopover?
     private var active = false
     private var bag = Set<AnyCancellable>()
@@ -121,10 +122,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private func updateButtonAppearance() {
         guard let button = statusItem?.button else { return }
         let viewers = host.sessions.count
-        let symbolName = (host.isSharing && viewers > 0) ? "display.and.arrow.down" : "display"
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: AppInfo.name) {
-            img.isTemplate = true
-            button.image = img
+        if button.image !== statusIcon {
+            button.image = statusIcon
         }
         button.title = (host.isSharing && viewers > 0) ? " \(viewers)" : ""
         button.toolTip = host.isSharing
