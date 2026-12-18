@@ -74,7 +74,10 @@ final class Session: NSObject {
         window = NSWindow(contentRect: content.frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: true)
         super.init()
-        client = Client(address: address, sink: video, proxy: proxy)
+        let diag: ((String) -> Void)? = logStats ? { line in
+            FileHandle.standardError.write(Data((String(format: "[stats %.3f] ", Clock.nowMs() / 1000) + line + "\n").utf8))
+        } : nil
+        client = Client(address: address, sink: video, proxy: proxy, diag: diag)
         client.delegate = self
         keyboard = KeyboardCapture(video: video)
         clipboard = ClipboardSync { [weak self] text in self?.client.send(Msg.clip(text)) }
@@ -423,19 +426,23 @@ final class Session: NSObject {
         if NSApp.isActive && window.isKeyWindow { clipboard.poll() }   // the Mac's clipboard goes to the computer in front
         guard computer.prefs.showStats || logStats else { return }
         let s = client.takeStats()
-        var text = Self.statsText(s)
         let a = player.buffer.stats
-        if player.buffer.idleMs < 2000 {
-            text += String(format: "\naudio buffer %.0f ms (target %.0f)  underruns %d", a.depth * 1000, a.target * 1000, a.underruns)
+        let audioLine: String? = player.buffer.idleMs < 2000
+            ? String(format: "audio buffer %.0f ms (target %.0f)  underruns %d", a.depth * 1000, a.target * 1000, a.underruns)
+            : nil
+        if computer.prefs.showStats {
+            var text = Self.statsText(s)
+            if let audioLine { text += "\n" + audioLine }
+            content.stats.text = text
         }
-        if computer.prefs.showStats { content.stats.text = text }
         if logStats && ticks % 20 == 0, client.proxy != nil {
             Tailnet.shared.path(to: address.host) { p in
                 FileHandle.standardError.write(Data("tailnet path: \(p ?? "unknown")\n".utf8))
             }
         }
         if logStats && ticks % 4 == 0 {
-            FileHandle.standardError.write(Data((text.replacingOccurrences(of: "\n", with: " | ") + "\n").utf8))
+            let line = String(format: "[stats %.3f] ", Clock.nowMs() / 1000) + s.logLine(audio: audioLine) + "\n"
+            FileHandle.standardError.write(Data(line.utf8))
         }
     }
 
@@ -568,7 +575,7 @@ final class Session: NSObject {
             if let t = uploadToasts[name] { toasts.update(t, text: text) } else { uploadToasts[name] = toasts.show(text, ttl: nil) }
         case .done(let name, let path):
             if let t = uploadToasts.removeValue(forKey: name) { toasts.remove(t) }
-            toasts.show("Saved to " + path.replacingOccurrences(of: #"^/home/[^/]+"#, with: "~", options: .regularExpression))
+            toasts.show("Saved to " + RemotePath.shortenHome(path))
         case .failed(let name, let reason):
             if let t = uploadToasts.removeValue(forKey: name) { toasts.remove(t) }
             toasts.show("Couldn’t send \(name): \(reason)", error: true, ttl: 6)
@@ -738,12 +745,14 @@ extension Session: ClientDelegate {
             ownName = w.hostName ?? address.shortName
             window.title = settings.title(address.origin, original: ownName)
             caps = w.caps
+            model.hostEncoder = w.encoder
             if files != nil { client.requestFiles() }        // a new session: a new token
             if !wasConnected { sizeWindow(for: w.screen) }
             fitAsked = nil                                    // a new host session: ask again if need be
         case .stream(let s):
             video.streamSize = CGSize(width: s.width, height: s.height)
             model.stream = s
+            if !s.encoder.isEmpty { model.hostEncoder = s.encoder }
             followPictureNow()
         case .screen:
             break                                         // a new stream follows

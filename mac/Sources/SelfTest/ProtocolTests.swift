@@ -221,12 +221,75 @@ func protocolTests() {
         eq(soft.encoding, "On the processor (no GPU)", "software")
         eq(soft.picture, "2560×1440, 30 fps", "software runs at 30 fps at most")
         eq(soft.bitrate, nil, "no stats yet")
-        eq(soft.notes.count, 1, "one note for software: no GPU at all")
+        eq(soft.notes, ["The remote computer is encoding on its processor: its GPU isn't available right now."],
+           "one generic note for software: no GPU at all")
         let old = InEffect(stream: s(420, nil), targetKbps: 12000, chosenKbps: 30000, fullGPU: false, decodesFullColour: false)
         eq(old.encoding, "On the GPU", "a host without `api`")
         eq(old.notes, [], "no 4:4:4 note when this Mac can't decode it")
         eq(InEffect(stream: s(420, nil, enc: "x264"), targetKbps: nil, chosenKbps: 15000, fullGPU: false,
                     decodesFullColour: true).encoding, "On the processor (no GPU)", "x264 without `api`: software")
+
+        // Windows (Media Foundation) and macOS (VideoToolbox) hosts: clear API labels, no Linux-only warnings.
+        let winHW = InEffect(stream: s(420, "mf", enc: "mf"), targetKbps: 30000, chosenKbps: 30000, fullGPU: true, decodesFullColour: true)
+        eq(winHW.encoding, "On the GPU (Media Foundation)", "Windows HW MF")
+        eq(winHW.notes, [], "no 4:4:4 or More GPU warning on Windows MF")
+        let winSW = InEffect(stream: s(420, "software", enc: "mf"), targetKbps: 15000, chosenKbps: 30000, fullGPU: true, decodesFullColour: true)
+        eq(winSW.encoding, "On the processor (no GPU)", "Windows SW MF")
+        eq(winSW.notes, ["The remote computer is encoding on its processor: its GPU isn't available right now."],
+           "Windows SW fallback wording is OS-neutral")
+        let macHW = InEffect(stream: s(420, "videotoolbox", enc: "videotoolbox"), targetKbps: 30000, chosenKbps: 30000, fullGPU: true, decodesFullColour: true)
+        eq(macHW.encoding, "On the GPU (VideoToolbox)", "macOS HW VideoToolbox")
+        eq(macHW.notes, [], "no 4:4:4 warning on VideoToolbox")
+        eq(InEffect(stream: s(420, "vt", enc: "vt"), targetKbps: nil, chosenKbps: 50000, fullGPU: false, decodesFullColour: true).notes,
+           [], "no 4:4:4 warning on vt alias")
+        check(InEffect.supportsFullGPU(encoder: "nvenc", api: "vulkan"), "Linux NVENC supports More GPU")
+        check(InEffect.supportsFullGPU(encoder: "x264", api: "software"), "Linux x264 keeps More GPU toggle")
+        check(!InEffect.supportsFullGPU(encoder: "mf", api: "mf"), "Windows MF hides More GPU")
+        check(!InEffect.supportsFullGPU(encoder: "mf", api: "software"), "Windows SW hides More GPU")
+        check(!InEffect.supportsFullGPU(encoder: "videotoolbox", api: "videotoolbox"), "macOS hides More GPU")
+        check(!InEffect.supportsFullGPU(encoder: nil, api: nil), "unknown encoder hides More GPU")
+        check(InEffect.isWindowsHost(encoder: "mf", api: nil), "mf welcome identifies Windows host")
+        check(InEffect.isWindowsHost(encoder: "mf", api: "software"), "mf SW still identifies Windows host")
+        check(!InEffect.isWindowsHost(encoder: "nvenc", api: "vulkan"), "nvenc is not Windows host")
+        check(!InEffect.isWindowsHost(encoder: "videotoolbox", api: "videotoolbox"), "videotoolbox is not Windows host")
+    }
+
+    section("remote home path shortening") {
+        let u = "alice"
+        eq(RemotePath.shortenHome("/home/" + u + "/Desktop/file.pdf"), "~/Desktop/file.pdf", "Linux home")
+        eq(RemotePath.shortenHome("/home/" + u), "~", "Linux home root")
+        eq(RemotePath.shortenHome("/Users/" + u + "/Desktop/file.pdf"), "~/Desktop/file.pdf", "macOS home")
+        eq(RemotePath.shortenHome("/Users/" + u), "~", "macOS home root")
+        eq(RemotePath.shortenHome(#"C:\Users\"# + u + #"\Desktop\file.pdf"#), #"~\Desktop\file.pdf"#, "Windows backslash home")
+        eq(RemotePath.shortenHome(#"C:\Users\"# + u + #" smith\Downloads\a.zip"#), #"~\Downloads\a.zip"#, "Windows home with space")
+        eq(RemotePath.shortenHome(#"D:\Users\"# + u), "~", "Windows home root")
+        eq(RemotePath.shortenHome("D:/Users/" + u + "/Desktop/a.txt"), "~/Desktop/a.txt", "Windows forward-slash home")
+        eq(RemotePath.shortenHome("/tmp/a.txt"), "/tmp/a.txt", "non-home Unix path unchanged")
+        eq(RemotePath.shortenHome(#"C:\Temp\a.txt"#), #"C:\Temp\a.txt"#, "non-home Windows path unchanged")
+        eq(RemotePath.shortenHome(#"C:\Users\"#), #"C:\Users\"#, "incomplete Windows Users path unchanged")
+    }
+
+    section("stats diagnostic log line") {
+        var st = Client.Stats()
+        st.stream = Client.StreamInfo(id: 2, width: 1920, height: 1200, fps: 60, encoder: "mf", chroma: 420, api: "mf")
+        st.fps = 59.6
+        st.mbps = 12.34
+        st.rtt = 18.2
+        st.latency = 29.4
+        st.decodeMs = 1.75
+        st.hardwareDecoder = true
+        st.framesTotal = 420
+        st.host = Client.HostStats(fps: 60, kbps: 12000, captureMs: 3.1, encodeMs: 8.4, targetKbps: 15000, rtt: 18.0, queueMs: 2.5)
+        let line = st.logLine(audio: "audio buffer 40 ms (target 40)  underruns 0")
+        check(line.contains("1920x1200 mf api=mf 60fps"), "stream + api: \(line)")
+        check(line.contains("video=12.34M target=15.0M"), "bitrate: \(line)")
+        check(line.contains("rtt=18.2ms lat=29.4ms"), "rtt/lat: \(line)")
+        check(line.contains("dec=1.75ms hw=1 cap=3.1ms enc=8.4ms q=2.5ms"), "decode/host/q: \(line)")
+        check(line.contains("frames=420"), "framesTotal: \(line)")
+        check(line.contains("audio buffer 40 ms"), "audio suffix: \(line)")
+
+        let empty = Client.Stats().logLine()
+        check(empty.contains("hw=0") && empty.contains("frames=0") && empty.contains("rtt=-ms"), "empty stats line: \(empty)")
     }
 
     section("clock sync and latency") {

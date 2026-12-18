@@ -114,7 +114,7 @@ public final class Client {
         public let encoder: String
         /// 444 for full colour (with the `h264-444` capability), else 420.
         public var chroma = 420
-        /// How the host encodes: "vulkan", "cuda" or "software" (nil from hosts before 1.4.1).
+        /// How the host encodes: "vulkan", "cuda", "mf", "videotoolbox" or "software" (nil from hosts before 1.4.1).
         public var api: String?
 
         public init(id: UInt16, width: Int, height: Int, fps: Int, encoder: String, chroma: Int = 420, api: String? = nil) {
@@ -195,6 +195,12 @@ public final class Client {
         public let targetKbps: Double
         public let rtt: Double
         public let queueMs: Double
+
+        public init(fps: Double, kbps: Double, captureMs: Double, encodeMs: Double,
+                    targetKbps: Double, rtt: Double, queueMs: Double) {
+            self.fps = fps; self.kbps = kbps; self.captureMs = captureMs; self.encodeMs = encodeMs
+            self.targetKbps = targetKbps; self.rtt = rtt; self.queueMs = queueMs
+        }
     }
 
     public enum Upload: Equatable {
@@ -233,6 +239,25 @@ public final class Client {
         public var host: HostStats?
         public var hardwareDecoder = false
         public var framesTotal = 0
+
+        public init() {}
+
+        /// Single-line diagnostic summary for `DARPAN_LOG_STATS=1` (includes `api`, `q`, `framesTotal`).
+        public func logLine(audio: String? = nil) -> String {
+            func f(_ v: Double?, _ spec: String) -> String { v.map { String(format: spec, $0) } ?? "-" }
+            var parts: [String] = []
+            if let st = stream {
+                parts.append("\(st.width)x\(st.height) \(st.encoder) api=\(st.api ?? "-")\(st.chroma == 444 ? " 4:4:4" : "") \(Int(fps.rounded()))fps")
+            }
+            parts.append(String(format: "video=%.2fM", mbps)
+                         + (host.map { String(format: " target=%.1fM", $0.targetKbps / 1000) } ?? ""))
+            parts.append("rtt=\(f(rtt, "%.1f"))ms lat=\(f(latency, "%.1f"))ms")
+            parts.append(String(format: "dec=%.2fms hw=%d", decodeMs, hardwareDecoder ? 1 : 0)
+                         + (host.map { String(format: " cap=%.1fms enc=%.1fms q=%.1fms", $0.captureMs, $0.encodeMs, $0.queueMs) } ?? ""))
+            parts.append("frames=\(framesTotal)")
+            if let audio, !audio.isEmpty { parts.append(audio) }
+            return parts.joined(separator: " | ")
+        }
     }
 
     public let address: HostAddress
@@ -298,11 +323,13 @@ public final class Client {
     private weak var audioSink: AudioSink?
 
     private let uploads: Uploader
+    private let diag: ((String) -> Void)?
 
-    public init(address: HostAddress, sink: VideoSink, proxy: SOCKSProxy? = nil) {
+    public init(address: HostAddress, sink: VideoSink, proxy: SOCKSProxy? = nil, diag: ((String) -> Void)? = nil) {
         self.address = address
         self.proxy = proxy
         self.sink = sink
+        self.diag = diag
         uploads = Uploader()
         decoder = H264Decoder { [weak self] frame, image, status in
             self?.decoded(frame, image, status)
@@ -337,6 +364,7 @@ public final class Client {
     /// User-initiated: close the session, no reconnect.
     public func disconnect() {
         queue.async {
+            self.diag?("disconnect: user")
             self.generation += 1
             self.teardown()
             self.publish(.idle)
@@ -514,6 +542,7 @@ public final class Client {
         helloSeen = false
         deniedWith = nil
         byeReason = nil
+        diag?("connect: initial=\(initial) retry=\(retry)")
         let ws = WebSocket(url: address.webSocketURL, userAgent: Self.userAgent, proxy: proxy, queue: queue) { [weak self] e in
             guard let self, self.generation == gen else { return }
             self.handle(e)
@@ -530,6 +559,7 @@ public final class Client {
         switch e {
         case .ready:
             lastInbound = Clock.nowMs()
+            diag?("ws ready")
         case .waiting(let err):
             // Network.framework would keep retrying; on the first attempt a definite answer
             // is better than a spinner. Reconnects wait (Wi-Fi coming back, etc.).
@@ -557,6 +587,7 @@ public final class Client {
 
     /// The current attempt failed before sign-in completed.
     private func attemptFailed(_ f: Failure) {
+        diag?("attempt failed: \(Self.failureSummary(f)) everConnected=\(everConnected)")
         generation += 1
         teardown()
         if everConnected {
@@ -569,6 +600,7 @@ public final class Client {
     private func ended(code: UInt16?, error: NWError?) {
         generation += 1
         let wasAuthed = authed
+        diag?("closed: code=\(code.map(String.init) ?? "-") err=\(error.map(Self.errorSummary) ?? "-") wasAuthed=\(wasAuthed) everConnected=\(everConnected)")
         teardown()
         if let f = deniedWith { publish(.failed(f)); return }
         switch code {
@@ -597,6 +629,7 @@ public final class Client {
         guard !screensOff else { reconnectHeld = true; return }   // until a screen wakes
         let delay = min(10, 0.4 * pow(2, Double(min(retry, 10))))
         retry += 1
+        diag?("reconnect: delay=\(String(format: "%.1f", delay))s attempt=\(retry) restarting=\(hostRestarting)")
         let gen = generation
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.generation == gen else { return }
@@ -764,9 +797,11 @@ public final class Client {
             guard let w = o.int("w"), let h = o.int("h"), w > 0, h > 0 else { return nil }
             return DisplayMode(w, h)
         }
+        let caps = (m["caps"] as? [Any])?.compactMap { $0 as? String } ?? []
+        diag?("connected: enc=\(m.string("enc") ?? "-") caps=\(caps.joined(separator: ","))")
         emit(.welcome(Welcome(sid: m.string("sid") ?? "", hostName: helloHost, screen: screen, encoder: m.string("enc"),
                               gpu: m.string("gpu"), url: m.string("url"),
-                              caps: (m["caps"] as? [Any])?.compactMap { $0 as? String } ?? [])))
+                              caps: caps)))
         if keyIsNew, let key {
             keyIsNew = false
             emit(.authenticated(key))
@@ -864,7 +899,9 @@ public final class Client {
     private func tick() {
         guard authed else { return }
         let limit: Double = wantVideo ? 6000 : 30_000
-        if Clock.nowMs() - lastInbound > limit {   // three pongs missing: the connection is dead
+        let idleMs = Clock.nowMs() - lastInbound
+        if idleMs > limit {   // three pongs missing: the connection is dead
+            diag?("watchdog: no inbound for \(Int(idleMs))ms (limit \(Int(limit))ms)")
             ended(code: nil, error: nil)
             return
         }
@@ -892,6 +929,7 @@ public final class Client {
         lock.lock()
         counters.stream = info
         lock.unlock()
+        diag?("stream: id=\(info.id) \(info.width)x\(info.height)@\(info.fps) enc=\(info.encoder) api=\(info.api ?? "-") chroma=\(info.chroma)")
         emit(.stream(info))
     }
 
@@ -921,9 +959,9 @@ public final class Client {
         case .skipped:
             ack(h.stream, h.seq)
             if decoder.needKey { wantKeyFrame(urgent: false) }
-        case .failed:
+        case .failed(let st):
             ack(h.stream, h.seq)
-            decodeFailed()
+            decodeFailed(status: st, seq: h.seq, isKey: h.isKey)
         }
     }
 
@@ -947,11 +985,11 @@ public final class Client {
         lock.unlock()
         s?.send(text: Msg.ack(stream: f.stream, seq: f.seq))
         if status != noErr {
-            queue.async { [weak self] in self?.decodeFailed() }
+            queue.async { [weak self] in self?.decodeFailed(status: status, seq: f.seq, isKey: f.isKey) }
         }
     }
 
-    private func decodeFailed() {
+    private func decodeFailed(status: OSStatus, seq: UInt32, isKey: Bool) {
         guard authed else { return }
         let now = Clock.nowMs()
         if now - lastDecodeError > 250 {             // one burst counts once
@@ -961,6 +999,7 @@ public final class Client {
                 emit(.notice("The video keeps failing to decode. Still trying…", error: true))
             }
         }
+        diag?("decode error: status=\(status) seq=\(seq) key=\(isKey) burst10s=\(decodeErrors.count)")
         lastDecodeError = now
         if !decoder.needKey { needKeySince = now }
         decoder.requireKeyFrame()
@@ -974,7 +1013,35 @@ public final class Client {
         if !urgent && now - needKeySince < 300 { return }
         guard now - lastKeyRequest >= 1000 else { return }
         lastKeyRequest = now
+        diag?("kf: urgent=\(urgent) needKeyMs=\(Int(now - needKeySince))")
         socket?.send(text: Msg.kf)
+    }
+
+    private static func errorSummary(_ e: NWError) -> String {
+        switch e {
+        case .posix(let c): return "posix(\(c.rawValue))"
+        case .dns(let c): return "dns(\(c))"
+        case .tls(let c): return "tls(\(c))"
+        default: return "nw(other)"
+        }
+    }
+
+    private static func failureSummary(_ f: Failure) -> String {
+        switch f {
+        case .needPassword: return "needPassword"
+        case .wrongPassword(let r): return "wrongPassword(retry=\(r))"
+        case .locked(let r): return "locked(retry=\(r))"
+        case .noPassword: return "noPassword"
+        case .busy: return "busy"
+        case .passwordChanged: return "passwordChanged"
+        case .savedKeyExpired: return "savedKeyExpired"
+        case .denied: return "denied"
+        case .unreachable: return "unreachable"
+        case .offline: return "offline"
+        case .tls: return "tls"
+        case .kicked: return "kicked"
+        case .protocolError: return "protocolError"
+        }
     }
 
     static let userAgent: String = {
