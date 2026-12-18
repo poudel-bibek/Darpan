@@ -58,6 +58,8 @@ final class Settings: ObservableObject {
     @Published var network: NetworkMode { didSet { d.set(network.rawValue, forKey: "network") } }
     /// Look for a new version once a day (GitHub releases), while the app runs.
     @Published var checkUpdates: Bool { didSet { d.set(checkUpdates, forKey: "checkUpdates"); Updater.shared.start() } }
+    /// Keep Darpan in the menu bar and hide the Dock icon when no windows are open.
+    @Published var keepInMenuBar: Bool { didSet { d.set(keepInMenuBar, forKey: MenuBarMode.defaultsKey) } }
     /// Origins, most recent first.
     @Published private(set) var hosts: [String] { didSet { d.set(hosts, forKey: "hosts") } }
     /// Names and emoji given to computers here (origin → value). Only this Mac shows them.
@@ -65,7 +67,8 @@ final class Settings: ObservableObject {
     @Published private(set) var emoji: [String: String] { didSet { d.set(emoji, forKey: "emoji") } }
 
     private init() {
-        d.register(defaults: ["toolbarX": 0.84, "toolbarY": 0.05, "remember": true, "checkUpdates": true])
+        d.register(defaults: ["toolbarX": 0.84, "toolbarY": 0.05, "remember": true, "checkUpdates": true,
+                              MenuBarMode.defaultsKey: false])
         fitOff = Set(d.stringArray(forKey: "fitOff") ?? [])
         fitScales = d.dictionary(forKey: "fitScales") as? [String: Int] ?? [:]
         toolbarX = min(1, max(0, d.double(forKey: "toolbarX")))
@@ -75,6 +78,7 @@ final class Settings: ObservableObject {
         toolbarTipSeen = d.bool(forKey: "toolbarTipSeen")
         network = NetworkMode(rawValue: d.string(forKey: "network") ?? "") ?? .builtIn
         checkUpdates = d.bool(forKey: "checkUpdates")
+        keepInMenuBar = d.bool(forKey: MenuBarMode.defaultsKey)
         hosts = (d.stringArray(forKey: "hosts") ?? []).filter { (try? HostAddress(parsing: $0)) != nil }
         names = d.dictionary(forKey: "names") as? [String: String] ?? [:]
         emoji = d.dictionary(forKey: "emoji") as? [String: String] ?? [:]

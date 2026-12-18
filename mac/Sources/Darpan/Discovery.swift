@@ -26,8 +26,10 @@ final class Discovery: ObservableObject {
     private var phaseWatch: AnyCancellable?
     private var hostsWatch: AnyCancellable?
     private var lastPeers: [Tailnet.Status.Peer] = []
+    private var activeConsumers = 0
 
     func start() {
+        activeConsumers += 1
         #if DEBUG
         if Tailnet.demo {
             computers = [Computer(origin: "https://workstation.example.ts.net", name: "workstation", online: true)]
@@ -35,7 +37,10 @@ final class Discovery: ObservableObject {
             return
         }
         #endif
-        guard timer == nil else { return }
+        guard timer == nil else {
+            scan()
+            return
+        }
         // Scan as soon as the node is up (it's usually still starting when the window appears).
         phaseWatch = net.$phase.removeDuplicates().sink { [weak self] p in
             if p == .running { DispatchQueue.main.async { self?.scan() } }
@@ -52,6 +57,8 @@ final class Discovery: ObservableObject {
     }
 
     func stop() {
+        activeConsumers = max(0, activeConsumers - 1)
+        guard activeConsumers == 0 else { return }
         timer?.invalidate()
         timer = nil
         phaseWatch = nil

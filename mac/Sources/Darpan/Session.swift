@@ -257,6 +257,7 @@ final class Session: NSObject {
 
     private func showWindow() {
         if !sized { sizeWindow(for: nil) }
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(video)
         NSApp.activate(ignoringOtherApps: true)
