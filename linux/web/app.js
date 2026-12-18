@@ -270,7 +270,10 @@
     showViewer();
     startStream();
     syncTimers();
-    if (!document.hidden) ping();
+    if (!document.hidden) {
+      ping();
+      if (!document.hasFocus()) scheduleInactivePause();
+    }
     pump();                           // resume uploads queued before a reconnect
     startSound();
   };
@@ -704,9 +707,15 @@
     send({ t: 'mm', x: p[0], y: p[1] });
   }
   canvas.addEventListener(RAW_MOVE ? 'pointerrawupdate' : 'pointermove', (e) => { if (e.pointerType !== 'touch') move(e); });
+  let swallowCanvasUntil = 0, swallowedPointerId = null;
   canvas.addEventListener('pointerdown', (e) => {
     closePanels();
     focusSink();
+    if (swallowCanvasUntil) {
+      const within = now() <= swallowCanvasUntil;
+      swallowCanvasUntil = 0;
+      if (within) { swallowedPointerId = e.pointerId; e.preventDefault(); return; }
+    }
     if (e.pointerType === 'touch') return touchStart(e);
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
@@ -714,12 +723,16 @@
     send({ t: 'mb', b: e.button, d: true });
   });
   canvas.addEventListener('pointerup', (e) => {
+    if (swallowedPointerId === e.pointerId) { swallowedPointerId = null; e.preventDefault(); return; }
     if (e.pointerType === 'touch') return touchEnd(e);
     e.preventDefault();
     move(e);
     send({ t: 'mb', b: e.button, d: false });
   });
-  canvas.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch') touches.delete(e.pointerId); });
+  canvas.addEventListener('pointercancel', (e) => {
+    if (swallowedPointerId === e.pointerId) { swallowedPointerId = null; return; }
+    if (e.pointerType === 'touch') touches.delete(e.pointerId);
+  });
   canvas.addEventListener('pointermove', (e) => { if (e.pointerType === 'touch') touchMove(e); });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   for (const ev of ['mouseup', 'mousedown', 'auxclick']) {     // stop back/forward buttons navigating away
@@ -858,8 +871,11 @@
     pressed.clear();
     metaDown = false;
   }
-  window.addEventListener('blur', () => { releaseAll(); scheduleInactivePause(); });
-  window.addEventListener('focus', () => clearInactivePause(true));
+  window.addEventListener('blur', () => { swallowCanvasUntil = 0; swallowedPointerId = null; releaseAll(); scheduleInactivePause(); });
+  window.addEventListener('focus', () => {
+    if (pausedForInactive) swallowCanvasUntil = now() + 120;
+    clearInactivePause(true);
+  });
   function focusSink() { if (document.activeElement !== sink) sink.focus({ preventScroll: true }); }
 
   function combo(spec) {
@@ -1828,6 +1844,7 @@
   let inactiveTimer = 0, pausedForInactive = false;
   function clearInactivePause(resume) {
     if (inactiveTimer) { clearTimeout(inactiveTimer); inactiveTimer = 0; }
+    if (!resume) { swallowCanvasUntil = 0; swallowedPointerId = null; }
     if (!pausedForInactive) return;
     pausedForInactive = false;
     $('inactiveBlur').hidden = true;

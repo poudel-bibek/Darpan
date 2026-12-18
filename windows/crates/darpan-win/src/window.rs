@@ -917,8 +917,18 @@ struct ViewerController {
     pending_drops: Vec<Vec<PathBuf>>,
     open_files_on_access: bool,
     window_active: bool,
-    minimized_or_locked: bool,
+    is_minimized: bool,
+    session_locked: bool,
+    display_off: bool,
     paused_inactive: bool,
+    swallow_resume_until: Option<Instant>,
+    swallow_resume_button: Option<MouseButton>,
+}
+
+impl ViewerController {
+    fn is_hidden(&self) -> bool {
+        self.is_minimized || self.session_locked || self.display_off
+    }
 }
 
 fn open_viewer_window(
@@ -1113,8 +1123,12 @@ fn open_viewer_window(
         pending_drops: Vec::new(),
         open_files_on_access: false,
         window_active: true,
-        minimized_or_locked: false,
+        is_minimized: false,
+        session_locked: false,
+        display_off: false,
         paused_inactive: false,
+        swallow_resume_until: None,
+        swallow_resume_button: None,
     }));
 
     unsafe {
@@ -1742,6 +1756,9 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
                         State::Connected => {
                             v.overlay_state.connected = true;
                             v.overlay_state.reconnecting_label = None;
+                            let _ = v
+                                .session_tx
+                                .send(SessionCmd::SetVideoActive(!v.is_hidden() && !v.paused_inactive));
                             if !v.window_active {
                                 schedule_inactive_pause(v.hwnd, &v);
                             }
@@ -2098,11 +2115,16 @@ fn clear_inactive_pause(hwnd: HWND, v: &mut ViewerController, resume: bool) {
     let was_paused = v.paused_inactive;
     v.paused_inactive = false;
     v.overlay_state.paused_inactive = false;
+    if !resume {
+        v.swallow_resume_until = None;
+        v.swallow_resume_button = None;
+    }
     if was_paused {
         let _ = v
             .render_tx
             .send(RenderCmd::UpdateOverlay(v.overlay_state.clone()));
-        if resume && v.overlay_state.connected && !v.minimized_or_locked {
+        if !v.is_hidden() && (resume || !v.overlay_state.connected) {
+            // Keep engine's want_video aligned across focus resume and reconnects.
             let _ = v.session_tx.send(SessionCmd::SetVideoActive(true));
         }
     }
@@ -2115,11 +2137,26 @@ fn schedule_inactive_pause(hwnd: HWND, v: &ViewerController) {
     if v.prefs.pause_when_inactive
         && v.overlay_state.connected
         && !v.window_active
-        && !v.minimized_or_locked
+        && !v.is_hidden()
         && !v.paused_inactive
     {
         unsafe {
             let _ = SetTimer(Some(hwnd), TIMER_INACTIVE_PAUSE, INACTIVE_PAUSE_MS, None);
+        }
+    }
+}
+
+fn resume_if_unhidden(hwnd: HWND, vb: &mut ViewerController) {
+    if vb.is_hidden() {
+        return;
+    }
+    if vb.window_active {
+        clear_inactive_pause(hwnd, vb, false);
+    }
+    if !vb.paused_inactive {
+        let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
+        if !vb.window_active {
+            schedule_inactive_pause(hwnd, vb);
         }
     }
 }
@@ -2195,20 +2232,12 @@ unsafe extern "system" fn viewer_wnd_proc(
             with_viewer(hwnd, |_, v| {
                 let mut vb = v.borrow_mut();
                 if kind == SIZE_MINIMIZED {
-                    vb.minimized_or_locked = true;
+                    vb.is_minimized = true;
                     let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
                     let _ = vb.session_tx.send(SessionCmd::SetVideoActive(false));
                 } else if nw > 0 && nh > 0 {
-                    vb.minimized_or_locked = false;
-                    if vb.window_active {
-                        clear_inactive_pause(hwnd, &mut vb, false);
-                    }
-                    if !vb.paused_inactive {
-                        let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
-                        if !vb.window_active {
-                            schedule_inactive_pause(hwnd, &vb);
-                        }
-                    }
+                    vb.is_minimized = false;
+                    resume_if_unhidden(hwnd, &mut vb);
                     let _ = vb.render_tx.send(RenderCmd::Resize {
                         width: nw,
                         height: nh,
@@ -2291,7 +2320,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                         if vb.prefs.pause_when_inactive
                             && vb.overlay_state.connected
                             && !vb.window_active
-                            && !vb.minimized_or_locked
+                            && !vb.is_hidden()
                             && !vb.paused_inactive
                         {
                             vb.paused_inactive = true;
@@ -2312,21 +2341,13 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let mut vb = v.borrow_mut();
                 match wparam.0 as u32 {
                     WTS_SESSION_LOCK => {
-                        vb.minimized_or_locked = true;
+                        vb.session_locked = true;
                         let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
                         let _ = vb.session_tx.send(SessionCmd::SetVideoActive(false));
                     }
                     WTS_SESSION_UNLOCK => {
-                        vb.minimized_or_locked = false;
-                        if vb.window_active {
-                            clear_inactive_pause(hwnd, &mut vb, false);
-                        }
-                        if !vb.paused_inactive {
-                            let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
-                            if !vb.window_active {
-                                schedule_inactive_pause(hwnd, &vb);
-                            }
-                        }
+                        vb.session_locked = false;
+                        resume_if_unhidden(hwnd, &mut vb);
                     }
                     _ => {}
                 }
@@ -2348,22 +2369,14 @@ unsafe extern "system" fn viewer_wnd_proc(
                             let state = *(ps.Data.as_ptr() as *const u32);
                             let mut vb = v.borrow_mut();
                             if state == 0 {
-                                vb.minimized_or_locked = true;
+                                vb.display_off = true;
                                 let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
                                 let _ = vb.session_tx.send(SessionCmd::ScreensSlept);
                                 let _ = vb.session_tx.send(SessionCmd::SetVideoActive(false));
                             } else {
-                                vb.minimized_or_locked = false;
+                                vb.display_off = false;
                                 let _ = vb.session_tx.send(SessionCmd::Wake);
-                                if vb.window_active {
-                                    clear_inactive_pause(hwnd, &mut vb, false);
-                                }
-                                if !vb.paused_inactive {
-                                    let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
-                                    if !vb.window_active {
-                                        schedule_inactive_pause(hwnd, &vb);
-                                    }
-                                }
+                                resume_if_unhidden(hwnd, &mut vb);
                             }
                         }
                     }
@@ -2384,15 +2397,27 @@ unsafe extern "system" fn viewer_wnd_proc(
             return LRESULT(0);
         }
         WM_ACTIVATE => {
-            let active = (wparam.0 & 0xFFFF) != 0;
+            let loword = (wparam.0 & 0xFFFF) as u32;
+            let hiword = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let active = loword != 0 && hiword == 0;
+            let click_active = loword == 2 && hiword == 0; // WA_CLICKACTIVE
             with_viewer(hwnd, |_, v| {
                 let mut vb = v.borrow_mut();
                 vb.window_active = active;
                 let want_hook = active && vb.prefs.capture_system_keys;
                 vb.sys_hook.set_enabled(hwnd, want_hook);
                 if active {
+                    let was_paused = vb.paused_inactive;
                     clear_inactive_pause(hwnd, &mut vb, true);
+                    if click_active && was_paused {
+                        // Win32 delivers WM_ACTIVATE(WA_CLICKACTIVE) before WM_*BUTTONDOWN;
+                        // swallow the activating click so it never hits the blurred desktop.
+                        vb.swallow_resume_until = Some(Instant::now() + Duration::from_millis(250));
+                        vb.swallow_resume_button = None;
+                    }
                 } else {
+                    vb.swallow_resume_until = None;
+                    vb.swallow_resume_button = None;
                     schedule_inactive_pause(hwnd, &vb);
                 }
             });
@@ -2553,7 +2578,19 @@ unsafe extern "system" fn viewer_wnd_proc(
                 .flatten();
 
                 if let Some(action) = hit {
-                    with_viewer(hwnd, |app, v| handle_overlay_action(app, v, action));
+                    let is_resume = matches!(action, OverlayAction::ResumeFromInactive);
+                    with_viewer(hwnd, |app, v| {
+                        {
+                            let mut vb = v.borrow_mut();
+                            vb.swallow_resume_until = None;
+                            vb.swallow_resume_button = if is_resume {
+                                Some(MouseButton::Left)
+                            } else {
+                                None
+                            };
+                        }
+                        handle_overlay_action(app, v, action);
+                    });
                     return LRESULT(0);
                 }
                 // Clicking outside open popover dismisses it cleanly.
@@ -2578,6 +2615,25 @@ unsafe extern "system" fn viewer_wnd_proc(
                 _ => None,
             };
             if let Some(b) = btn {
+                let swallowed = with_viewer(hwnd, |_, v| {
+                    let mut vb = v.borrow_mut();
+                    if down {
+                        if let Some(until) = vb.swallow_resume_until.take() {
+                            if Instant::now() <= until {
+                                vb.swallow_resume_button = Some(b);
+                                return true;
+                            }
+                        }
+                    } else if vb.swallow_resume_button == Some(b) {
+                        vb.swallow_resume_button = None;
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if swallowed {
+                    return LRESULT(0);
+                }
                 with_viewer(hwnd, |_, v| {
                     let vb = v.borrow();
                     let (sx, sy) = client_to_stream(&vb, x, y);
