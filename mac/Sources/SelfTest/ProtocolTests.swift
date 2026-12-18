@@ -292,6 +292,63 @@ func protocolTests() {
         check(empty.contains("hw=0") && empty.contains("frames=0") && empty.contains("rtt=-ms"), "empty stats line: \(empty)")
     }
 
+    section("menu bar mode policy") {
+        eq(MenuBarMode.load(from: [:]), false, "defaults to off")
+        eq(MenuBarMode.load(from: [MenuBarMode.defaultsKey: true]), true, "reads enabled preference")
+        eq(MenuBarMode.load(from: [MenuBarMode.defaultsKey: false]), false, "reads disabled preference")
+        eq(MenuBarMode.load(from: [MenuBarMode.defaultsKey: "yes"]), false, "ignores non-bool values")
+
+        eq(MenuBarMode.dockVisibility(keepInMenuBar: false, openWindowCount: 0), .regular, "off + 0 windows -> regular Dock")
+        eq(MenuBarMode.dockVisibility(keepInMenuBar: false, openWindowCount: 2), .regular, "off + open windows -> regular Dock")
+        eq(MenuBarMode.dockVisibility(keepInMenuBar: true, openWindowCount: 0), .accessory, "on + 0 windows -> hide Dock")
+        eq(MenuBarMode.dockVisibility(keepInMenuBar: true, openWindowCount: 1), .regular, "on + 1 window -> show Dock")
+        eq(MenuBarMode.dockVisibility(keepInMenuBar: true, openWindowCount: 2), .regular, "on + 2 windows -> show Dock")
+
+        // Never show two status bar items at once across all (keepInMenuBar, isSharing) pairs.
+        for keep in [false, true] {
+            for sharing in [false, true] {
+                let pop = MenuBarMode.showPopoverStatusItem(keepInMenuBar: keep)
+                let hostOnly = MenuBarMode.showHostOnlyStatusItem(keepInMenuBar: keep, isSharing: sharing)
+                check(!(pop && hostOnly), "mutually exclusive status items (keep=\(keep), sharing=\(sharing))")
+            }
+        }
+        check(MenuBarMode.showPopoverStatusItem(keepInMenuBar: true), "menu bar mode shows popover status item")
+        check(!MenuBarMode.showPopoverStatusItem(keepInMenuBar: false), "standard mode hides popover status item")
+        check(MenuBarMode.showHostOnlyStatusItem(keepInMenuBar: false, isSharing: true), "standard mode + sharing shows host status item")
+        check(!MenuBarMode.showHostOnlyStatusItem(keepInMenuBar: false, isSharing: false), "standard mode idle shows no status item")
+        check(!MenuBarMode.showHostOnlyStatusItem(keepInMenuBar: true, isSharing: true), "menu bar mode + sharing hides duplicate host status item")
+
+        check(MenuBarMode.shouldOpenConnectWindowOnLaunch(keepInMenuBar: false, welcomed: true), "standard mode opens window on launch")
+        check(MenuBarMode.shouldOpenConnectWindowOnLaunch(keepInMenuBar: true, welcomed: false), "menu bar mode still opens onboarding on first launch")
+        check(!MenuBarMode.shouldOpenConnectWindowOnLaunch(keepInMenuBar: true, welcomed: true), "menu bar mode starts quietly in menu bar")
+        check(MenuBarMode.shouldOpenConnectWindowOnLaunch(keepInMenuBar: true, welcomed: true, hasAutoConnectEnv: true),
+              "auto-connect/debug env opens window on launch")
+
+        check(MenuBarMode.shouldShowConnectWindowOnSessionEnd(keepInMenuBar: false, hasFailure: false, remainingSessions: 0, connectWindowVisible: false),
+              "standard mode reopens Connect window after last session ends")
+        check(!MenuBarMode.shouldShowConnectWindowOnSessionEnd(keepInMenuBar: true, hasFailure: false, remainingSessions: 0, connectWindowVisible: false),
+              "menu bar mode returns quietly to menu bar after clean disconnect")
+        check(MenuBarMode.shouldShowConnectWindowOnSessionEnd(keepInMenuBar: true, hasFailure: false, remainingSessions: 0, connectWindowVisible: true),
+              "menu bar mode keeps visible Connect window updated")
+        check(!MenuBarMode.shouldShowConnectWindowOnSessionEnd(keepInMenuBar: true, hasFailure: true, remainingSessions: 0, connectWindowVisible: false),
+              "menu bar mode failure does not force standalone window")
+        check(MenuBarMode.shouldOpenPopoverOnSessionFailure(keepInMenuBar: true, hasFailure: true, connectWindowVisible: false),
+              "menu bar mode failure opens popover when Connect window is closed")
+        check(!MenuBarMode.shouldOpenPopoverOnSessionFailure(keepInMenuBar: true, hasFailure: true, connectWindowVisible: true),
+              "menu bar mode failure uses Connect window if already visible")
+        check(!MenuBarMode.shouldOpenPopoverOnSessionFailure(keepInMenuBar: true, hasFailure: false, connectWindowVisible: false),
+              "clean disconnect does not pop open popover")
+
+        check(MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: true, keepInMenuBar: false, openWindowCount: 0),
+              "disabling menu bar mode with no windows reopens Connect")
+        check(!MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: false, keepInMenuBar: false, openWindowCount: 0),
+              "standard mode sharing toggle does not reopen Connect")
+        check(!MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: true, keepInMenuBar: false, openWindowCount: 1),
+              "disabling menu bar mode with an open window does not steal focus")
+        check(!MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: false, keepInMenuBar: true, openWindowCount: 0),
+              "enabling menu bar mode does not reopen Connect")
+    }
+
     section("clock sync and latency") {
         var c = ClockSync()
         // Host clock = local + 5 s. Ping sent at 1000 ms, pong at 1020 ms: the host stamped it mid-way.

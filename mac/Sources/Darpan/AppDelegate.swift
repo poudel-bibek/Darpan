@@ -7,8 +7,10 @@ import DarpanHost
 /// its own), the sessions, the menu bar.
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var connectWindow: ConnectWindowController!
+    private var menuBar: MenuBarController?
     private var hostMenu: HostStatusMenu?
-    private var shareWatch: AnyCancellable?
+    private var menuBarWatch: AnyCancellable?
+    private var windowObservers: [NSObjectProtocol] = []
     /// Every computer connected or connecting, each in its own window.
     private var sessions: [Session] = []
     /// The one the connect window is connecting: its progress and failure show there.
@@ -34,8 +36,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if Settings.shared.network == .builtIn && Tailnet.hasState { Tailnet.shared.start() }
         connectWindow = ConnectWindowController()
         connectWindow.model.handler = self
-        connectWindow.showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        connectWindow.onWindowClose = { [weak self] in self?.scheduleDockPolicyUpdate() }
+        let bar = MenuBarController(model: connectWindow.model, discovery: connectWindow.discovery) {
+            NSApp.terminate(nil)
+        }
+        menuBar = bar
+        let menu = HostStatusMenu(host: .shared, net: .shared, updater: .shared, displayName: AppInfo.name) { [weak self] in
+            self?.showConnectWindow()
+        }
+        hostMenu = menu
+
+        let env = ProcessInfo.processInfo.environment
+        let hasAutoEnv = !(env["DARPAN_URL"] ?? "").isEmpty
+            || env["DARPAN_DEBUG_WELCOME"] != nil
+            || env["DARPAN_DEBUG_CMDS"] != nil
+            || env["DARPAN_DEBUG_FILES_WINDOW"] != nil
+        if HostController.savedSharingEnabled {
+            HostController.shared.startSharing()
+        }
+        applyMenuBarVisibility(keepInMenuBar: Settings.shared.keepInMenuBar, sharing: HostController.shared.isSharing)
+        if MenuBarMode.shouldOpenConnectWindowOnLaunch(keepInMenuBar: Settings.shared.keepInMenuBar,
+                                                       welcomed: Settings.shared.welcomed,
+                                                       hasAutoConnectEnv: hasAutoEnv) {
+            showConnectWindow()
+        } else {
+            updateDockPolicy()
+        }
+
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(self, selector: #selector(willSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
         // The screens going dark holds reconnects: a wake for a notification (lid closed, 4 s with the display
@@ -44,23 +71,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         ws.addObserver(self, selector: #selector(screensSlept(_:)), name: NSWorkspace.screensDidSleepNotification, object: nil)
         ws.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         ws.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(windowBecameMain(_:)),
-                                               name: NSWindow.didBecomeMainNotification, object: nil)
-        connectWindow.model.autoConnect(environment: ProcessInfo.processInfo.environment)
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(windowBecameMain(_:)),
+                       name: NSWindow.didBecomeMainNotification, object: nil)
+        for name in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
+            windowObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleDockPolicyUpdate()
+            })
+        }
+        connectWindow.model.autoConnect(environment: env)
         precondition(Updater.publicKey == UpdateManifest.releasePublicKey, "Release public key mismatch")
         Updater.shared.configure(.fullApp, autoCheckEnabled: { Settings.shared.checkUpdates })
         Updater.shared.start()
-        let menu = HostStatusMenu(host: .shared, net: .shared, updater: .shared, displayName: AppInfo.name) { [weak self] in
-            self?.connectWindow.showWindow(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        hostMenu = menu
-        shareWatch = HostController.shared.$isSharing
+        var prevKeepInMenuBar = Settings.shared.keepInMenuBar
+        menuBarWatch = Settings.shared.$keepInMenuBar
+            .combineLatest(HostController.shared.$isSharing)
+            .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { sharing in menu.setVisible(sharing) }
-        if HostController.savedSharingEnabled {
-            HostController.shared.startSharing()
-        }
+            .sink { [weak self] keepInMenuBar, sharing in
+                guard let self else { return }
+                let wasKeepInMenuBar = prevKeepInMenuBar
+                prevKeepInMenuBar = keepInMenuBar
+                self.applyMenuBarVisibility(keepInMenuBar: keepInMenuBar, sharing: sharing)
+                self.updateDockPolicy()
+                if !self.terminating && MenuBarMode.shouldReopenConnectWindowOnToggle(
+                    wasKeepInMenuBar: wasKeepInMenuBar, keepInMenuBar: keepInMenuBar,
+                    openWindowCount: self.openWindowCount) {
+                    self.showConnectWindow()
+                }
+            }
         #if DEBUG
         DebugHooks.install(self)
         if ProcessInfo.processInfo.environment["DARPAN_DEBUG_FILES_WINDOW"] != nil {   // the Files window alone, for screenshots
@@ -72,17 +111,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            if let s = front ?? sessions.last, s.isConnected { s.window.makeKeyAndOrderFront(nil) } else { connectWindow.showWindow(nil) }
+            if let s = front ?? sessions.last, s.isConnected {
+                ensureRegularAndActivate()
+                s.window.makeKeyAndOrderFront(nil)
+            } else if Settings.shared.keepInMenuBar {
+                menuBar?.openPopover()
+            } else {
+                showConnectWindow()
+            }
         }
         return true
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        menuBar?.setVisible(false)
         HostController.shared.stopSharing()
         Tailnet.shared.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        menuBar?.closePopover()
         let hasActiveWork = !sessions.isEmpty || HostController.shared.isSharing
         guard hasActiveWork else { return .terminateNow }
         // Say goodbye properly: close viewer sessions and tear down any active host stream/input.
@@ -142,17 +190,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         connectWindow.model.connectedOrigins = Set(sessions.filter(\.wasConnected).map(\.address.origin))
     }
 
+    private var openWindowCount: Int {
+        var n = 0
+        if let w = connectWindow?.window, w.isVisible || w.isMiniaturized { n += 1 }
+        for s in sessions where s.window.isVisible || s.window.isMiniaturized { n += 1 }
+        for w in NSApp.windows where w !== connectWindow?.window && !sessions.contains(where: { $0.window === w }) {
+            if w.styleMask.contains(.titled), (w.isVisible || w.isMiniaturized), w.level == .normal { n += 1 }
+        }
+        return n
+    }
+
+    private func applyMenuBarVisibility(keepInMenuBar: Bool, sharing: Bool) {
+        menuBar?.setVisible(MenuBarMode.showPopoverStatusItem(keepInMenuBar: keepInMenuBar))
+        hostMenu?.setVisible(MenuBarMode.showHostOnlyStatusItem(keepInMenuBar: keepInMenuBar, isSharing: sharing))
+    }
+
+    private func updateDockPolicy() {
+        let want = MenuBarMode.dockVisibility(keepInMenuBar: Settings.shared.keepInMenuBar, openWindowCount: openWindowCount)
+        let policy: NSApplication.ActivationPolicy = want == .accessory ? .accessory : .regular
+        if NSApp.activationPolicy() != policy {
+            NSApp.setActivationPolicy(policy)
+        }
+    }
+
+    private func scheduleDockPolicyUpdate() {
+        DispatchQueue.main.async { [weak self] in self?.updateDockPolicy() }
+    }
+
+    private func ensureRegularAndActivate() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func showConnectWindow() {
+        menuBar?.closePopover()
+        ensureRegularAndActivate()
+        connectWindow.showWindow(nil)
+    }
+
     /// A failure missed while another computer was connecting, now that the connect window is free.
     private func tellMissed() {
         guard let m = missed else { return }
         missed = nil
         connectWindow.model.address = m.origin                // a password prompt is for that computer
         connectWindow.model.ended(m.failure, wasConnected: true, name: m.title)
-        connectWindow.showWindow(nil)
+        let connectVisible = connectWindow.window?.isVisible == true
+        if MenuBarMode.shouldOpenPopoverOnSessionFailure(keepInMenuBar: Settings.shared.keepInMenuBar,
+                                                         hasFailure: true, connectWindowVisible: connectVisible) {
+            menuBar?.openPopover()
+        } else {
+            showConnectWindow()
+        }
     }
 
     @objc func newConnection(_ sender: Any?) {
-        connectWindow.showWindow(nil)
+        showConnectWindow()
     }
 
     @objc func checkForUpdates(_ sender: Any?) {
@@ -171,6 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc func showAbout(_ sender: Any?) {
+        ensureRegularAndActivate()
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: AppInfo.name,
             .applicationVersion: DarpanVersion.string,
@@ -187,7 +282,9 @@ extension AppDelegate: ConnectHandler {
         if let open = sessions.first(where: { $0.address.origin == address.origin }) {
             // Already open: its window (connected or reconnecting), not a second connection.
             if open.wasConnected {
+                menuBar?.closePopover()
                 connectWindow.model.connected()
+                ensureRegularAndActivate()
                 open.window.makeKeyAndOrderFront(nil)
             } else {
                 pending = open                               // still signing in: the connect window follows it
@@ -207,6 +304,8 @@ extension AppDelegate: ConnectHandler {
 
     func show(_ origin: String) {
         guard let s = sessions.first(where: { $0.address.origin == origin && $0.wasConnected }) else { return }
+        menuBar?.closePopover()
+        ensureRegularAndActivate()
         s.window.makeKeyAndOrderFront(nil)
     }
 }
@@ -215,6 +314,9 @@ extension AppDelegate: SessionOwner {
     func sessionDidConnect(_ s: Session) {
         Settings.shared.noteHost(s.address.origin)
         updateConnected()
+        menuBar?.closePopover()
+        ensureRegularAndActivate()
+        s.window.makeKeyAndOrderFront(nil)
         // The list stays, behind the new window: another computer connects from it too.
         if s === pending {
             pending = nil
@@ -246,8 +348,18 @@ extension AppDelegate: SessionOwner {
         connectWindow.model.address = s.address.origin           // a password prompt is for this computer
         connectWindow.model.ended(failure, wasConnected: s.wasConnected,
                                   name: sessions.isEmpty ? nil : s.window.title)
-        if failure != nil || sessions.isEmpty { connectWindow.showWindow(nil) }
+        let connectVisible = connectWindow.window?.isVisible == true
+        let keep = Settings.shared.keepInMenuBar
+        if MenuBarMode.shouldShowConnectWindowOnSessionEnd(keepInMenuBar: keep, hasFailure: failure != nil,
+                                                           remainingSessions: sessions.count,
+                                                           connectWindowVisible: connectVisible) {
+            showConnectWindow()
+        } else if MenuBarMode.shouldOpenPopoverOnSessionFailure(keepInMenuBar: keep, hasFailure: failure != nil,
+                                                                connectWindowVisible: connectVisible) {
+            menuBar?.openPopover()
+        }
         if failure != nil { missed = nil } else { tellMissed() }  // (two failures at once: the window shows this one)
+        scheduleDockPolicyUpdate()
     }
 }
 

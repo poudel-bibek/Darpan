@@ -302,6 +302,8 @@ final class ConnectModel: ObservableObject {
 struct ConnectView: View {
     @ObservedObject var model: ConnectModel
     @ObservedObject var discovery: Discovery
+    var compact = false
+    var onQuit: (() -> Void)? = nil
     @ObservedObject var settings = Settings.shared
     @ObservedObject var net = Tailnet.shared
     @ObservedObject var updater = Updater.shared
@@ -318,6 +320,7 @@ struct ConnectView: View {
 
     /// First launch: nothing signed in, nothing used yet.
     private var showWelcome: Bool {
+        if compact { return false }
         #if DEBUG
         if ProcessInfo.processInfo.environment["DARPAN_DEBUG_WELCOME"] != nil { return true }   // for screenshots
         #endif
@@ -389,15 +392,17 @@ struct ConnectView: View {
 
     private var main: some View {
         VStack(spacing: 0) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64)
-            Text("Darpan").font(.system(size: 20, weight: .semibold)).padding(.top, 4)
+            if !compact {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64)
+                Text("Darpan").font(.system(size: 20, weight: .semibold)).padding(.top, 4)
+            }
             Picker("", selection: $tab) {
                 Text("Connect").tag(MainTab.connect)
                 Text("Share this Mac").tag(MainTab.share)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .padding(.top, 12)
+            .padding(.top, compact ? 0 : 12)
 
             if tab == .share {
                 ShareThisMacView()
@@ -428,10 +433,10 @@ struct ConnectView: View {
                 if model.showTailscaleHint && settings.network == .system { tailscaleHint.padding(.top, 8) }
             }
             update
-            footer.padding(.top, 18)
+            footer.padding(.top, compact ? 14 : 18)
         }
-        .padding(24)
-        .frame(width: 360)
+        .padding(compact ? 16 : 24)
+        .frame(width: compact ? 336 : 360)
         .onChange(of: model.focusPassword) { focus = .password }
         .onChange(of: settings.network) {
             if settings.network == .builtIn {
@@ -627,12 +632,18 @@ struct ConnectView: View {
                     Button("Forget Saved Password for This Computer") { model.forgetSavedKey() }
                 }
                 Divider()
+                Toggle("Keep in Menu Bar", isOn: $settings.keepInMenuBar)
                 Toggle("Check for Updates Automatically", isOn: $settings.checkUpdates)
             } label: {
                 Image(systemName: "gearshape")
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help("Network and account")
+            .help("Settings")
+            if compact, let onQuit {
+                Button("Quit", action: onQuit)
+                    .controlSize(.small)
+                    .padding(.leading, 6)
+            }
         }
     }
 
@@ -726,10 +737,12 @@ private struct RenameComputer: View {
 
 final class ConnectWindowController: NSWindowController, NSWindowDelegate {
     let model = ConnectModel()
-    private let discovery = Discovery()
+    let discovery = Discovery()
+    var onWindowClose: (() -> Void)?
     private var bag = Set<AnyCancellable>()
     private var watching = false
     private var discovering = false
+    private var closing = false
 
     init() {
         let host = NSHostingController(rootView: ConnectView(model: model, discovery: discovery))
@@ -750,14 +763,32 @@ final class ConnectWindowController: NSWindowController, NSWindowDelegate {
         }.store(in: &bag)
     }
 
+    override func showWindow(_ sender: Any?) {
+        closing = false
+        super.showWindow(sender)
+    }
+
     func windowDidChangeOcclusionState(_ n: Notification) { updateActivity() }
     func windowDidBecomeKey(_ n: Notification) { updateActivity() }
     func windowDidResignKey(_ n: Notification) { updateActivity() }
     func windowDidBecomeMain(_ n: Notification) { updateActivity() }
     func windowDidResignMain(_ n: Notification) { updateActivity() }
 
+    func windowWillClose(_ n: Notification) {
+        closing = true
+        if watching {
+            watching = false
+            Tailnet.shared.unwatch()
+        }
+        if discovering {
+            discovering = false
+            discovery.stop()
+        }
+        onWindowClose?()
+    }
+
     private func updateActivity() {
-        let visible = window?.occlusionState.contains(.visible) ?? false
+        let visible = !closing && (window?.isVisible ?? false) && (window?.occlusionState.contains(.visible) ?? false)
         let focused = visible && ((window?.isKeyWindow ?? false) || (window?.isMainWindow ?? false))
         if visible != watching {
             watching = visible
