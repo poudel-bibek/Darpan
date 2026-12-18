@@ -115,8 +115,22 @@ public final class WebSocket {
         meta.closeCode = code >= 4000 ? .privateCode(code) : .protocolCode(.normalClosure)
         let ctx = NWConnection.ContentContext(identifier: "close", metadata: [meta])
         let c = connection
-        c.send(content: nil, contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in c.cancel(); sent?() })
-        queue.asyncAfter(deadline: .now() + 1) { c.cancel() }   // in case the send never completes
+        let cancelLock = NSLock()
+        var didCancel = false
+        let cancelOnce = {
+            cancelLock.lock()
+            let first = !didCancel
+            didCancel = true
+            cancelLock.unlock()
+            if first { c.cancel() }
+        }
+        let fallback = DispatchWorkItem { cancelOnce() }
+        queue.asyncAfter(deadline: .now() + 1, execute: fallback)   // in case the send never completes
+        c.send(content: nil, contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in
+            fallback.cancel()
+            cancelOnce()
+            sent?()
+        })
     }
 
     private var isFinished: Bool {

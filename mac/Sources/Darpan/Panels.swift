@@ -11,8 +11,9 @@ final class ViewerModel: ObservableObject {
     @Published var accessibilityTrusted = KeyboardCapture.accessibilityTrusted
     /// The scale a fit is drawn at now (the viewer's choice, or by this Mac's screen).
     @Published var fitScale = 200
-    /// The latest `stream`, and the host's bitrate target to 0.1 Mbit/s: what the display panel says is in effect.
+    /// The latest `stream`, host encoder from `ok`/`stream`, and bitrate target to 0.1 Mbit/s.
     @Published var stream: Client.StreamInfo?
+    @Published var hostEncoder: String?
     @Published var targetKbps: Double?
     /// The host's last notice, e.g. why More GPU or full colour went.
     @Published var notice: String?
@@ -30,6 +31,22 @@ final class ViewerModel: ObservableObject {
         ("PrtSc", ["PrintScreen"]), ("Esc", ["Escape"]), ("Lock", ["MetaLeft", "KeyL"]),
         ("Desk ←", ["ControlLeft", "AltLeft", "ArrowLeft"]), ("Desk →", ["ControlLeft", "AltLeft", "ArrowRight"]),
     ]
+
+    static let windowsCombos: [(name: String, codes: [String])] = [
+        ("Win", ["MetaLeft"]), ("Alt+Tab", ["AltLeft", "Tab"]), ("Alt+F4", ["AltLeft", "F4"]),
+        ("Task Mgr", ["ControlLeft", "ShiftLeft", "Escape"]), ("Ctrl+Alt+Del", ["ControlLeft", "AltLeft", "Delete"]),
+        ("PrtSc", ["PrintScreen"]), ("Esc", ["Escape"]), ("Lock", ["MetaLeft", "KeyL"]),
+        ("Desk ←", ["MetaLeft", "ControlLeft", "ArrowLeft"]), ("Desk →", ["MetaLeft", "ControlLeft", "ArrowRight"]),
+    ]
+
+    private var effectiveEncoder: String? {
+        if let e = stream?.encoder, !e.isEmpty { return e }
+        return hostEncoder
+    }
+
+    var isWindowsHost: Bool { InEffect.isWindowsHost(encoder: effectiveEncoder, api: stream?.api) }
+    var supportsFullGPU: Bool { InEffect.supportsFullGPU(encoder: effectiveEncoder, api: stream?.api) }
+    var activeCombos: [(name: String, codes: [String])] { isWindowsHost ? Self.windowsCombos : Self.combos }
 
     enum Resolution { case window, native, mode(DisplayMode) }
 
@@ -159,7 +176,7 @@ struct DisplayPanel: View {
                 PanelSection(title: "Size") {
                     ScalePicker(scales: offered, selection: Binding(get: { model.fitScale }, set: { model.setFitScale($0) }))
                         .disabled(model.modes?.fitted == nil).opacity(model.modes?.fitted == nil ? 0.5 : 1)
-                    .help("How large the Linux desktop draws things in this window (200 % looks like a Retina screen)")
+                    .help("How large the remote desktop draws things in this window (200 % looks like a Retina screen)")
                 }
             }
             if model.modes?.fitted == nil {                   // (a fitted desktop is one pixel per pixel anyway)
@@ -180,11 +197,13 @@ struct DisplayPanel: View {
                 }
                 .pickerStyle(.segmented).labelsHidden()
             }
-            PanelSection(title: "Encoding") {
-                Toggle("Use more of the Linux computer’s GPU", isOn: $computer.prefs.fullGPU)
-                    .toggleStyle(.switch).controlSize(.small).font(.system(size: 12))
-                Text("Sharper when scrolling fast.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if model.supportsFullGPU {
+                PanelSection(title: "Encoding") {
+                    Toggle("Use more of the remote computer’s GPU", isOn: $computer.prefs.fullGPU)
+                        .toggleStyle(.switch).controlSize(.small).font(.system(size: 12))
+                    Text("Sharper when scrolling fast.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(14)
@@ -200,7 +219,7 @@ struct KeysPanel: View {
         VStack(alignment: .leading, spacing: 16) {
             PanelSection(title: "Send keys") {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
-                    ForEach(ViewerModel.combos, id: \.name) { c in
+                    ForEach(model.activeCombos, id: \.name) { c in
                         Button { model.sendCombo(c.codes) } label: { Text(c.name).frame(maxWidth: .infinity) }
                     }
                 }
@@ -208,7 +227,7 @@ struct KeysPanel: View {
             PanelSection(title: "⌘ Command sends") {
                 Picker("⌘ Command sends", selection: $computer.prefs.command) {
                     Text("Ctrl").tag(CommandKey.ctrl)
-                    Text("Super").tag(CommandKey.super)
+                    Text(model.isWindowsHost ? "Win" : "Super").tag(CommandKey.super)
                 }
                 .pickerStyle(.segmented).labelsHidden()
             }

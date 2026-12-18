@@ -525,11 +525,15 @@ func hostTests() {
         }, "wrong password rejected with .wrongPassword (got \(badDel.state))")
         badClient.disconnect()
 
-        // 4. Full authenticated session: video + acks + cursor + modes + /fs/* + /audio
+        // 4. Full authenticated session: video + acks + cursor + modes + /fs/* + /audio + diag
         let sink = TestVideoSink()
         let audioSink = TestAudioSink()
         let del = TestClientDelegate()
-        let client = Client(address: addr, sink: sink)
+        let diagLock = NSLock()
+        var diagLines: [String] = []
+        let client = Client(address: addr, sink: sink, diag: { line in
+            diagLock.lock(); diagLines.append(line); diagLock.unlock()
+        })
         client.delegate = del
         client.connect(password: pw, saved: nil)
         check(waitUntil(timeout: 6) { del.state == .connected && del.welcome != nil }, "client authenticated & connected")
@@ -547,6 +551,8 @@ func hostTests() {
         check(waitUntil(timeout: 8) { sink.count >= 3 }, "decoded >= 3 live H.264 frames (got \(sink.count))")
         eq(sink.lastSize.0, 640, "decoded frame width 640")
         eq(sink.lastSize.1, 360, "decoded frame height 360")
+        let statsLine = client.takeStats().logLine()
+        check(statsLine.contains("api=") && statsLine.contains("frames="), "stats logLine includes api & frames: \(statsLine)")
 
         // Audio streaming over /audio
         client.setAudio(true, sink: audioSink)
@@ -654,5 +660,13 @@ func hostTests() {
         client.disconnect()
         _ = waitUntil(timeout: 2) { host.sessions.isEmpty }
         eq(host.sessions.count, 0, "host session list returns to empty after disconnect")
+        diagLock.lock()
+        let diags = diagLines
+        diagLock.unlock()
+        check(diags.contains { $0.hasPrefix("connect:") }, "diag logged connect: \(diags)")
+        check(diags.contains("ws ready"), "diag logged ws ready: \(diags)")
+        check(diags.contains { $0.hasPrefix("connected:") }, "diag logged connected: \(diags)")
+        check(diags.contains { $0.hasPrefix("stream:") && $0.contains("api=") }, "diag logged stream with api: \(diags)")
+        check(diags.contains("disconnect: user"), "diag logged user disconnect: \(diags)")
     }
 }
