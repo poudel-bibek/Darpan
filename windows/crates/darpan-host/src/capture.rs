@@ -459,20 +459,7 @@ pub fn open_capture_source(
     }
     #[cfg(windows)]
     {
-        if monitor_name != "all" {
-            match DxgiCapture::open_for_output(monitor_name, Arc::clone(&cursors)) {
-                Ok(dxgi) => return Ok(Box::new(dxgi)),
-                Err(
-                    e @ (CaptureError::AccessDenied
-                    | CaptureError::AccessLost
-                    | CaptureError::SessionDisconnected),
-                ) => return Err(e),
-                Err(_) => {
-                    // Fall through to GDI capture on RDP / Basic Display Adapter / KMDOD.
-                }
-            }
-        }
-        return Ok(Box::new(GdiCapture::new_screen(rect)?));
+        open_capture_source_with_diag(monitor_name, rect, synthetic, cursors).map(|(src, _)| src)
     }
     #[cfg(not(windows))]
     {
@@ -482,6 +469,112 @@ pub fn open_capture_source(
             rect.h.max(64) as u32,
             cursors,
         )))
+    }
+}
+
+/// Same as `open_capture_source`, also returning any DXGI fallback diagnostic string for `host.log`.
+pub fn open_capture_source_with_diag(
+    monitor_name: &str,
+    rect: Rect,
+    synthetic: bool,
+    cursors: Arc<Mutex<CursorCache>>,
+) -> Result<(Box<dyn CaptureSource>, Option<String>), CaptureError> {
+    if synthetic {
+        return Ok((
+            Box::new(SyntheticCapture::new(
+                rect.w.max(64) as u32,
+                rect.h.max(64) as u32,
+                cursors,
+            )),
+            None,
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let mut dxgi_fallback: Option<String> = None;
+        if monitor_name != "all" {
+            match DxgiCapture::open_for_output(monitor_name, Arc::clone(&cursors)) {
+                Ok(dxgi) => return Ok((Box::new(dxgi), None)),
+                Err(
+                    e @ (CaptureError::AccessDenied
+                    | CaptureError::AccessLost
+                    | CaptureError::SessionDisconnected),
+                ) => return Err(e),
+                Err(e) => {
+                    // Fall through to GDI capture on RDP / Basic Display Adapter / KMDOD.
+                    dxgi_fallback = Some(e.to_string());
+                }
+            }
+        }
+        return Ok((Box::new(GdiCapture::new_screen(rect)?), dxgi_fallback));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor_name;
+        Ok((
+            Box::new(SyntheticCapture::new(
+                rect.w.max(64) as u32,
+                rect.h.max(64) as u32,
+                cursors,
+            )),
+            None,
+        ))
+    }
+}
+
+/// Takes a one-shot GDI `BitBlt` desktop snapshot for `rect`.
+/// Used when a freshly opened DXGI duplication sits on a static desktop (`LastPresentTime == 0`)
+/// so a newly connected viewer receives a real initial keyframe instead of waiting indefinitely.
+pub fn grab_screen_snapshot(rect: Rect, synthetic: bool) -> Result<CapturedFrame, CaptureError> {
+    if synthetic {
+        return Err(CaptureError::Unsupported("synthetic".into()));
+    }
+    #[cfg(windows)]
+    {
+        let gdi = GdiCapture::new_screen(rect)?;
+        let bgra = gdi.grab_once()?;
+        let width = gdi.rect.w as u32;
+        let height = gdi.rect.h as u32;
+        Ok(CapturedFrame {
+            width,
+            height,
+            stride: (width as usize) * 4,
+            bgra,
+            capture_us: now_us(),
+            changed: true,
+            cursor: None,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rect;
+        Err(CaptureError::Unsupported("non-windows".into()))
+    }
+}
+
+/// Returns `true` when the interactive input desktop is currently accessible (`OpenInputDesktop`).
+/// Used to auto-clear a sticky `desktop_locked` flag if an unlock or desktop-switch event was missed.
+pub fn probe_input_desktop_accessible() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+        };
+        match unsafe {
+            OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001))
+        } {
+            Ok(desk) => {
+                unsafe {
+                    let _ = CloseDesktop(desk);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
