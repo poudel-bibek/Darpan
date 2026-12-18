@@ -80,6 +80,8 @@ const WM_DARPAN_FILES_WAKE: u32 = WM_APP + 3;
 
 const TIMER_TOOLBAR_HIDE: usize = 1;
 const TIMER_FIT_DEBOUNCE: usize = 2;
+const TIMER_INACTIVE_PAUSE: usize = 3;
+const INACTIVE_PAUSE_MS: u32 = 15_000;
 
 const CLASS_CONNECT: PCWSTR = w!("DarpanConnectWindow");
 const CLASS_VIEWER: PCWSTR = w!("DarpanViewerWindow");
@@ -914,6 +916,9 @@ struct ViewerController {
     files_access: Option<FilesAccess>,
     pending_drops: Vec<Vec<PathBuf>>,
     open_files_on_access: bool,
+    window_active: bool,
+    minimized_or_locked: bool,
+    paused_inactive: bool,
 }
 
 fn open_viewer_window(
@@ -1107,6 +1112,9 @@ fn open_viewer_window(
         files_access: None,
         pending_drops: Vec::new(),
         open_files_on_access: false,
+        window_active: true,
+        minimized_or_locked: false,
+        paused_inactive: false,
     }));
 
     unsafe {
@@ -1734,6 +1742,9 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
                         State::Connected => {
                             v.overlay_state.connected = true;
                             v.overlay_state.reconnecting_label = None;
+                            if !v.window_active {
+                                schedule_inactive_pause(v.hwnd, &v);
+                            }
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .map(|d| d.as_millis() as u64)
@@ -1752,6 +1763,7 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
                         }
                         State::Reconnecting { restarting } => {
                             v.overlay_state.connected = false;
+                            clear_inactive_pause(v.hwnd, &mut v, false);
                             v.overlay_state.reconnecting_label = Some(if *restarting {
                                 "Remote computer is restarting Darpan…".to_string()
                             } else {
@@ -1760,6 +1772,7 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
                         }
                         State::Failed(fail) => {
                             v.overlay_state.connected = false;
+                            clear_inactive_pause(v.hwnd, &mut v, false);
                             let msg = failure_message(fail);
                             let retry = fail.retry_after().unwrap_or(0);
                             v.overlay_state.toast = Some((msg.clone(), true));
@@ -1767,10 +1780,12 @@ fn drain_viewer_events(app: &Rc<RefCell<SharedApp>>, viewer_rc: &Rc<RefCell<View
                         }
                         State::Connecting => {
                             v.overlay_state.connected = false;
+                            clear_inactive_pause(v.hwnd, &mut v, false);
                             v.overlay_state.reconnecting_label = Some("Connecting…".to_string());
                         }
                         State::Idle => {
                             v.overlay_state.connected = false;
+                            clear_inactive_pause(v.hwnd, &mut v, false);
                         }
                     }
                     overlay_dirty = true;
@@ -2031,6 +2046,22 @@ fn handle_overlay_action(
                 });
                 app.borrow_mut().settings.set_viewer_prefs(&v.origin, v.prefs.clone());
             }
+            OverlayAction::TogglePauseWhenInactive => {
+                v.prefs.pause_when_inactive = !v.prefs.pause_when_inactive;
+                v.overlay_state.prefs = v.prefs.clone();
+                app.borrow_mut().settings.set_viewer_prefs(&v.origin, v.prefs.clone());
+                let hwnd = v.hwnd;
+                if !v.prefs.pause_when_inactive {
+                    clear_inactive_pause(hwnd, &mut v, true);
+                } else if !v.window_active {
+                    schedule_inactive_pause(hwnd, &v);
+                }
+            }
+            OverlayAction::ResumeFromInactive => {
+                let hwnd = v.hwnd;
+                v.window_active = true;
+                clear_inactive_pause(hwnd, &mut v, true);
+            }
             OverlayAction::ToggleCaptureSystemKeys => {
                 v.prefs.capture_system_keys = !v.prefs.capture_system_keys;
                 let hwnd = v.hwnd;
@@ -2056,6 +2087,39 @@ fn handle_overlay_action(
         let hwnd = viewer_rc.borrow().hwnd;
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn clear_inactive_pause(hwnd: HWND, v: &mut ViewerController, resume: bool) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
+    }
+    let was_paused = v.paused_inactive;
+    v.paused_inactive = false;
+    v.overlay_state.paused_inactive = false;
+    if was_paused {
+        let _ = v
+            .render_tx
+            .send(RenderCmd::UpdateOverlay(v.overlay_state.clone()));
+        if resume && v.overlay_state.connected && !v.minimized_or_locked {
+            let _ = v.session_tx.send(SessionCmd::SetVideoActive(true));
+        }
+    }
+}
+
+fn schedule_inactive_pause(hwnd: HWND, v: &ViewerController) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
+    }
+    if v.prefs.pause_when_inactive
+        && v.overlay_state.connected
+        && !v.window_active
+        && !v.minimized_or_locked
+        && !v.paused_inactive
+    {
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_INACTIVE_PAUSE, INACTIVE_PAUSE_MS, None);
         }
     }
 }
@@ -2129,11 +2193,22 @@ unsafe extern "system" fn viewer_wnd_proc(
             let nw = (lparam.0 & 0xFFFF) as u32;
             let nh = ((lparam.0 >> 16) & 0xFFFF) as u32;
             with_viewer(hwnd, |_, v| {
-                let vb = v.borrow();
+                let mut vb = v.borrow_mut();
                 if kind == SIZE_MINIMIZED {
+                    vb.minimized_or_locked = true;
+                    let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
                     let _ = vb.session_tx.send(SessionCmd::SetVideoActive(false));
                 } else if nw > 0 && nh > 0 {
-                    let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
+                    vb.minimized_or_locked = false;
+                    if vb.window_active {
+                        clear_inactive_pause(hwnd, &mut vb, false);
+                    }
+                    if !vb.paused_inactive {
+                        let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
+                        if !vb.window_active {
+                            schedule_inactive_pause(hwnd, &vb);
+                        }
+                    }
                     let _ = vb.render_tx.send(RenderCmd::Resize {
                         width: nw,
                         height: nh,
@@ -2209,19 +2284,49 @@ unsafe extern "system" fn viewer_wnd_proc(
                         }
                     });
                 }
+                TIMER_INACTIVE_PAUSE => {
+                    let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
+                    with_viewer(hwnd, |_, v| {
+                        let mut vb = v.borrow_mut();
+                        if vb.prefs.pause_when_inactive
+                            && vb.overlay_state.connected
+                            && !vb.window_active
+                            && !vb.minimized_or_locked
+                            && !vb.paused_inactive
+                        {
+                            vb.paused_inactive = true;
+                            vb.overlay_state.paused_inactive = true;
+                            let _ = vb.session_tx.send(SessionCmd::SetVideoActive(false));
+                            let _ = vb
+                                .render_tx
+                                .send(RenderCmd::UpdateOverlay(vb.overlay_state.clone()));
+                        }
+                    });
+                }
                 _ => {}
             }
             return LRESULT(0);
         }
         WM_WTSSESSION_CHANGE => {
             with_viewer(hwnd, |_, v| {
-                let vb = v.borrow();
+                let mut vb = v.borrow_mut();
                 match wparam.0 as u32 {
                     WTS_SESSION_LOCK => {
+                        vb.minimized_or_locked = true;
+                        let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
                         let _ = vb.session_tx.send(SessionCmd::SetVideoActive(false));
                     }
                     WTS_SESSION_UNLOCK => {
-                        let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
+                        vb.minimized_or_locked = false;
+                        if vb.window_active {
+                            clear_inactive_pause(hwnd, &mut vb, false);
+                        }
+                        if !vb.paused_inactive {
+                            let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
+                            if !vb.window_active {
+                                schedule_inactive_pause(hwnd, &vb);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2230,24 +2335,35 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_POWERBROADCAST => {
             with_viewer(hwnd, |_, v| {
-                let vb = v.borrow();
                 match wparam.0 as u32 {
                     PBT_APMSUSPEND => {
-                        let _ = vb.session_tx.send(SessionCmd::Sleep);
+                        let _ = v.borrow().session_tx.send(SessionCmd::Sleep);
                     }
                     PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
-                        let _ = vb.session_tx.send(SessionCmd::Wake);
+                        let _ = v.borrow().session_tx.send(SessionCmd::Wake);
                     }
                     PBT_POWERSETTINGCHANGE if lparam.0 != 0 => {
                         let ps = &*(lparam.0 as *const POWERBROADCAST_SETTING);
                         if ps.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && ps.DataLength >= 4 {
                             let state = *(ps.Data.as_ptr() as *const u32);
+                            let mut vb = v.borrow_mut();
                             if state == 0 {
+                                vb.minimized_or_locked = true;
+                                let _ = KillTimer(Some(hwnd), TIMER_INACTIVE_PAUSE);
                                 let _ = vb.session_tx.send(SessionCmd::ScreensSlept);
                                 let _ = vb.session_tx.send(SessionCmd::SetVideoActive(false));
                             } else {
+                                vb.minimized_or_locked = false;
                                 let _ = vb.session_tx.send(SessionCmd::Wake);
-                                let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
+                                if vb.window_active {
+                                    clear_inactive_pause(hwnd, &mut vb, false);
+                                }
+                                if !vb.paused_inactive {
+                                    let _ = vb.session_tx.send(SessionCmd::SetVideoActive(true));
+                                    if !vb.window_active {
+                                        schedule_inactive_pause(hwnd, &vb);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2271,8 +2387,14 @@ unsafe extern "system" fn viewer_wnd_proc(
             let active = (wparam.0 & 0xFFFF) != 0;
             with_viewer(hwnd, |_, v| {
                 let mut vb = v.borrow_mut();
+                vb.window_active = active;
                 let want_hook = active && vb.prefs.capture_system_keys;
                 vb.sys_hook.set_enabled(hwnd, want_hook);
+                if active {
+                    clear_inactive_pause(hwnd, &mut vb, true);
+                } else {
+                    schedule_inactive_pause(hwnd, &vb);
+                }
             });
         }
         WM_KILLFOCUS => {

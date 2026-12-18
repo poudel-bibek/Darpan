@@ -13,7 +13,7 @@
   if (IS_MAC) document.documentElement.classList.add('mac');
 
   // ------------------------------------------------------------ settings (per viewer)
-  const DEFAULTS = { quality: '15000', fps: '60', fullGpu: false, scale: 'fit', fit: false, fitScale: 0, cmd: 'ctrl', scroll: 1, invert: false, stats: false, pillX: 0.84, audio: true };
+  const DEFAULTS = { quality: '15000', fps: '60', fullGpu: false, pauseInactive: true, scale: 'fit', fit: false, fitScale: 0, cmd: 'ctrl', scroll: 1, invert: false, stats: false, pillX: 0.84, audio: true };
   const readJSON = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } };
   const writeJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
   const forget = (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } };
@@ -397,6 +397,7 @@
     const was = S.connected;
     S.connected = false; S.ws = null;
     clearTimeout(fitTimer); fitAsked = null;
+    clearInactivePause(false);
     syncTimers();
     resetDecoder(true);
     stopSound();
@@ -426,7 +427,7 @@
 
   // ------------------------------------------------------------ video
   function startStream() {
-    if (S.connected && !document.hidden) send({ t: 'start', codec: 'h264', fps: +settings.fps, bitrate: +settings.quality, gpu: settings.fullGpu ? 'full' : 'lean' });
+    if (S.connected && !document.hidden && !pausedForInactive) send({ t: 'start', codec: 'h264', fps: +settings.fps, bitrate: +settings.quality, gpu: settings.fullGpu ? 'full' : 'lean' });
   }
   H.stream = (m) => {
     resetDecoder(false);
@@ -857,7 +858,8 @@
     pressed.clear();
     metaDown = false;
   }
-  window.addEventListener('blur', releaseAll);
+  window.addEventListener('blur', () => { releaseAll(); scheduleInactivePause(); });
+  window.addEventListener('focus', () => clearInactivePause(true));
   function focusSink() { if (document.activeElement !== sink) sink.focus({ preventScroll: true }); }
 
   function combo(spec) {
@@ -1736,7 +1738,7 @@
       });
     }
   }
-  const scrollEl = $('scrollSpeed'), invertEl = $('invertScroll'), fullGpuEl = $('fullGpu');
+  const scrollEl = $('scrollSpeed'), invertEl = $('invertScroll'), fullGpuEl = $('fullGpu'), pauseInactiveEl = $('pauseInactive');
   scrollEl.addEventListener('input', () => { settings.scroll = +scrollEl.value; saveSettings(); });
   invertEl.addEventListener('change', () => { settings.invert = invertEl.checked; saveSettings(); });
   fullGpuEl.addEventListener('change', () => {           // the Linux computer's GPU, not this one's
@@ -1744,6 +1746,12 @@
     saveSettings();
     renderInEffect();
     send({ t: 'cfg', gpu: settings.fullGpu ? 'full' : 'lean' });
+  });
+  pauseInactiveEl.addEventListener('change', () => {
+    settings.pauseInactive = pauseInactiveEl.checked;
+    saveSettings();
+    if (!settings.pauseInactive) clearInactivePause(true);
+    else if (!document.hasFocus()) scheduleInactivePause();
   });
 
   function applySettings() {
@@ -1753,6 +1761,7 @@
     scrollEl.value = settings.scroll;
     invertEl.checked = !!settings.invert;
     fullGpuEl.checked = !!settings.fullGpu;
+    pauseInactiveEl.checked = settings.pauseInactive !== false;
     $('stats').hidden = !settings.stats;
     bar.querySelector('[data-act=stats]').classList.toggle('on', !!settings.stats);
     const audioBtn = bar.querySelector('[data-act=audio]');
@@ -1805,7 +1814,7 @@
     $('stats').textContent = lines.join('\n');
   }
   function syncTimers() {
-    const active = S.connected && !document.hidden;
+    const active = S.connected && !document.hidden && !pausedForInactive;
     S.timersActive = active;
     if (active && !statsTimer) statsTimer = setInterval(tickStats, 500);
     else if (!active && statsTimer) { clearInterval(statsTimer); statsTimer = 0; }
@@ -1814,13 +1823,52 @@
     if (!active) { S.fps = 0; S.mbps = 0; S.fpsN = 0; S.bytesN = 0; updateDot(); }
   }
 
+  // ------------------------------------------------------------ inactive pause + blur (15 s grace)
+  const INACTIVE_PAUSE_MS = 15000;
+  let inactiveTimer = 0, pausedForInactive = false;
+  function clearInactivePause(resume) {
+    if (inactiveTimer) { clearTimeout(inactiveTimer); inactiveTimer = 0; }
+    if (!pausedForInactive) return;
+    pausedForInactive = false;
+    $('inactiveBlur').hidden = true;
+    syncTimers();
+    if (resume && S.connected && !document.hidden) {
+      startStream();
+      ping();
+      if (settings.fit) requestFitSoon(200);
+    }
+  }
+  function scheduleInactivePause() {
+    if (inactiveTimer) { clearTimeout(inactiveTimer); inactiveTimer = 0; }
+    if (!settings.pauseInactive || !S.connected || document.hidden || pausedForInactive) return;
+    inactiveTimer = setTimeout(() => {
+      inactiveTimer = 0;
+      if (!settings.pauseInactive || !S.connected || document.hidden || document.hasFocus()) return;
+      pausedForInactive = true;
+      clearTimeout(fitTimer);
+      dropQueued();
+      releaseAll();
+      send({ t: 'stop' });
+      $('inactiveBlur').hidden = false;
+      syncTimers();
+    }, INACTIVE_PAUSE_MS);
+  }
+  $('inactiveBlur').addEventListener('click', () => { clearInactivePause(true); focusSink(); });
+
   // ------------------------------------------------------------ page lifecycle
   document.addEventListener('visibilitychange', () => {
+    if (document.hidden && inactiveTimer) { clearTimeout(inactiveTimer); inactiveTimer = 0; }
     syncTimers();
     syncAudioStats();
     if (!S.connected) return;
     if (document.hidden) { clearTimeout(fitTimer); dropQueued(); releaseAll(); send({ t: 'stop' }); }   // host encoder idles → ~0 cost
-    else { startStream(); ping(); if (settings.fit) requestFitSoon(200); }
+    else if (document.hasFocus()) {
+      if (pausedForInactive) clearInactivePause(true);
+      else { startStream(); ping(); if (settings.fit) requestFitSoon(200); }
+    } else if (!pausedForInactive) {
+      startStream(); ping(); if (settings.fit) requestFitSoon(200);
+      scheduleInactivePause();
+    }
   });
   window.addEventListener('beforeunload', (e) => { if (S.connected) { e.preventDefault(); e.returnValue = ''; } });
 
@@ -1832,6 +1880,7 @@
   }
   function setLoginMsg(t, err) { const el = $('loginMsg'); el.textContent = t || ''; el.classList.toggle('err', !!err); }
   function showLogin(msg, err) {
+    clearInactivePause(false);
     $('overlay').hidden = true;
     $('viewer').hidden = true;
     $('login').hidden = false;
@@ -1846,6 +1895,7 @@
   function disconnect() {
     S.want = false;
     clearTimeout(fitTimer);
+    clearInactivePause(false);
     releaseAll();
     if (S.ws) S.ws.close(1000);
     syncTimers();

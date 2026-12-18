@@ -70,6 +70,9 @@ def _ensure_css():
         padding: 20px 24px;
         box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
     }
+    .darpan-inactive-scrim {
+        background-color: rgba(11, 12, 14, 0.28);
+    }
     """
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
@@ -124,6 +127,7 @@ class VideoCanvas(Gtk.Widget):
         self._video_h = 0
         self._draw_rect = (0.0, 0.0, 0.0, 0.0)
         self._scale_1to1 = False
+        self._blurred = False
         self._cursor_cache = {}
         self._hidden_cursor = Gdk.Cursor.new_from_name("none", None)
         self._bg_rgba = Gdk.RGBA()
@@ -145,6 +149,12 @@ class VideoCanvas(Gtk.Widget):
     def set_scale_1to1(self, enabled):
         self._scale_1to1 = bool(enabled)
         self.queue_draw()
+
+    def set_blurred(self, enabled):
+        b = bool(enabled)
+        if self._blurred != b:
+            self._blurred = b
+            self.queue_draw()
 
     def physical_size(self):
         sf = max(1, int(self.get_scale_factor() or 1))
@@ -221,7 +231,12 @@ class VideoCanvas(Gtk.Widget):
 
         dst = Graphene.Rect()
         dst.init(dx, dy, dw, dh)
+        blurred = self._blurred and hasattr(snapshot, "push_blur")
+        if blurred:
+            snapshot.push_blur(12.0)
         snapshot.append_scaled_texture(tex, filt, dst)
+        if blurred:
+            snapshot.pop()
 
 
 # ---------------------------------------------------------------- FilesDialog
@@ -730,6 +745,8 @@ class FilesDialog(Adw.Window):
 class ViewerWindow(Adw.ApplicationWindow):
     """Interactive native GTK4 remote desktop viewer window."""
 
+    INACTIVE_PAUSE_SECONDS = 15
+
     def __init__(
         self,
         app,
@@ -757,6 +774,9 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.allow_444 = bool(prefs.get("allow_444", True))
         self.audio_on = bool(prefs.get("audio", True))
         self.show_stats = bool(prefs.get("stats", False))
+        self.pause_when_inactive = bool(
+            prefs.get("pause_when_inactive", self.saved_hosts.get_pref("pause_when_inactive", True))
+        )
         self._fit_scale = int(prefs.get("fit_scale", 100))
 
         # Observable session state (also inspected by automated E2E tests)
@@ -783,6 +803,8 @@ class ViewerWindow(Adw.ApplicationWindow):
         self._files_dialog = None
         self._closed = False
         self._paused_for_suspend = False
+        self._paused_for_inactive = False
+        self._inactive_timer_id = 0
 
         self.decoder = viewer_media.VideoDecoder(
             on_frame=self._on_decoded_frame,
@@ -798,6 +820,32 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.overlay = Gtk.Overlay()
         self.canvas = VideoCanvas()
         self.overlay.set_child(self.canvas)
+
+        # Subtle frosted scrim + resume pill shown when video pauses after 15 s inactive
+        self.inactive_overlay = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            hexpand=True,
+            vexpand=True,
+            halign=Gtk.Align.FILL,
+            valign=Gtk.Align.FILL,
+            visible=False,
+        )
+        self.inactive_overlay.add_css_class("darpan-inactive-scrim")
+        inactive_pill = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+            hexpand=True,
+            vexpand=True,
+        )
+        inactive_lbl = Gtk.Label(label="Paused in background — click to resume")
+        inactive_lbl.add_css_class("darpan-pill")
+        inactive_pill.append(inactive_lbl)
+        self.inactive_overlay.append(inactive_pill)
+        inactive_click = Gtk.GestureClick(button=0)
+        inactive_click.connect("pressed", self._on_inactive_overlay_clicked)
+        self.inactive_overlay.add_controller(inactive_click)
+        self.overlay.add_overlay(self.inactive_overlay)
 
         # Floating pill toolbar
         self.pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
@@ -894,6 +942,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         self._rebuild_display_menu()
         self._wire_input()
         self.connect("close-request", self._on_close_request)
+        self.connect("notify::is-active", self._on_active_changed)
         if self.find_property("suspended") is not None:
             self.connect("notify::suspended", self._on_suspended_changed)
         if self.find_property("fullscreened") is not None:
@@ -935,6 +984,8 @@ class ViewerWindow(Adw.ApplicationWindow):
         self._lockout_timer_id = GLib.timeout_add_seconds(1, tick)
 
     def _mark_disconnected_ui(self):
+        self._clear_inactive_pause(resume=False)
+        self._paused_for_suspend = False
         self.connected = False
         self._held_keys.clear()
         self._pressed_buttons.clear()
@@ -1068,6 +1119,8 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.canvas.clear_cursor_cache()
         self._attach_clipboard()
         self.canvas.grab_focus()
+        if not self.is_active():
+            self._schedule_inactive_pause()
 
     def _on_denied(self, reason, retry):
         if reason == "locked":
@@ -1327,6 +1380,13 @@ class ViewerWindow(Adw.ApplicationWindow):
         chk_stats.connect("toggled", self._on_toggle_stats)
         self.display_box.append(chk_stats)
 
+        chk_inactive = Gtk.CheckButton(
+            label="Pause video when inactive (15 s)",
+            active=self.pause_when_inactive,
+        )
+        chk_inactive.connect("toggled", self._on_toggle_pause_inactive)
+        self.display_box.append(chk_inactive)
+
     def _send_fit(self, scale):
         sess = self.session
         if sess is None:
@@ -1370,6 +1430,14 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.show_stats = btn.get_active()
         self._save_host_setting(stats=self.show_stats)
         self._update_stats_label()
+
+    def _on_toggle_pause_inactive(self, btn):
+        self.pause_when_inactive = btn.get_active()
+        self._save_host_setting(pause_when_inactive=self.pause_when_inactive)
+        if not self.pause_when_inactive:
+            self._clear_inactive_pause(resume=True)
+        elif self.connected and not self.is_active():
+            self._schedule_inactive_pause()
 
     def _on_audio_toggled(self, btn):
         self.audio_on = btn.get_active()
@@ -1574,17 +1642,85 @@ class ViewerWindow(Adw.ApplicationWindow):
         _bg(upload_all, done)
         return True
 
+    def _clear_inactive_timer(self):
+        if self._inactive_timer_id:
+            GLib.source_remove(self._inactive_timer_id)
+            self._inactive_timer_id = 0
+
+    def _schedule_inactive_pause(self):
+        self._clear_inactive_timer()
+        if (
+            self._closed
+            or not self.connected
+            or not self.pause_when_inactive
+            or self._paused_for_inactive
+            or self._paused_for_suspend
+        ):
+            return
+        self._inactive_timer_id = GLib.timeout_add_seconds(
+            self.INACTIVE_PAUSE_SECONDS, self._trigger_inactive_pause
+        )
+
+    def _trigger_inactive_pause(self):
+        self._inactive_timer_id = 0
+        sess = self.session
+        if (
+            self._closed
+            or not self.connected
+            or sess is None
+            or not self.pause_when_inactive
+            or self.is_active()
+            or self._paused_for_suspend
+            or self._paused_for_inactive
+        ):
+            return False
+        self._paused_for_inactive = True
+        self.canvas.set_blurred(True)
+        self.inactive_overlay.set_visible(True)
+        sess.call(sess.client.send_stop)
+        return False
+
+    def _clear_inactive_pause(self, resume=True):
+        self._clear_inactive_timer()
+        was_paused = self._paused_for_inactive
+        self._paused_for_inactive = False
+        self.canvas.set_blurred(False)
+        self.inactive_overlay.set_visible(False)
+        sess = self.session
+        if resume and was_paused and self.connected and sess is not None and not self._paused_for_suspend:
+            sess.call(sess.client.send_start, self.fps, self.bitrate, "full" if self.full_gpu else "lean")
+
+    def _on_inactive_overlay_clicked(self, *_):
+        self._clear_inactive_pause(resume=True)
+        self.canvas.grab_focus()
+
+    def _on_active_changed(self, _win, _pspec):
+        if self._closed or not self.connected:
+            return
+        if self.is_active():
+            self._clear_inactive_pause(resume=True)
+        else:
+            self._schedule_inactive_pause()
+
     def _on_suspended_changed(self, _win, _pspec):
         sess = self.session
         if not self.connected or sess is None:
             return
         suspended = bool(self.get_property("suspended"))
         if suspended and not self._paused_for_suspend:
+            self._clear_inactive_timer()
+            was_inactive = self._paused_for_inactive
             self._paused_for_suspend = True
-            sess.call(sess.client.send_stop)
+            if not was_inactive:
+                sess.call(sess.client.send_stop)
         elif not suspended and self._paused_for_suspend:
             self._paused_for_suspend = False
-            sess.call(sess.client.send_start, self.fps, self.bitrate, "full" if self.full_gpu else "lean")
+            if self.is_active():
+                self._clear_inactive_pause(resume=False)
+                sess.call(sess.client.send_start, self.fps, self.bitrate, "full" if self.full_gpu else "lean")
+            elif not self._paused_for_inactive:
+                sess.call(sess.client.send_start, self.fps, self.bitrate, "full" if self.full_gpu else "lean")
+                self._schedule_inactive_pause()
 
     def _on_close_request(self, _win):
         self.teardown()
@@ -1594,6 +1730,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         if self._closed:
             return
         self._closed = True
+        self._clear_inactive_pause(resume=False)
         self._clear_lockout_timer()
         self._clear_pending_move()
         self._detach_clipboard()
