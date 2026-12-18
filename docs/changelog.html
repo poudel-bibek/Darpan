@@ -21,6 +21,17 @@
     <h1>Changelog</h1>
     <p class="lede">What's new in Darpan. Desktop apps update themselves.</p>
   </header>
+  <article class="release" id="v2.1.2">
+    <h2>Rock-solid Mac → Windows, Mac Menu Bar mode &amp; Background Pause</h2>
+    <p class="meta"><b>Version 2.1.2</b> · <time datetime="2026-12-18">December 18, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.1.2">Downloads</a></p>
+    <p class="intro">Makes Mac-to-Windows connections fast and freeze-free with real GPU hardware encoding, adds an optional Menu Bar mode on Mac, and pauses background video automatically across all clients to save power.</p>
+    <ul>
+      <li><b>Windows Host GPU hardware encoding &amp; freeze fixes:</b> fixed Media Foundation hardware encoding on Intel Quick Sync and NVIDIA GPUs, instant first-frame capture on idle desktops, clean DXGI recovery after lock/UAC/display changes, prioritized control/video framing with backpressure and encoder stall recovery, and reliable cursor rendering.</li>
+      <li><b>Mac → Windows polish &amp; occlusion-resume fix:</b> clear GPU encoder labels (<em>Media Foundation</em> and <em>VideoToolbox</em>), Windows shortcut buttons (<em>Win</em>, <em>Task Mgr</em>, <em>Desk ←/→</em>), clean disconnect handling, and a fix for macOS window resizing/blinking when returning from background.</li>
+      <li><b>Optional Menu Bar mode (Mac):</b> enable <em>Keep in Menu Bar</em> in Settings to hide the Dock icon when all windows are closed, connect from a compact menu bar popover, and exit completely with the <em>Quit</em> button at 0&nbsp;% idle CPU.</li>
+      <li><b>Pause video when inactive (Mac, Windows, Linux &amp; Web):</b> enabled by default — after 15&nbsp;seconds unfocused, video streaming pauses (0&nbsp;% host encode / client decode) behind a frosted blur overlay while sound keeps playing, and resumes instantly on focus or click without clicking through to the remote desktop.</li>
+    </ul>
+  </article>
   <article class="release" id="v2.1.1">
     <h2>Windows Host onboarding &amp; Tailscale sign-in</h2>
     <p class="meta"><b>Version 2.1.1</b> · <time datetime="2026-12-06">December 6, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.1.1">Downloads</a></p>
