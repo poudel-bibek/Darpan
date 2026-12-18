@@ -56,6 +56,9 @@ final class Session: NSObject {
     /// again. And the request waiting for the window to settle (each size is a mode switch on the Linux side).
     private var fitAsked: Fit?
     private var fitWork: DispatchWorkItem?
+    private var pausedForInactivity = false
+    private var wasOccluded = false
+    private var inactivePauseWork: DispatchWorkItem?
     private var uploadToasts: [String: ToastStack.Toast] = [:]
     private let proxy: SOCKSProxy?
     private var caps: [String] = []
@@ -130,6 +133,7 @@ final class Session: NSObject {
     private func wire() {
         video.delegate = self
         video.dropHighlight = { [weak self] on in self?.content.drop.isHidden = !on }
+        content.inactiveOverlay.onResume = { [weak self] in self?.activateAndResumeFromInactivity() }
         keyboard.send = { [weak self] m in self?.client.send(m) }
         keyboard.beforePaste = { [weak self] in
             guard let self else { return true }
@@ -234,17 +238,24 @@ final class Session: NSObject {
             if on && !KeyboardCapture.accessibilityTrusted { KeyboardCapture.requestAccessibility() }
             self?.updateTap()
         }.store(in: &bag)
+        settings.$pauseWhenInactive.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] on in
+            guard let self else { return }
+            if on { self.scheduleInactivePauseIfNeeded() } else { self.resumeFromInactivity() }
+        }.store(in: &bag)
 
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) {
             [weak self] _ in
             guard let self, self.isConnected, self.window.isKeyWindow else { return }
+            self.resumeFromInactivity()
             self.clipboard.poll()                        // something may have been copied in another app
             self.model.accessibilityTrusted = KeyboardCapture.accessibilityTrusted
             self.updateTap()
         })
         observers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) {
-            [weak self] _ in self?.releaseInput()
+            [weak self] _ in
+            self?.releaseInput()
+            self?.scheduleInactivePauseIfNeeded()
         })
         observers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) {
             [weak self] _ in
@@ -342,6 +353,7 @@ final class Session: NSObject {
         fitWork?.cancel()
         fitWork = nil
         guard settings.fits(address.origin), isConnected, window.occlusionState.contains(.visible),
+              !pausedForInactivity,
               let m = model.modes, !m.fitScales.isEmpty,
               !window.inLiveResize, !fullScreenMoving, !isSizingProgrammatically
         else { return }
@@ -367,6 +379,71 @@ final class Session: NSObject {
         client.send(Msg.resFit(want))
     }
 
+    private var isViewerFocused: Bool {
+        window.isKeyWindow || popover?.isShown == true || tip?.isShown == true || window.attachedSheet != nil
+    }
+
+    private func cancelInactivePauseTimer() {
+        inactivePauseWork?.cancel()
+        inactivePauseWork = nil
+    }
+
+    private func updateVideoActive() {
+        let visible = window.occlusionState.contains(.visible)
+        let active = InactivePausePolicy.isVideoActive(visible: visible, pausedForInactivity: pausedForInactivity)
+        client.setVideoActive(active)
+        let showOverlay = InactivePausePolicy.shouldShowOverlay(connected: isConnected, visible: visible,
+                                                                pausedForInactivity: pausedForInactivity)
+        content.inactiveOverlay.isHidden = !showOverlay
+    }
+
+    private func scheduleInactivePauseIfNeeded() {
+        guard !ended, !pausedForInactivity, inactivePauseWork == nil else { return }
+        let visible = window.occlusionState.contains(.visible)
+        guard InactivePausePolicy.shouldSchedulePause(enabled: settings.pauseWhenInactive,
+                                                      connected: isConnected,
+                                                      visible: visible,
+                                                      isKey: isViewerFocused) else { return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.ended else { return }
+            self.inactivePauseWork = nil
+            let vis = self.window.occlusionState.contains(.visible)
+            guard InactivePausePolicy.shouldPauseAfterDelay(enabled: self.settings.pauseWhenInactive,
+                                                            connected: self.isConnected,
+                                                            visible: vis,
+                                                            isKey: self.isViewerFocused) else { return }
+            self.pausedForInactivity = true
+            self.fitWork?.cancel()
+            self.fitWork = nil
+            self.updateVideoActive()
+            self.updateTicker()
+        }
+        inactivePauseWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + InactivePausePolicy.delaySeconds, execute: w)
+    }
+
+    private func resumeFromInactivity() {
+        cancelInactivePauseTimer()
+        guard pausedForInactivity else { return }
+        pausedForInactivity = false
+        if InactivePausePolicy.shouldRequestFitImmediatelyOnVisible(
+            fitsWindow: settings.fits(address.origin),
+            hasFitScales: !(model.modes?.fitScales.isEmpty ?? true),
+            isConnected: isConnected),
+           window.occlusionState.contains(.visible) {
+            requestFit()
+        }
+        updateVideoActive()
+        updateTicker()
+    }
+
+    private func activateAndResumeFromInactivity() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(video)
+        resumeFromInactivity()
+    }
+
     /// Everything the host believes is pressed is released there too.
     private func releaseInput() {
         let keys = keyboard.reset()
@@ -379,6 +456,9 @@ final class Session: NSObject {
         ended = true
         fitWork?.cancel()
         fitWork = nil
+        cancelInactivePauseTimer()
+        pausedForInactivity = false
+        content.inactiveOverlay.isHidden = true
         ticker?.invalidate()
         ticker = nil
         tickerInterval = 0
@@ -402,7 +482,7 @@ final class Session: NSObject {
     /// Stats, the quality dot and the clipboard poll: twice a second while stats are shown (or logged),
     /// once a second otherwise, and only while connected and the window is visible.
     private func updateTicker() {
-        let want = !ended && isConnected && window.occlusionState.contains(.visible)
+        let want = !ended && isConnected && window.occlusionState.contains(.visible) && (!pausedForInactivity || logStats)
         guard want else {
             ticker?.invalidate()
             ticker = nil
@@ -527,6 +607,7 @@ final class Session: NSObject {
         content.gripHint.isHidden = true
         content.toolbar.pinned = false
         settings.toolbarTipSeen = true
+        if !window.isKeyWindow { scheduleInactivePauseIfNeeded() }
     }
 
     private func togglePanel<V: View>(_ item: ToolbarView.Item, _ button: NSButton, _ view: V) {
@@ -543,6 +624,7 @@ final class Session: NSObject {
         p.contentViewController = NSHostingController(rootView: view)
         p.delegate = self
         popover = p
+        cancelInactivePauseTimer()
         content.toolbar.openPanel = item
         p.show(relativeTo: button.bounds, of: button, preferredEdge: button.isFlipped ? .maxY : .minY)
     }
@@ -722,6 +804,9 @@ extension Session: ClientDelegate {
                 showWindow()
                 owner?.sessionDidConnect(self)
                 showToolbarTipOnce()
+            } else {
+                updateVideoActive()
+                if !isViewerFocused { scheduleInactivePauseIfNeeded() }
             }
             updateTicker()
             updateTap()
@@ -730,6 +815,9 @@ extension Session: ClientDelegate {
                 if restarting { owner?.sessionWaitingForHost(self) }
                 return
             }
+            cancelInactivePauseTimer()
+            pausedForInactivity = false
+            content.inactiveOverlay.isHidden = true
             _ = keyboard.reset()                         // that host session is gone, and with it what it held
             _ = video.releaseButtons()
             content.overlay.show(restarting ? "Remote computer restarting…" : "Reconnecting…")
@@ -787,7 +875,10 @@ extension Session: VideoViewDelegate {
     func videoView(_ view: VideoView, rawKey event: NSEvent) { keyboard.keyDown(event) }
     func videoView(_ view: VideoView, typed text: String) { type(text) }
     func videoView(_ view: VideoView, dropped files: [URL]) { send(files: files) }
-    func videoViewPointerDown(_ view: VideoView) { popover?.close() }
+    func videoViewPointerDown(_ view: VideoView) {
+        popover?.close()
+        resumeFromInactivity()
+    }
     var canAcceptFiles: Bool { isConnected }
 
     func videoViewMarkedTextChanged(_ view: VideoView) {
@@ -799,27 +890,47 @@ extension Session: VideoViewDelegate {
 
 extension Session: NSWindowDelegate {
     func windowDidChangeOcclusionState(_ n: Notification) {
+        guard wasConnected else { return }
         let visible = window.occlusionState.contains(.visible)
-        client.setVideoActive(visible)                   // hidden → `stop`: the host encoder idles
         if !visible {
+            wasOccluded = true
+            cancelInactivePauseTimer()
+            pausedForInactivity = false
             fitWork?.cancel()
             fitWork = nil
             releaseInput()
-        } else if settings.fits(address.origin) {
-            fitAsked = nil
-            requestFitSoon()
+            updateVideoActive()
+        } else {
+            let returningFromOcclusion = wasOccluded
+            wasOccluded = false
+            if returningFromOcclusion {
+                if InactivePausePolicy.shouldRequestFitImmediatelyOnVisible(
+                    fitsWindow: settings.fits(address.origin),
+                    hasFitScales: !(model.modes?.fitScales.isEmpty ?? true),
+                    isConnected: isConnected) {
+                    fitAsked = nil
+                    requestFit()
+                } else if settings.fits(address.origin) {
+                    fitAsked = nil
+                    requestFitSoon()
+                }
+            }
+            updateVideoActive()
+            if !isViewerFocused { scheduleInactivePauseIfNeeded() }
         }
         updateTicker()
     }
 
     func windowDidBecomeKey(_ n: Notification) {
         if window.firstResponder !== video { window.makeFirstResponder(video) }
+        resumeFromInactivity()
         updateTap()
     }
 
     func windowDidResignKey(_ n: Notification) {
         releaseInput()
         updateTap()
+        scheduleInactivePauseIfNeeded()
     }
 
     func windowWillClose(_ n: Notification) {
@@ -843,6 +954,11 @@ extension Session: NSWindowDelegate {
 
     func windowDidResize(_ n: Notification) {
         guard !isSizingProgrammatically else { return }
+        if InactivePausePolicy.shouldReleaseFollowPictureOnResize(
+            sized: sized, isSizingProgrammatically: isSizingProgrammatically,
+            fullScreenMoving: fullScreenMoving, isFullScreen: window.styleMask.contains(.fullScreen)) {
+            followPicture = false
+        }
         requestFitSoon()
     }
 
@@ -880,5 +996,6 @@ extension Session: NSPopoverDelegate {
         popover = nil
         content.toolbar.openPanel = nil
         window.makeFirstResponder(video)
+        if !window.isKeyWindow { scheduleInactivePauseIfNeeded() }
     }
 }

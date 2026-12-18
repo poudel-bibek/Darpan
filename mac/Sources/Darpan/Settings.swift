@@ -60,6 +60,8 @@ final class Settings: ObservableObject {
     @Published var checkUpdates: Bool { didSet { d.set(checkUpdates, forKey: "checkUpdates"); Updater.shared.start() } }
     /// Keep Darpan in the menu bar and hide the Dock icon when no windows are open.
     @Published var keepInMenuBar: Bool { didSet { d.set(keepInMenuBar, forKey: MenuBarMode.defaultsKey) } }
+    /// Pause viewer video after 15 s in the background while keeping audio playing.
+    @Published var pauseWhenInactive: Bool { didSet { d.set(pauseWhenInactive, forKey: InactivePausePolicy.defaultsKey) } }
     /// Origins, most recent first.
     @Published private(set) var hosts: [String] { didSet { d.set(hosts, forKey: "hosts") } }
     /// Names and emoji given to computers here (origin → value). Only this Mac shows them.
@@ -68,7 +70,7 @@ final class Settings: ObservableObject {
 
     private init() {
         d.register(defaults: ["toolbarX": 0.84, "toolbarY": 0.05, "remember": true, "checkUpdates": true,
-                              MenuBarMode.defaultsKey: false])
+                              MenuBarMode.defaultsKey: false, InactivePausePolicy.defaultsKey: true])
         fitOff = Set(d.stringArray(forKey: "fitOff") ?? [])
         fitScales = d.dictionary(forKey: "fitScales") as? [String: Int] ?? [:]
         toolbarX = min(1, max(0, d.double(forKey: "toolbarX")))
@@ -79,6 +81,7 @@ final class Settings: ObservableObject {
         network = NetworkMode(rawValue: d.string(forKey: "network") ?? "") ?? .builtIn
         checkUpdates = d.bool(forKey: "checkUpdates")
         keepInMenuBar = d.bool(forKey: MenuBarMode.defaultsKey)
+        pauseWhenInactive = d.bool(forKey: InactivePausePolicy.defaultsKey)
         hosts = (d.stringArray(forKey: "hosts") ?? []).filter { (try? HostAddress(parsing: $0)) != nil }
         names = d.dictionary(forKey: "names") as? [String: String] ?? [:]
         emoji = d.dictionary(forKey: "emoji") as? [String: String] ?? [:]

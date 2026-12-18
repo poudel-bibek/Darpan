@@ -349,6 +349,66 @@ func protocolTests() {
               "enabling menu bar mode does not reopen Connect")
     }
 
+    section("inactive pause and resize policy") {
+        eq(InactivePausePolicy.delaySeconds, 15, "15 s background grace delay")
+        eq(InactivePausePolicy.load(from: [:]), true, "pauseWhenInactive defaults to true")
+        eq(InactivePausePolicy.load(from: [InactivePausePolicy.defaultsKey: false]), false, "reads disabled preference")
+        eq(InactivePausePolicy.load(from: [InactivePausePolicy.defaultsKey: true]), true, "reads enabled preference")
+        eq(InactivePausePolicy.load(from: [InactivePausePolicy.defaultsKey: "no"]), true, "ignores non-bool values")
+
+        check(InactivePausePolicy.shouldSchedulePause(enabled: true, connected: true, visible: true, isKey: false),
+              "schedules pause when enabled, connected, visible, unfocused")
+        check(!InactivePausePolicy.shouldSchedulePause(enabled: false, connected: true, visible: true, isKey: false),
+              "does not schedule when disabled")
+        check(!InactivePausePolicy.shouldSchedulePause(enabled: true, connected: false, visible: true, isKey: false),
+              "does not schedule when disconnected")
+        check(!InactivePausePolicy.shouldSchedulePause(enabled: true, connected: true, visible: false, isKey: false),
+              "does not schedule when already occluded")
+        check(!InactivePausePolicy.shouldSchedulePause(enabled: true, connected: true, visible: true, isKey: true),
+              "does not schedule when focused")
+
+        check(InactivePausePolicy.shouldPauseAfterDelay(enabled: true, connected: true, visible: true, isKey: false),
+              "pauses after delay if still unfocused and visible")
+        check(!InactivePausePolicy.shouldPauseAfterDelay(enabled: true, connected: true, visible: true, isKey: true),
+              "cancels pause if refocused before delay")
+        check(!InactivePausePolicy.shouldPauseAfterDelay(enabled: false, connected: true, visible: true, isKey: false),
+              "cancels pause if setting turned off before delay")
+
+        check(InactivePausePolicy.isVideoActive(visible: true, pausedForInactivity: false), "visible + active -> video on")
+        check(!InactivePausePolicy.isVideoActive(visible: true, pausedForInactivity: true), "visible + inactive paused -> video off")
+        check(!InactivePausePolicy.isVideoActive(visible: false, pausedForInactivity: false), "occluded -> immediate video off")
+        check(!InactivePausePolicy.isVideoActive(visible: false, pausedForInactivity: true), "occluded + paused -> video off")
+
+        check(InactivePausePolicy.shouldShowOverlay(connected: true, visible: true, pausedForInactivity: true),
+              "shows frosted blur overlay when connected, visible, paused")
+        check(!InactivePausePolicy.shouldShowOverlay(connected: false, visible: true, pausedForInactivity: true),
+              "hides blur overlay while reconnecting/disconnected")
+        check(!InactivePausePolicy.shouldShowOverlay(connected: true, visible: false, pausedForInactivity: true),
+              "hides blur overlay when occluded")
+        check(!InactivePausePolicy.shouldShowOverlay(connected: true, visible: true, pausedForInactivity: false),
+              "hides blur overlay when active")
+
+        check(InactivePausePolicy.shouldReleaseFollowPictureOnResize(sized: true, isSizingProgrammatically: false, fullScreenMoving: false, isFullScreen: false),
+              "non-programmatic window tiling/zoom releases followPicture")
+        check(!InactivePausePolicy.shouldReleaseFollowPictureOnResize(sized: false, isSizingProgrammatically: false, fullScreenMoving: false, isFullScreen: false),
+              "pre-initial-sizing resize keeps followPicture")
+        check(!InactivePausePolicy.shouldReleaseFollowPictureOnResize(sized: true, isSizingProgrammatically: true, fullScreenMoving: false, isFullScreen: false),
+              "programmatic sizeWindow keeps followPicture")
+        check(!InactivePausePolicy.shouldReleaseFollowPictureOnResize(sized: true, isSizingProgrammatically: false, fullScreenMoving: true, isFullScreen: false),
+              "fullscreen transition keeps followPicture")
+        check(!InactivePausePolicy.shouldReleaseFollowPictureOnResize(sized: true, isSizingProgrammatically: false, fullScreenMoving: false, isFullScreen: true),
+              "fullscreen resize keeps followPicture")
+
+        check(InactivePausePolicy.shouldRequestFitImmediatelyOnVisible(fitsWindow: true, hasFitScales: true, isConnected: true),
+              "coalesces res.fit immediately on visibility return when fitScales known")
+        check(!InactivePausePolicy.shouldRequestFitImmediatelyOnVisible(fitsWindow: false, hasFitScales: true, isConnected: true),
+              "no immediate fit when fitsWindow off")
+        check(!InactivePausePolicy.shouldRequestFitImmediatelyOnVisible(fitsWindow: true, hasFitScales: false, isConnected: true),
+              "defers fit when fitScales unknown")
+        check(!InactivePausePolicy.shouldRequestFitImmediatelyOnVisible(fitsWindow: true, hasFitScales: true, isConnected: false),
+              "no immediate fit when disconnected")
+    }
+
     section("clock sync and latency") {
         var c = ClockSync()
         // Host clock = local + 5 s. Ping sent at 1000 ms, pong at 1020 ms: the host stamped it mid-way.
