@@ -338,6 +338,15 @@ func protocolTests() {
               "menu bar mode failure uses Connect window if already visible")
         check(!MenuBarMode.shouldOpenPopoverOnSessionFailure(keepInMenuBar: true, hasFailure: false, connectWindowVisible: false),
               "clean disconnect does not pop open popover")
+
+        check(MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: true, keepInMenuBar: false, openWindowCount: 0),
+              "disabling menu bar mode with no windows reopens Connect")
+        check(!MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: false, keepInMenuBar: false, openWindowCount: 0),
+              "standard mode sharing toggle does not reopen Connect")
+        check(!MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: true, keepInMenuBar: false, openWindowCount: 1),
+              "disabling menu bar mode with an open window does not steal focus")
+        check(!MenuBarMode.shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: false, keepInMenuBar: true, openWindowCount: 0),
+              "enabling menu bar mode does not reopen Connect")
     }
 
     section("clock sync and latency") {

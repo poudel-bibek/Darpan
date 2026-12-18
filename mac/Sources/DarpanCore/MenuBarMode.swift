@@ -52,6 +52,14 @@ public enum MenuBarMode {
         keepInMenuBar && hasFailure && !connectWindowVisible
     }
 
+    /// Reopen the standalone Connect window only on an explicit `true -> false` toggle of
+    /// "Keep in menu bar" when no windows are open — never on unrelated sharing-state changes.
+    public static func shouldReopenConnectWindowOnToggle(wasKeepInMenuBar: Bool,
+                                                         keepInMenuBar: Bool,
+                                                         openWindowCount: Int) -> Bool {
+        wasKeepInMenuBar && !keepInMenuBar && openWindowCount <= 0
+    }
+
     /// Reads the stored preference from a UserDefaults-style dictionary (defaults to `false`).
     public static func load(from plist: [String: Any]) -> Bool {
         (plist[defaultsKey] as? Bool) ?? false

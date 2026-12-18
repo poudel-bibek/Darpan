@@ -83,15 +83,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         precondition(Updater.publicKey == UpdateManifest.releasePublicKey, "Release public key mismatch")
         Updater.shared.configure(.fullApp, autoCheckEnabled: { Settings.shared.checkUpdates })
         Updater.shared.start()
+        var prevKeepInMenuBar = Settings.shared.keepInMenuBar
         menuBarWatch = Settings.shared.$keepInMenuBar
             .combineLatest(HostController.shared.$isSharing)
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] keepInMenuBar, sharing in
                 guard let self else { return }
+                let wasKeepInMenuBar = prevKeepInMenuBar
+                prevKeepInMenuBar = keepInMenuBar
                 self.applyMenuBarVisibility(keepInMenuBar: keepInMenuBar, sharing: sharing)
                 self.updateDockPolicy()
-                if !keepInMenuBar && self.openWindowCount == 0 && !self.terminating {
+                if !self.terminating && MenuBarMode.shouldReopenConnectWindowOnToggle(
+                    wasKeepInMenuBar: wasKeepInMenuBar, keepInMenuBar: keepInMenuBar,
+                    openWindowCount: self.openWindowCount) {
                     self.showConnectWindow()
                 }
             }

@@ -70,8 +70,10 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         p.animates = true
         p.delegate = self
         let view = ConnectView(model: model, discovery: discovery, compact: true, onQuit: { [weak self] in
-            self?.closePopover()
-            self?.onQuit()
+            DispatchQueue.main.async {
+                self?.closePopover()
+                self?.onQuit()
+            }
         })
         let hostVC = NSHostingController(rootView: view)
         hostVC.sizingOptions = [.preferredContentSize]
