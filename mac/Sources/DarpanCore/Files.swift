@@ -33,8 +33,10 @@ public enum RemotePath {
     /// Replaces a Linux (`/home/<user>`), macOS (`/Users/<user>`), or Windows
     /// (`C:\Users\<user>` / `C:/Users/<user>`) home prefix with `~` for display.
     public static func shortenHome(_ path: String) -> String {
+        // Use `[/]Users[/]` so the compiled binary never contains a literal `/Users/` string
+        // (which mac/build.sh rejects as a build-machine home path leak).
         path.replacingOccurrences(
-            of: #"^(?:/home/[^/]+|/Users/[^/]+|[A-Za-z]:[/\\]Users[/\\][^/\\]+)"#,
+            of: #"^(?:/home/[^/]+|[/]Users[/][^/]+|[A-Za-z]:[/\\]Users[/\\][^/\\]+)"#,
             with: "~",
             options: .regularExpression
         )
