@@ -49,6 +49,8 @@ pub enum OverlayAction {
     SetQuality(u32),
     SetFps(u16),
     ToggleFullGpu,
+    TogglePauseWhenInactive,
+    ResumeFromInactive,
     ToggleCaptureSystemKeys,
     SendShortcut(&'static [&'static str]),
 }
@@ -63,6 +65,7 @@ struct HitZone {
 pub struct OverlayState {
     pub title: String,
     pub connected: bool,
+    pub paused_inactive: bool,
     pub reconnecting_label: Option<String>,
     pub toolbar_visible: bool,
     pub popover: PopoverKind,
@@ -77,6 +80,7 @@ impl Default for OverlayState {
         Self {
             title: "Darpan".to_string(),
             connected: false,
+            paused_inactive: false,
             reconnecting_label: None,
             toolbar_visible: true,
             popover: PopoverKind::None,
@@ -104,6 +108,7 @@ pub struct OverlayRenderer {
     brush_muted: ID2D1SolidColorBrush,
     brush_good: ID2D1SolidColorBrush,
     brush_err: ID2D1SolidColorBrush,
+    brush_scrim: ID2D1SolidColorBrush,
     hits: Vec<HitZone>,
 }
 
@@ -135,6 +140,7 @@ impl OverlayRenderer {
         let brush_muted = make_brush(&ctx, 0.72, 0.75, 0.81, 1.0)?;
         let brush_good = make_brush(&ctx, 0.30, 0.80, 0.48, 1.0)?;
         let brush_err = make_brush(&ctx, 0.93, 0.35, 0.37, 0.95)?;
+        let brush_scrim = make_brush(&ctx, 0.04, 0.05, 0.07, 0.72)?;
 
         Ok(Self {
             _d2d_factory: d2d_factory,
@@ -152,6 +158,7 @@ impl OverlayRenderer {
             brush_muted,
             brush_good,
             brush_err,
+            brush_scrim,
             hits: Vec::new(),
         })
     }
@@ -204,6 +211,10 @@ impl OverlayRenderer {
             self.ctx.SetDpi(dpi, dpi);
             self.ctx.SetTarget(&target);
             self.ctx.BeginDraw();
+        }
+
+        if state.paused_inactive && state.reconnecting_label.is_none() {
+            self.draw_inactive_scrim(w, h);
         }
 
         if state.toolbar_visible || state.popover != PopoverKind::None {
@@ -295,7 +306,7 @@ impl OverlayRenderer {
             .modes
             .as_ref()
             .is_some_and(|m| m.monitors.len() > 1);
-        let ph = if has_monitors { 340.0 } else { 290.0 };
+        let ph = if has_monitors { 370.0 } else { 320.0 };
 
         self.fill_rounded([x0, y0, x0 + pw, y0 + ph], 12.0, &self.brush_bg);
         self.stroke_rounded([x0, y0, x0 + pw, y0 + ph], 12.0, &self.brush_border);
@@ -406,7 +417,31 @@ impl OverlayRenderer {
         );
         self.draw_text("More GPU", gpu_r, &self.font_label, &self.brush_text);
         self.hits.push(HitZone { rect: gpu_r, action: OverlayAction::ToggleFullGpu });
-        cy += 34.0;
+        cy += 32.0;
+
+        // Power-saving pause when unfocused
+        let pause_r = [x0 + 14.0, cy, x0 + pw - 14.0, cy + 24.0];
+        let pause_on = state.prefs.pause_when_inactive;
+        self.fill_rounded(
+            pause_r,
+            6.0,
+            if pause_on { &self.brush_accent } else { &self.brush_card },
+        );
+        self.draw_text(
+            if pause_on {
+                "Pause video when inactive (15 s): On"
+            } else {
+                "Pause video when inactive (15 s): Off"
+            },
+            pause_r,
+            &self.font_label,
+            &self.brush_text,
+        );
+        self.hits.push(HitZone {
+            rect: pause_r,
+            action: OverlayAction::TogglePauseWhenInactive,
+        });
+        cy += 32.0;
 
         // "In effect" readout via darpan_core::display::InEffect
         if let Some(stream) = state.stats.as_ref().and_then(|s| s.stream.as_ref()) {
@@ -431,6 +466,35 @@ impl OverlayRenderer {
             };
             self.draw_text(&detail, [x0 + 14.0, cy, x0 + pw - 14.0, cy + 18.0], &self.font_small, &self.brush_muted);
         }
+    }
+
+    fn draw_inactive_scrim(&mut self, view_w: f32, view_h: f32) {
+        let full = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: view_w,
+            bottom: view_h,
+        };
+        unsafe {
+            self.ctx.FillRectangle(&full, &self.brush_scrim);
+        }
+        let pw = 290.0f32.min((view_w - 24.0).max(160.0));
+        let ph = 38.0f32;
+        let x0 = ((view_w - pw) * 0.5).max(8.0);
+        let y0 = ((view_h - ph) * 0.5).max(54.0);
+        let pill = [x0, y0, x0 + pw, y0 + ph];
+        self.fill_rounded(pill, 19.0, &self.brush_card);
+        self.stroke_rounded(pill, 19.0, &self.brush_border);
+        self.draw_text(
+            "Paused in background — click to resume",
+            pill,
+            &self.font_label,
+            &self.brush_text,
+        );
+        self.hits.push(HitZone {
+            rect: [0.0, 0.0, view_w, view_h],
+            action: OverlayAction::ResumeFromInactive,
+        });
     }
 
     fn draw_keys_popover(&mut self, view_w: f32, state: &OverlayState) {

@@ -78,6 +78,9 @@
       <h3>Encoding</h3>
       <label class="check"><input id="fullGpu" type="checkbox"> Use more of the Linux computer's GPU</label>
       <p class="note">Sharper when scrolling fast.</p>
+      <h3>Power</h3>
+      <label class="check"><input id="pauseInactive" type="checkbox" checked> Pause video when inactive</label>
+      <p class="note">Pauses video after 15 s in the background.</p>
     </div>
 
     <div id="panel-keys" class="panel" hidden>
@@ -141,6 +144,7 @@
   </div>
 
   <div id="stats" class="stats" hidden></div>
+  <div id="inactiveBlur" class="inactive-blur" hidden><div class="inactive-pill">Paused in background — click to resume</div></div>
   <div id="overlay" class="overlay" hidden><div class="spinner"></div><p id="overlayMsg">Reconnecting…</p></div>
   <div id="drop" class="drop" hidden>
     <div class="drop-card"><svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg><span id="dropText">Drop to send to the desktop</span></div>

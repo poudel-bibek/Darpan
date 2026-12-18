@@ -291,6 +291,8 @@ pub struct ViewerPrefs {
     /// Forward Windows system shortcuts (`Alt+Tab`, `Win+...`) via low-level keyboard hook.
     pub capture_system_keys: bool,
     pub sound: bool,
+    /// Pause video with a frosted scrim after 15 s while the viewer window is unfocused.
+    pub pause_when_inactive: bool,
     /// Per-DPI fit scale memory: maps DPI bucket (e.g. `100`, `125`, `150`, `175`, `200`) to
     /// the viewer's chosen remote GNOME scale %.
     pub fit_scale_by_dpi: BTreeMap<u16, u16>,
@@ -310,6 +312,7 @@ impl Default for ViewerPrefs {
             show_stats: false,
             capture_system_keys: false,
             sound: true,
+            pause_when_inactive: true,
             fit_scale_by_dpi: BTreeMap::new(),
             monitor: None,
         }
@@ -409,6 +412,13 @@ impl ViewerPrefs {
         }
         if let Some(b) = obj.get("sound").and_then(|x| x.as_bool()) {
             p.sound = b;
+        }
+        if let Some(b) = obj
+            .get("pause_when_inactive")
+            .or_else(|| obj.get("pauseWhenInactive"))
+            .and_then(|x| x.as_bool())
+        {
+            p.pause_when_inactive = b;
         }
         if let Some(map) = obj.get("fit_scale_by_dpi").and_then(|x| x.as_object()) {
             for (k, val) in map {
@@ -590,6 +600,10 @@ mod tests {
         assert!(!d.show_stats);
         assert!(!d.capture_system_keys);
         assert!(d.sound);
+        assert!(d.pause_when_inactive);
+        assert!(
+            !ViewerPrefs::from_json_value(&json!({"pauseWhenInactive": false})).pause_when_inactive
+        );
 
         let odd = ViewerPrefs::from_json_value(&json!({
             "fps": 45,
