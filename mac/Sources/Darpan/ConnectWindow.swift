@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import DarpanCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 protocol ConnectHandler: AnyObject {
     func connect(to address: HostAddress, proxy: SOCKSProxy?, password: String?, saved: SavedKey?, remember: Bool?)
@@ -304,6 +305,7 @@ struct ConnectView: View {
     @ObservedObject var discovery: Discovery
     var compact = false
     var onQuit: (() -> Void)? = nil
+    var onDraggingChanged: ((Bool) -> Void)? = nil
     @ObservedObject var settings = Settings.shared
     @ObservedObject var net = Tailnet.shared
     @ObservedObject var updater = Updater.shared
@@ -314,6 +316,15 @@ struct ConnectView: View {
     @State private var signInPending = false
     /// The computer whose name and emoji are being changed.
     @State private var renaming: String?
+    /// Computer currently being dragged to reorder.
+    @State private var draggingOrigin: String?
+    /// Monotonic token so a cancelled drag's `deinit` never clears a newer drag session.
+    @State private var dragSession = 0
+    /// Row currently hovered (shows subtle reorder cue when >1 computer).
+    @State private var hoveredOrigin: String?
+
+    /// Process-private dynamic drag type so external drags from other apps never trigger reorder.
+    private static let computerDragType = UTType(filenameExtension: "darpan-computer-row") ?? .data
 
     private enum Field { case address, password }
     private enum MainTab: String, CaseIterable { case connect, share }
@@ -496,22 +507,63 @@ struct ConnectView: View {
                 .frame(maxWidth: .infinity).padding(.vertical, 16)
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
             } else {
+                let items = discovery.computers
                 VStack(spacing: 0) {
-                    ForEach(Array(discovery.computers.enumerated()), id: \.element.id) { i, c in
-                        if i > 0 { Divider().padding(.leading, 30) }
-                        row(c)
-                        if model.selected == c.origin && !model.hasSavedKey { passwordEntry.padding([.horizontal, .bottom], 12) }
+                    ForEach(Array(items.enumerated()), id: \.element.id) { i, c in
+                        VStack(spacing: 0) {
+                            if i > 0 { Divider().padding(.leading, 30) }
+                            row(c, index: i, count: items.count)
+                            if model.selected == c.origin && !model.hasSavedKey { passwordEntry.padding([.horizontal, .bottom], 12) }
+                        }
+                        .onDrop(of: [Self.computerDragType], delegate: ComputerDropDelegate(
+                            target: c.origin,
+                            dragType: Self.computerDragType,
+                            draggingOrigin: $draggingOrigin,
+                            discovery: discovery,
+                            onDropFinished: endDragSession
+                        ))
                     }
                 }
+                .background(NonMovableWindowRegion())
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+                .onDisappear { endDragSession() }
             }
         }
     }
 
-    private func row(_ c: Discovery.Computer) -> some View {
+    private func beginDragSession(origin: String) -> NSItemProvider {
+        dragSession &+= 1
+        let token = dragSession
+        draggingOrigin = origin
+        hoveredOrigin = nil
+        onDraggingChanged?(true)
+        let provider = ReorderItemProvider(onEnd: { [self] in
+            if dragSession == token { endDragSession() }
+        })
+        let data = Data(origin.utf8)
+        provider.registerDataRepresentation(forTypeIdentifier: Self.computerDragType.identifier, visibility: .ownProcess) { completion in
+            completion(data, nil)
+            return nil
+        }
+        return provider
+    }
+
+    private func endDragSession() {
+        let wasDragging = draggingOrigin != nil
+        draggingOrigin = nil
+        hoveredOrigin = nil
+        if wasDragging { onDraggingChanged?(false) }
+    }
+
+    private func row(_ c: Discovery.Computer, index: Int, count: Int) -> some View {
         let saved = model.isSaved(c.origin)
         let busy = model.connecting && model.address == c.origin
-        return Button { model.open(c.origin) } label: {
+        let canReorder = count > 1 && renaming == nil && !model.connecting && model.countdown == 0
+        let isHovered = hoveredOrigin == c.origin
+        return Button {
+            endDragSession()
+            model.open(c.origin)
+        } label: {
             HStack(spacing: 10) {
                 Circle().fill(c.online ? Color.green : Color.secondary.opacity(0.4)).frame(width: 8, height: 8)
                 if let e = settings.emoji[c.origin] { Text(e).font(.system(size: 17)) }
@@ -522,16 +574,38 @@ struct ConnectView: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if canReorder && isHovered && !busy {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                }
                 if busy { ProgressView().controlSize(.small) } else { Image(systemName: "chevron.right").foregroundStyle(.tertiary) }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Color.primary.opacity(isHovered ? 0.04 : 0))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(model.connecting || model.countdown > 0)
-        .help(c.origin)
+        .onHover { on in hoveredOrigin = on ? c.origin : (hoveredOrigin == c.origin ? nil : hoveredOrigin) }
+        .modifier(ConditionalDragModifier(enabled: canReorder) {
+            beginDragSession(origin: c.origin)
+        })
+        .help(canReorder ? "\(c.origin) — drag to reorder" : c.origin)
         .contextMenu {
             Button("Rename…") { renaming = c.origin }
+            if count > 1 {
+                Divider()
+                Button("Move Up") {
+                    withAnimation(.snappy(duration: 0.18)) { discovery.step(c.origin, by: -1) }
+                }
+                .disabled(index == 0)
+                Button("Move Down") {
+                    withAnimation(.snappy(duration: 0.18)) { discovery.step(c.origin, by: 1) }
+                }
+                .disabled(index >= count - 1)
+            }
+            Divider()
             Button("Remove from List") { model.removeFromList(c.origin) }
                 .disabled(model.connectedOrigins.contains(c.origin))   // (its window keeps its settings: disconnect first)
         }
@@ -663,6 +737,76 @@ struct ConnectView: View {
                 }
             }
         }
+    }
+}
+
+/// Applies `.onDrag` only when reordering is enabled so 1-item/disabled/renaming rows never start a ghost drag.
+private struct ConditionalDragModifier: ViewModifier {
+    let enabled: Bool
+    let provider: () -> NSItemProvider
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onDrag(provider)
+        } else {
+            content
+        }
+    }
+}
+
+/// Prevents `NSWindow.isMovableByWindowBackground` from hijacking row drag-to-reorder in the Connect window.
+private struct NonMovableWindowRegion: NSViewRepresentable {
+    final class View: NSView {
+        override var mouseDownCanMoveWindow: Bool { false }
+    }
+    func makeNSView(context: Context) -> View { View() }
+    func updateNSView(_ nsView: View, context: Context) {}
+}
+
+/// `NSItemProvider` that notifies the main queue on deallocation so cancelled/outside drops
+/// always clear drag state and restore `NSPopover.behavior = .transient`.
+private final class ReorderItemProvider: NSItemProvider {
+    private let onEnd: () -> Void
+    init(onEnd: @escaping () -> Void) {
+        self.onEnd = onEnd
+        super.init()
+    }
+    deinit {
+        let cleanup = onEnd
+        DispatchQueue.main.async(execute: cleanup)
+    }
+}
+
+/// Live drag-to-reorder delegate for rows in "Your computers".
+private struct ComputerDropDelegate: DropDelegate {
+    let target: String
+    let dragType: UTType
+    @Binding var draggingOrigin: String?
+    let discovery: Discovery
+    let onDropFinished: () -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggingOrigin != nil && info.hasItemsConforming(to: [dragType])
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard info.hasItemsConforming(to: [dragType]),
+              let dragged = draggingOrigin,
+              dragged != target else { return }
+        withAnimation(.snappy(duration: 0.18)) {
+            discovery.move(dragged, to: target)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: validateDrop(info: info) ? .move : .cancel)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let ok = validateDrop(info: info)
+        onDropFinished()
+        return ok
     }
 }
 

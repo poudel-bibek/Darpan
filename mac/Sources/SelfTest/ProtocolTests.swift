@@ -409,6 +409,44 @@ func protocolTests() {
               "no immediate fit when disconnected")
     }
 
+    section("computer list ordering") {
+        let a = "https://alpha.example.ts.net"
+        let b = "https://bravo.example.ts.net"
+        let c = "https://charlie.example.ts.net"
+        let d = "https://delta.example.ts.net"
+
+        eq(ComputerOrder.normalize([a, "", b, a, c]), [a, b, c], "normalize drops empty and duplicates")
+        eq(ComputerOrder.apply([a, b, c], id: { $0 }, order: []), [a, b, c], "empty order preserves default")
+        eq(ComputerOrder.apply([a, b, c, d], id: { $0 }, order: [c, a]), [c, a, b, d],
+           "ordered origins come first, newly discovered append in original order")
+
+        // Moving bottom item to top and top item downward both persist full visible order.
+        let moved = ComputerOrder.move(d, to: a, visible: [a, b, c, d], stored: [])
+        eq(moved, [d, a, b, c], "move delta to top")
+        eq(ComputerOrder.apply([a, b, c, d], id: { $0 }, order: moved), [d, a, b, c], "apply persisted order")
+        eq(ComputerOrder.move(a, to: c, visible: [a, b, c, d], stored: [a, b, c, d]), [b, c, a, d], "move downward (from < to)")
+
+        // Moving when an offline computer (b) is temporarily absent preserves b's relative slot.
+        let withHidden = ComputerOrder.move(c, to: d, visible: [d, a, c], stored: [d, b, a, c])
+        eq(withHidden, [c, b, d, a], "hidden computer keeps its slot while visible ones reorder")
+        eq(ComputerOrder.apply([a, b, c, d], id: { $0 }, order: withHidden), [c, b, d, a],
+           "returning offline computer lands back in its slot")
+        let e = "https://echo.example.ts.net"
+        eq(ComputerOrder.move(e, to: a, visible: [a, c, e], stored: [a, b, c]), [e, b, a, c],
+           "moving newly discovered computer ahead of hidden computer preserves hidden slot")
+
+        // Context-menu step up/down and boundary clamping.
+        eq(ComputerOrder.step(b, by: -1, visible: [a, b, c], stored: [a, b, c]), [b, a, c], "step up")
+        eq(ComputerOrder.step(b, by: 1, visible: [a, b, c], stored: [a, b, c]), [a, c, b], "step down")
+        eq(ComputerOrder.step(a, by: -1, visible: [a, b, c], stored: [a, b, c]), [a, b, c], "step up at top is no-op")
+        eq(ComputerOrder.step(c, by: 1, visible: [a, b, c], stored: [a, b, c]), [a, b, c], "step down at bottom is no-op")
+
+        // Remove and plist round-trip.
+        eq(ComputerOrder.remove(b, from: [a, b, c]), [a, c], "remove drops forgotten origin")
+        eq(ComputerOrder.load(from: [ComputerOrder.defaultsKey: [c, a, c]]), [c, a], "load from UserDefaults plist")
+        eq(ComputerOrder.load(from: [:]), [], "missing key defaults to empty")
+    }
+
     section("clock sync and latency") {
         var c = ClockSync()
         // Host clock = local + 5 s. Ping sent at 1000 ms, pong at 1020 ms: the host stamped it mid-way.

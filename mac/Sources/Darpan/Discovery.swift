@@ -45,8 +45,11 @@ final class Discovery: ObservableObject {
         phaseWatch = net.$phase.removeDuplicates().sink { [weak self] p in
             if p == .running { DispatchQueue.main.async { self?.scan() } }
         }
-        // A computer removed from the list disappears at once.
-        hostsWatch = settings.$hosts.dropFirst().sink { [weak self] _ in
+        // A computer removed or reordered updates the list at once.
+        hostsWatch = Publishers.Merge(
+            settings.$hosts.dropFirst().map { _ in () },
+            settings.$computerOrder.dropFirst().map { _ in () }
+        ).sink { [weak self] in
             DispatchQueue.main.async { if let self { self.publish(peers: self.lastPeers) } }
         }
         scan()
@@ -109,7 +112,23 @@ final class Discovery: ObservableObject {
         }
     }
 
-    /// Found hosts first (online), then remembered ones; each origin once.
+    /// Reorders `origin` onto `target` synchronously (for smooth SwiftUI animation) and persists it.
+    func move(_ origin: String, to target: String) {
+        let visible = computers.map(\.origin)
+        settings.moveComputer(origin, to: target, visible: visible)
+        let next = ComputerOrder.apply(computers, id: \.origin, order: settings.computerOrder)
+        if next != computers { computers = next }
+    }
+
+    /// Moves `origin` up (`-1`) or down (`+1`) one slot synchronously and persists it.
+    func step(_ origin: String, by delta: Int) {
+        let visible = computers.map(\.origin)
+        settings.stepComputer(origin, by: delta, visible: visible)
+        let next = ComputerOrder.apply(computers, id: \.origin, order: settings.computerOrder)
+        if next != computers { computers = next }
+    }
+
+    /// Found hosts first (online), then remembered ones; each origin once, respecting saved order.
     private func publish(peers: [Tailnet.Status.Peer]) {
         lastPeers = peers
         let online = Set(peers.filter(\.online).map { "https://" + $0.dnsName.trimmingCharacters(in: CharacterSet(charactersIn: ".")) })
@@ -122,6 +141,8 @@ final class Discovery: ObservableObject {
             let name = a.shortName
             list.append(Computer(origin: origin, name: name, online: online.contains(origin)))
         }
+        list = ComputerOrder.apply(list, id: \.origin, order: settings.computerOrder)
+        settings.rememberDiscoveredOrder(list.map(\.origin))
         if list != computers { computers = list }
     }
 }
