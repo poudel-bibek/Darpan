@@ -2221,6 +2221,16 @@ fn run_stream_worker(
                 if !st.active {
                     timer_guard = None;
                     wake_guard = None;
+                    if on_secure_gdi {
+                        // Stop Winlogon capture thread while paused so idle warm-hold uses 0% CPU.
+                        drop(st);
+                        capture = None;
+                        on_secure_gdi = false;
+                        last_frame = None;
+                        empty_polls_without_frame = 0;
+                        st = lock.lock().unwrap();
+                        continue;
+                    }
                     st = cv.wait(st).unwrap();
                     continue;
                 }
@@ -2311,6 +2321,7 @@ fn run_stream_worker(
                     // Switched to UAC / Lock / Sign-in Screen (`Winlogon`): drop DXGI and spawn
                     // our isolated windowless Winlogon capture thread (never calls
                     // SetThreadDesktop on this DXGI / Media Foundation encoder thread!).
+                    crate::service::notify_desktop_switched();
                     hub.log("capture: switched to secure desktop (UAC/Lock Screen); starting windowless Winlogon capture");
                     capture = None;
                     if let Some(sec) =
@@ -2327,6 +2338,7 @@ fn run_stream_worker(
                 } else if on_secure_gdi && desk == crate::service::InputDesktop::Default {
                     // Returned from UAC/Lock Screen (`Winlogon`) to `Default` desktop: stop
                     // Winlogon capture thread and immediately upgrade back to zero-overhead DXGI.
+                    crate::service::notify_desktop_switched();
                     hub.log("capture: returned from secure desktop; upgrading back to DXGI");
                     capture = None;
                     on_secure_gdi = false;
@@ -2557,7 +2569,7 @@ fn run_stream_worker(
         // surface on poll 0 and WAIT_TIMEOUT thereafter. If DXGI has not produced a live frame
         // within ~150-200 ms, grab a one-shot GDI BitBlt initial snapshot so the viewer gets a
         // real keyframe immediately instead of sitting blank.
-        if live_frame.is_none() && last_frame.is_none() {
+        if !on_secure_gdi && live_frame.is_none() && last_frame.is_none() {
             empty_polls_without_frame = empty_polls_without_frame.saturating_add(1);
             if empty_polls_without_frame >= 2 {
                 empty_polls_without_frame = 0;

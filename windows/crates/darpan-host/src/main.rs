@@ -297,13 +297,23 @@ fn main() -> ExitCode {
 
     // If Darpan Host is already running (tray or Windows Service), launching from the Start Menu
     // brings up the existing status window instead of silently failing on port 47470.
-    if args.tray
-        && !args.headless
-        && !args.service_worker
-        && !args.set_password
-        && darpan_host::tray::signal_existing_tray_instance(!args.background)
-    {
-        return ExitCode::SUCCESS;
+    // When the Windows Service was just started (e.g. right after install), wait briefly for its
+    // console worker to register `DarpanHostTrayWindow` so user-mode never steals port 47470.
+    if args.tray && !args.headless && !args.service_worker && !args.set_password {
+        if darpan_host::tray::signal_existing_tray_instance(!args.background) {
+            return ExitCode::SUCCESS;
+        }
+        if darpan_host::service::is_service_starting_or_running() {
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                if darpan_host::tray::signal_existing_tray_instance(!args.background) {
+                    return ExitCode::SUCCESS;
+                }
+                if !darpan_host::service::is_service_starting_or_running() {
+                    break;
+                }
+            }
+        }
     }
 
     let dir = args.data_dir.unwrap_or_else(|| {

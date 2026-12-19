@@ -486,19 +486,23 @@ impl<T> SysInputQueue<T> {
         if batch.is_empty() {
             return true;
         }
-        if supersedes_move {
-            // Atomic `[move(x, y), button]` supersedes any older unconsumed mouse move.
-            self.pending_move = None;
-        } else if let Some(mv) = self.pending_move.take() {
-            // Preserve causal order: flush pending pointer position before key/wheel/no-pos click.
-            if self.discrete.len() < self.max_discrete {
-                self.discrete.push_back(vec![mv]);
-            }
-        }
         if self.discrete.len() >= self.max_discrete {
             return false;
         }
-        self.discrete.push_back(batch);
+        if supersedes_move {
+            // Atomic `[move(x, y), button]` supersedes any older unconsumed mouse move.
+            self.pending_move = None;
+            self.discrete.push_back(batch);
+        } else if let Some(mv) = self.pending_move.take() {
+            // Preserve causal order in a single queue slot so a mouse move can never push
+            // a discrete key/button release past `max_discrete`.
+            let mut combined = Vec::with_capacity(1 + batch.len());
+            combined.push(mv);
+            combined.extend(batch);
+            self.discrete.push_back(combined);
+        } else {
+            self.discrete.push_back(batch);
+        }
         true
     }
 
@@ -574,13 +578,16 @@ fn send_inputs_checked(
                     }
                     let sent =
                         unsafe { SendInput(&batch, core::mem::size_of::<INPUT>() as i32) };
-                    if sent < batch.len() as u32 {
-                        // Retry once after force-syncing to the active desktop (e.g. just switched to UAC).
+                    let sent_idx = (sent as usize).min(batch.len());
+                    if sent_idx < batch.len() {
+                        // Retry only the unsent tail after force-syncing to the active desktop
+                        // (e.g. just switched to UAC) so earlier events in the batch aren't duplicated.
                         let _ = crate::service::sync_thread_to_input_desktop();
                         last_gen = crate::service::desktop_switch_gen();
                         last_sync = Instant::now();
+                        let remaining = &batch[sent_idx..];
                         unsafe {
-                            let _ = SendInput(&batch, core::mem::size_of::<INPUT>() as i32);
+                            let _ = SendInput(remaining, core::mem::size_of::<INPUT>() as i32);
                         }
                     }
                 }
@@ -911,14 +918,26 @@ mod tests {
         assert_eq!(q.pop_next(), Some(vec!["mv_after"]));
         assert!(q.is_empty());
 
-        // Non-superseding discrete event (wheel/key) preserves causal order of preceding move.
+        // Non-superseding discrete event (wheel/key) preserves causal order in one combined slot.
         q.push_move("mv_before_wheel");
         assert!(q.push_discrete(vec!["wheel"], false));
         q.push_move("mv_after_wheel");
 
-        assert_eq!(q.pop_next(), Some(vec!["mv_before_wheel"]));
-        assert_eq!(q.pop_next(), Some(vec!["wheel"]));
+        assert_eq!(q.pop_next(), Some(vec!["mv_before_wheel", "wheel"]));
         assert_eq!(q.pop_next(), Some(vec!["mv_after_wheel"]));
         assert!(q.is_empty());
+
+        // Last available discrete slot never drops a key/click because of a pending move,
+        // and a full discrete queue does not clobber pending_move.
+        let mut tight: SysInputQueue<&'static str> = SysInputQueue::new(2);
+        assert!(tight.push_discrete(vec!["k1"], false));
+        tight.push_move("mv_before_k2");
+        assert!(tight.push_discrete(vec!["k2"], false));
+        tight.push_move("mv_kept");
+        assert!(!tight.push_discrete(vec!["k3_overflow"], false));
+        assert_eq!(tight.pop_next(), Some(vec!["k1"]));
+        assert_eq!(tight.pop_next(), Some(vec!["mv_before_k2", "k2"]));
+        assert_eq!(tight.pop_next(), Some(vec!["mv_kept"]));
+        assert!(tight.is_empty());
     }
 }

@@ -13,7 +13,8 @@ use crate::session::HostHub;
 pub fn signal_existing_tray_instance(show_window: bool) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, PostMessageW, RegisterWindowMessageW, ASFW_ANY,
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
+        RegisterWindowMessageW,
     };
     use windows_core::{w, PCWSTR};
 
@@ -24,7 +25,11 @@ pub fn signal_existing_tray_instance(show_window: bool) -> bool {
         if show_window {
             let show_msg = RegisterWindowMessageW(w!("DarpanHostShowWindow"));
             if show_msg != 0 {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(existing, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
                 let _ = PostMessageW(Some(existing), show_msg, WPARAM(0), LPARAM(0));
             }
         }
@@ -457,17 +462,18 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
         let _ = EnableWindow(ui.quit_btn, admin_ok);
 
         let running_as_svc = crate::service::is_running_as_system();
-        let svc_installed = running_as_svc || crate::service::is_service_installed();
+        let svc_running = running_as_svc || crate::service::is_service_starting_or_running();
+        let svc_installed = svc_running || crate::service::is_service_installed();
         let svc_pending = SERVICE_OP_PENDING.load(Ordering::Acquire);
         let (svc_status, svc_btn_label, svc_btn_enabled) = if svc_pending {
             (
-                "Updating Windows Service — approve the UAC prompt if shown…",
+                "Updating Windows Service — approve UAC if shown…",
                 "Working…",
                 false,
             )
         } else if running_as_svc {
             (
-                "Active (Windows Service) — Admin windows, UAC prompts & Lock Screen work remotely.",
+                "Active (Windows Service) — Admin, UAC & Lock Screen enabled.",
                 if admin_ok {
                     "Turn off Service"
                 } else {
@@ -475,15 +481,21 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
                 },
                 admin_ok,
             )
+        } else if svc_running {
+            (
+                "Windows Service is starting elevated host…",
+                "Turn off Service",
+                admin_ok,
+            )
         } else if svc_installed {
             (
-                "Windows Service is installed — starting elevated host…",
+                "Service installed but stopped — running in standard mode.",
                 "Turn off Service",
                 admin_ok,
             )
         } else {
             (
-                "Off (standard mode) — Admin windows, UAC & Lock Screen are blocked remotely.",
+                "Off (standard mode) — Admin & UAC prompts are blocked.",
                 "Enable Admin & UAC",
                 admin_ok,
             )
@@ -547,7 +559,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
             left: 0,
             top: 0,
             right: sc(464),
-            bottom: sc(432),
+            bottom: sc(442),
         };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, ex_style, dpi as u32);
         let win_w = rc.right - rc.left;
@@ -817,7 +829,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
                 pad,
                 sc(270),
                 sc(266),
-                sc(36),
+                sc(44),
                 Some(hwnd),
                 None,
                 Some(hinst.into()),
@@ -832,7 +844,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
                 w!("Enable Admin & UAC"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad + sc(274),
-                sc(271),
+                sc(272),
                 sc(150),
                 sc(30),
                 Some(hwnd),
@@ -849,7 +861,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
                 w!("Connected viewers: 0"),
                 WS_CHILD | WS_VISIBLE,
                 pad,
-                sc(318),
+                sc(326),
                 inner_w,
                 sc(36),
                 Some(hwnd),
@@ -866,7 +878,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
                 w!("Hide to tray"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad,
-                sc(376),
+                sc(386),
                 sc(120),
                 sc(30),
                 Some(hwnd),
@@ -883,7 +895,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
                 w!("Quit Darpan Host"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad + sc(294),
-                sc(376),
+                sc(386),
                 sc(130),
                 sc(30),
                 Some(hwnd),

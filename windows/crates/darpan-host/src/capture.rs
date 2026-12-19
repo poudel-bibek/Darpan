@@ -1397,8 +1397,45 @@ pub struct SecureDesktopCapture {
 
 #[cfg(windows)]
 struct SecureCapState {
-    latest: Option<CapturedFrame>,
+    latest_pixels: Option<CapturedFrame>,
+    pending_cursors: std::collections::VecDeque<CursorUpdate>,
     stopped: bool,
+}
+
+#[cfg(windows)]
+impl SecureCapState {
+    fn publish(&mut self, mut frame: CapturedFrame) {
+        if let Some(cur) = frame.cursor.take() {
+            // Preserve every CursorUpdate::Shape definition without clobbering pixel frames.
+            if self.pending_cursors.len() >= 32 {
+                self.pending_cursors.pop_front();
+            }
+            self.pending_cursors.push_back(cur);
+        }
+        if frame.changed {
+            self.latest_pixels = Some(frame);
+        }
+    }
+
+    fn take_next(&mut self, fallback_w: u32, fallback_h: u32) -> Option<CapturedFrame> {
+        if let Some(mut f) = self.latest_pixels.take() {
+            f.cursor = self.pending_cursors.pop_front();
+            return Some(f);
+        }
+        self.pending_cursors.pop_front().map(|cur| CapturedFrame {
+            width: fallback_w,
+            height: fallback_h,
+            stride: 0,
+            bgra: Vec::new(),
+            capture_us: now_us(),
+            changed: false,
+            cursor: Some(cur),
+        })
+    }
+
+    fn has_pending(&self) -> bool {
+        self.latest_pixels.is_some() || !self.pending_cursors.is_empty()
+    }
 }
 
 #[cfg(windows)]
@@ -1416,7 +1453,8 @@ impl SecureDesktopCapture {
         };
         let state = Arc::new((
             Mutex::new(SecureCapState {
-                latest: None,
+                latest_pixels: None,
+                pending_cursors: std::collections::VecDeque::new(),
                 stopped: false,
             }),
             std::sync::Condvar::new(),
@@ -1457,7 +1495,7 @@ impl SecureDesktopCapture {
                                         has_sent_any = true;
                                     }
                                     let mut guard = st_bg.0.lock().unwrap();
-                                    guard.latest = Some(f);
+                                    guard.publish(f);
                                     st_bg.1.notify_all();
                                 }
                                 continue;
@@ -1484,7 +1522,7 @@ impl SecureDesktopCapture {
                                                     cursor: None,
                                                 };
                                                 let mut guard = st_bg.0.lock().unwrap();
-                                                guard.latest = Some(frame);
+                                                guard.publish(frame);
                                                 st_bg.1.notify_all();
                                             }
                                         }
@@ -1528,7 +1566,7 @@ impl SecureDesktopCapture {
                                         cursor: None,
                                     };
                                     let mut guard = st_bg.0.lock().unwrap();
-                                    guard.latest = Some(frame);
+                                    guard.publish(frame);
                                     st_bg.1.notify_all();
                                 }
                             }
@@ -1573,8 +1611,9 @@ impl Drop for SecureDesktopCapture {
 #[cfg(windows)]
 impl CaptureSource for SecureDesktopCapture {
     fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>, CaptureError> {
+        let (w, h) = self.dimensions();
         let mut guard = self.state.0.lock().unwrap();
-        if let Some(f) = guard.latest.take() {
+        if let Some(f) = guard.take_next(w, h) {
             return Ok(Some(f));
         }
         if guard.stopped || timeout_ms == 0 {
@@ -1583,9 +1622,11 @@ impl CaptureSource for SecureDesktopCapture {
         let (mut guard, _) = self
             .state
             .1
-            .wait_timeout(guard, std::time::Duration::from_millis(timeout_ms as u64))
+            .wait_timeout_while(guard, std::time::Duration::from_millis(timeout_ms as u64), |s| {
+                !s.stopped && !s.has_pending()
+            })
             .unwrap();
-        Ok(guard.latest.take())
+        Ok(guard.take_next(w, h))
     }
 
     fn dimensions(&self) -> (u32, u32) {
@@ -1593,7 +1634,7 @@ impl CaptureSource for SecureDesktopCapture {
     }
 
     fn backend_name(&self) -> &'static str {
-        "gdi-winlogon"
+        "winlogon"
     }
 }
 

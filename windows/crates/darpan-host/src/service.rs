@@ -503,6 +503,11 @@ pub fn is_service_running() -> bool {
 }
 
 #[cfg(not(windows))]
+pub fn is_service_starting_or_running() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub fn is_foreground_window_elevated() -> bool {
     false
 }
@@ -1384,6 +1389,13 @@ mod win_impl {
 
     pub fn is_service_running() -> bool {
         query_service_state() == Some(SERVICE_RUNNING.0)
+    }
+
+    pub fn is_service_starting_or_running() -> bool {
+        matches!(
+            query_service_state(),
+            Some(s) if s == SERVICE_START_PENDING.0 || s == SERVICE_RUNNING.0
+        )
     }
 
     /// Detects whether the current foreground window belongs to an elevated (or higher-integrity
@@ -2462,9 +2474,10 @@ mod win_impl {
 pub use win_impl::{
     active_console_user_desktop, active_console_user_home, install_service,
     is_console_user_admin, is_foreground_window_elevated, is_running_as_admin,
-    is_running_as_system, is_service_installed, is_service_running, open_url_as_console_user,
-    query_input_desktop, request_elevated_service_install, request_elevated_service_uninstall,
-    run_service_dispatcher, send_sas_if_system, signal_service_stop, stop_service_if_running,
+    is_running_as_system, is_service_installed, is_service_running,
+    is_service_starting_or_running, open_url_as_console_user, query_input_desktop,
+    request_elevated_service_install, request_elevated_service_uninstall, run_service_dispatcher,
+    send_sas_if_system, signal_service_stop, stop_service_if_running,
     sync_thread_to_input_desktop, uninstall_service,
 };
 

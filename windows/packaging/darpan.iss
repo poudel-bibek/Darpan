@@ -1,4 +1,4 @@
-; Darpan for Windows — Inno Setup 6 per-user installer (no UAC prompt).
+; Darpan for Windows — Inno Setup 6 per-user installer (optional Windows Service elevates once).
 ; Parameterized for both release editions sharing a single AppId so Host-Only upgrades
 ; seamlessly in-place to the Full App while preserving Tailscale sign-in, password, and autostart:
 ;
@@ -63,7 +63,7 @@ AppPublisher=Darpan
 AppPublisherURL=https://github.com/poudel-bibek/Darpan
 AppSupportURL=https://github.com/poudel-bibek/Darpan/issues
 AppUpdatesURL=https://github.com/poudel-bibek/Darpan/releases
-; Per-user install under %LOCALAPPDATA%\Programs\Darpan — zero UAC prompt
+; Per-user install under %LOCALAPPDATA%\Programs\Darpan (optional Windows Service elevates once)
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Darpan
 UsePreviousAppDir=yes
@@ -126,7 +126,7 @@ Name: "tailnet"; Description: "Built-in Tailscale networking"; Types: full viewe
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Components: viewer; Flags: unchecked
-Name: "service"; Description: "Enable Admin, UAC & Lock Screen access (recommended — installs Windows Service)"; GroupDescription: "Remote control:"; Components: host
+Name: "service"; Description: "Enable Admin, UAC & Lock Screen access (installs Windows Service)"; GroupDescription: "Remote control:"; Components: host; Flags: unchecked
 Name: "autostart"; Description: "Start Darpan Host automatically when I sign in"; GroupDescription: "Startup:"; Components: host; Flags: unchecked
 
 [Files]
@@ -170,6 +170,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   HostExe: string;
   Params: string;
+  Verb: string;
   ErrCode: Integer;
   ShouldInstallService: Boolean;
 begin
@@ -182,14 +183,47 @@ begin
 #endif
     then
     begin
-      ShouldInstallService := IsDarpanServiceInstalled()
-        or ((not WizardSilent()) and WizardIsTaskSelected('service'));
+      if WizardSilent() then
+        ShouldInstallService := IsDarpanServiceInstalled()
+          and (IsAdmin() or (ExpandConstant('{param:UPDATESERVICE|0}') = '1'))
+      else
+        ShouldInstallService := IsDarpanServiceInstalled()
+          or WizardIsTaskSelected('service');
       if ShouldInstallService then
       begin
         Params := ExpandConstant('--install-service --migrate-from "{localappdata}\Darpan"');
+        if IsAdmin() then
+          Verb := ''
+        else
+          Verb := 'runas';
         // Elevate once to install/upgrade the LocalSystem Windows Service (Admin/UAC/Lock Screen).
         // If the user cancels UAC, fall back cleanly to per-user tray mode with no error dialog.
-        ShellExec('runas', HostExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+        ShellExec(Verb, HostExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      end;
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  SvcExe: string;
+  Verb: string;
+  ErrCode: Integer;
+begin
+  if (CurUninstallStep = usUninstall) and IsDarpanServiceInstalled() then
+  begin
+    if (not UninstallSilent()) or IsAdmin() then
+    begin
+      SvcExe := ExpandConstant('{commonpf}\Darpan\service\darpan-host.exe');
+      if not FileExists(SvcExe) then
+        SvcExe := ExpandConstant('{app}\darpan-host.exe');
+      if FileExists(SvcExe) then
+      begin
+        if IsAdmin() then
+          Verb := ''
+        else
+          Verb := 'runas';
+        ShellExec(Verb, SvcExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
       end;
     end;
   end;
@@ -242,11 +276,11 @@ begin
   begin
     for I := 0 to WizardForm.TasksList.Items.Count - 1 do
     begin
-      if Pos('Start Darpan Host', WizardForm.TasksList.ItemCaption[I]) > 0 then
+      if (Pos('Start Darpan Host', WizardForm.TasksList.ItemCaption[I]) > 0)
+         or (Pos('Enable Admin, UAC', WizardForm.TasksList.ItemCaption[I]) > 0) then
       begin
         WizardForm.TasksList.Checked[I] := True;
         HostOnlyAutostartApplied := True;
-        Break;
       end;
     end;
   end;
