@@ -723,6 +723,20 @@ mod tests {
         assert_eq!(batches[1][1], UnicodeKeyUnit { unit: 0xDE00, down: true });
         assert_eq!(batches[1][2], UnicodeKeyUnit { unit: 0xD83D, down: false });
         assert_eq!(batches[1][3], UnicodeKeyUnit { unit: 0xDE00, down: false });
+
+        // Nepali digit three (U+0969) and Devanagari phrase preserve exact UTF-16 code units.
+        let nep = encode_unicode_batches("३");
+        assert_eq!(nep.len(), 1);
+        assert_eq!(
+            nep[0],
+            vec![
+                UnicodeKeyUnit { unit: 0x0969, down: true },
+                UnicodeKeyUnit { unit: 0x0969, down: false },
+            ]
+        );
+        let phrase = encode_unicode_batches("कक्षा ३");
+        assert_eq!(phrase.len(), "कक्षा ३".chars().count());
+        assert_eq!(phrase.last().unwrap()[0].unit, 0x0969);
     }
 
     #[test]

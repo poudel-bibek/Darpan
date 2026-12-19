@@ -135,6 +135,7 @@ final class Session: NSObject {
         video.dropHighlight = { [weak self] on in self?.content.drop.isHidden = !on }
         content.inactiveOverlay.onResume = { [weak self] in self?.activateAndResumeFromInactivity() }
         keyboard.send = { [weak self] m in self?.client.send(m) }
+        keyboard.sendText = { [weak self] s in self?.type(s) }
         keyboard.beforePaste = { [weak self] in
             guard let self else { return true }
             guard self.clipboard.beforePaste() else {

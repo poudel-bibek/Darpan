@@ -19,6 +19,7 @@ final class KeyboardCapture {
     /// couldn't be (too large), so the paste isn't sent; the remote would paste something stale.
     var beforePaste: (() -> Bool)?
     var send: ((String) -> Void)?
+    var sendText: ((String) -> Void)?
 
     private weak var video: VideoView?
     private var monitor: Any?
@@ -68,11 +69,12 @@ final class KeyboardCapture {
 
     // MARK: - events
 
-    func handle(_ e: NSEvent) {
+    func handle(_ e: NSEvent, cgEvent: CGEvent? = nil) {
+        let cg = cgEvent ?? e.cgEvent
         #if DEBUG
         if Self.logKeys {
-            let chars = e.type == .flagsChanged ? "" : (e.characters ?? "").unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: " ")
-            let src = e.cgEvent.map { "pid=\($0.getIntegerValueField(.eventSourceUnixProcessID)) state=\($0.getIntegerValueField(.eventSourceStateID))" } ?? "-"
+            let chars = e.type == .flagsChanged ? "" : (Self.eventCharacters(e, cgEvent: cg) ?? "").unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: " ")
+            let src = cg.map { "pid=\($0.getIntegerValueField(.eventSourceUnixProcessID)) state=\($0.getIntegerValueField(.eventSourceStateID))" } ?? "-"
             FileHandle.standardError.write(Data(String(format: "[keys] %@ code=0x%02X flags=0x%08lX rep=%d chars=%@ %@\n",
                 "\(e.type == .keyDown ? "down" : e.type == .keyUp ? "up" : "flags")", e.keyCode, e.modifierFlags.rawValue,
                 e.type == .keyDown && e.isARepeat ? 1 : 0, chars, src).utf8))
@@ -81,6 +83,22 @@ final class KeyboardCapture {
         switch e.type {
         case .keyDown:
             let f = e.modifierFlags
+            let chars = Self.eventCharacters(e, cgEvent: cg)
+            let synth = Self.isSynthetic(cg)
+            if video?.hasMarkedText() != true && (synth || !inputMethodActive),
+               let text = KeyboardTranslator.directText(
+                   keyCode: e.keyCode,
+                   flags: f.rawValue,
+                   characters: chars,
+                   layoutCharacters: synth ? layoutCharacters(for: e.keyCode, flags: f) : nil,
+                   isSynthetic: synth
+               ) {
+                // Release all held modifiers (e.g. Shift) before `txt` so remote hosts don't apply
+                // them to Unicode injection or desync X11 Shift state; the next keyDown re-syncs.
+                out(translator.releaseModifiers(matching: 0))
+                sendText?(text)
+                return
+            }
             if let video, !f.contains(.command) && !f.contains(.control) && (inputMethodActive || video.hasMarkedText()) {
                 video.interpret(e)
             } else {
@@ -92,6 +110,54 @@ final class KeyboardCapture {
             out(translator.flagsChanged(keyCode: e.keyCode, flags: e.modifierFlags.rawValue))
         default:
             break
+        }
+    }
+
+    private static func cgUnicodeString(_ cg: CGEvent?) -> String? {
+        guard let cg else { return nil }
+        var len = 0
+        var buf = [UniChar](repeating: 0, count: 32)
+        cg.keyboardGetUnicodeString(maxStringLength: buf.count, actualStringLength: &len, unicodeString: &buf)
+        guard len > 0 else { return nil }
+        return String(utf16CodeUnits: buf, count: min(len, buf.count))
+    }
+
+    private static func eventCharacters(_ e: NSEvent, cgEvent: CGEvent?) -> String? {
+        if let s = cgUnicodeString(cgEvent), !s.isEmpty { return s }
+        return e.characters
+    }
+
+    private static func isSynthetic(_ cg: CGEvent?) -> Bool {
+        guard let cg else { return false }
+        let pid = cg.getIntegerValueField(.eventSourceUnixProcessID)
+        let state = cg.getIntegerValueField(.eventSourceStateID)
+        return pid != 0 || state == Int64(CGEventSourceStateID.privateState.rawValue)
+    }
+
+    private func layoutCharacters(for keyCode: UInt16, flags: NSEvent.ModifierFlags) -> String? {
+        func layoutData(_ src: TISInputSource?) -> Data? {
+            guard let src,
+                  let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+            return data.count >= MemoryLayout<UCKeyboardLayout>.size ? data : nil
+        }
+        let data = layoutData(TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue())
+            ?? layoutData(TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue())
+        guard let data else { return nil }
+        return data.withUnsafeBytes { buf -> String? in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            var mods: UInt32 = 0
+            if flags.contains(.shift) { mods |= UInt32(shiftKey) }
+            if flags.contains(.capsLock) { mods |= UInt32(alphaLock) }
+            if flags.contains(.option) { mods |= UInt32(optionKey) }
+            var deadKeyState: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 8)
+            var len = 0
+            let status = UCKeyTranslate(base, keyCode, UInt16(kUCKeyActionDown), (mods >> 8) & 0xFF,
+                                        UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                                        &deadKeyState, chars.count, &len, &chars)
+            guard status == noErr, len > 0 else { return nil }
+            return String(utf16CodeUnits: chars, count: min(len, chars.count))
         }
     }
 
@@ -188,7 +254,7 @@ final class KeyboardCapture {
               let e = NSEvent(cgEvent: event), !Self.isReserved(e), !Self.isSystemSafety(e) else {
             return Unmanaged.passUnretained(event)
         }
-        handle(e)
+        handle(e, cgEvent: event)
         return nil
     }
 }
