@@ -26,6 +26,11 @@ use darpan_host::{data_dir, HOST_VERSION};
 struct Args {
     tray: bool,
     headless: bool,
+    service: bool,
+    service_worker: bool,
+    install_service: bool,
+    uninstall_service: bool,
+    migrate_from: Option<PathBuf>,
     listen: SocketAddr,
     no_tailnet: bool,
     password: Option<String>,
@@ -42,6 +47,11 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         tray: false,
         headless: false,
+        service: false,
+        service_worker: false,
+        install_service: false,
+        uninstall_service: false,
+        migrate_from: None,
         listen: "127.0.0.1:47470".parse().unwrap(),
         no_tailnet: false,
         password: None,
@@ -59,6 +69,17 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--tray" => a.tray = true,
             "--headless" => a.headless = true,
+            "--service" => a.service = true,
+            "--service-worker" => {
+                a.service_worker = true;
+                a.tray = cfg!(windows);
+            }
+            "--install-service" => a.install_service = true,
+            "--uninstall-service" => a.uninstall_service = true,
+            "--migrate-from" => {
+                let val = it.next().ok_or("--migrate-from requires a path")?;
+                a.migrate_from = Some(PathBuf::from(val));
+            }
             "--no-tailnet" => a.no_tailnet = true,
             "--synthetic" => a.synthetic = true,
             "--set-password" => a.set_password = true,
@@ -106,6 +127,9 @@ fn print_help() {
          Usage: darpan-host [OPTIONS]\n\
            --tray                  Run with native Windows system tray icon (default on Windows)\n\
            --headless              Run without system tray icon\n\
+           --install-service       Install & start DarpanHost Windows Service (Admin/UAC/lock screen)\n\
+           --uninstall-service     Stop & remove DarpanHost Windows Service\n\
+           --service               Internal entry point for Windows Service Control Manager\n\
            --listen <addr:port>    Loopback protocol bind address (default 127.0.0.1:47470)\n\
            --no-tailnet            Do not attach/spawn darpan-net.exe\n\
            --password <pw>         Memory-only password (CI/testing; never written to disk)\n\
@@ -184,6 +208,8 @@ fn main() -> ExitCode {
                 | "-h"
                 | "--headless"
                 | "--set-password"
+                | "--install-service"
+                | "--uninstall-service"
         )
     });
     if is_cli {
@@ -224,7 +250,53 @@ fn main() -> ExitCode {
         return code;
     }
 
-    let dir = args.data_dir.unwrap_or_else(data_dir);
+    if args.install_service {
+        let code = match darpan_host::service::install_service(args.migrate_from.as_deref()) {
+            Ok(()) => {
+                println!("Installed and started DarpanHost Windows Service.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("install-service failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        return code;
+    }
+    if args.uninstall_service {
+        let code = match darpan_host::service::uninstall_service() {
+            Ok(()) => {
+                println!("Uninstalled DarpanHost Windows Service.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("uninstall-service failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        return code;
+    }
+    if args.service {
+        return match darpan_host::service::run_service_dispatcher() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("service dispatcher failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let dir = args.data_dir.unwrap_or_else(|| {
+        if args.service_worker || darpan_host::service::is_running_as_system() {
+            darpan_host::service::service_data_dir()
+        } else {
+            data_dir()
+        }
+    });
     if args.set_password {
         let code = match run_set_password(&dir) {
             Ok(()) => ExitCode::SUCCESS,

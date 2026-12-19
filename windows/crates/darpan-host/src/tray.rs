@@ -49,17 +49,18 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu,
-        TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_READONLY,
-        GWLP_USERDATA, HMENU, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-        MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-        WM_SETFONT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-        WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+        BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_READONLY, GWLP_USERDATA, HMENU,
+        IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+        MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFONT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_BORDER,
+        WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
     use windows_core::{w, PCWSTR};
 
@@ -86,6 +87,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
     const ID_TOGGLE_SHARE: usize = 1007;
     const ID_QUIT: usize = 1008;
     const ID_HIDE_WINDOW: usize = 1009;
+    const ID_SERVICE_MODE: usize = 1010;
     const ID_STATUS_INFO: usize = 1099;
 
     const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
@@ -93,6 +95,12 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
     static TRAY_HUB_PTR: AtomicUsize = AtomicUsize::new(0);
     static SHARING_PAUSED: AtomicBool = AtomicBool::new(false);
     static LOGIN_PENDING: AtomicBool = AtomicBool::new(false);
+    static SERVICE_OP_PENDING: AtomicBool = AtomicBool::new(false);
+    static WM_TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    fn can_manage_host() -> bool {
+        !crate::service::is_running_as_system() || crate::service::is_console_user_admin()
+    }
 
     struct StatusWindowControls {
         hwnd: HWND,
@@ -102,6 +110,8 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         copy_addr_btn: HWND,
         pw_lbl: HWND,
         copy_pw_btn: HWND,
+        gen_pw_btn: HWND,
+        quit_btn: HWND,
         viewers_lbl: HWND,
         font_body: HFONT,
         font_title: HFONT,
@@ -208,6 +218,12 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
 
     fn open_url_in_browser(url: &str) {
         if !is_safe_https_url(url) {
+            return;
+        }
+        // Security: never launch a web browser under LocalSystem. Launch under the active
+        // console user's non-elevated token instead.
+        if crate::service::is_running_as_system() {
+            let _ = crate::service::open_url_as_console_user(url);
             return;
         }
         let wurl = to_wide(url);
@@ -376,23 +392,35 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         let _ = EnableWindow(ui.signin_btn, btn_enabled);
         let _ = EnableWindow(ui.copy_addr_btn, !tn.serve_url.is_empty());
 
-        let pw_opt = state
-            .hub
-            .auth
-            .lock()
-            .unwrap()
-            .visible_password()
-            .map(str::to_string);
-        match pw_opt {
-            Some(pw) => {
-                set_text(ui.pw_lbl, &format!(" {pw}"));
-                let _ = EnableWindow(ui.copy_pw_btn, true);
-            }
-            None => {
-                set_text(ui.pw_lbl, " (Custom password set)");
-                let _ = EnableWindow(ui.copy_pw_btn, false);
+        let admin_ok = can_manage_host();
+        let pw_opt = if admin_ok {
+            state
+                .hub
+                .auth
+                .lock()
+                .unwrap()
+                .visible_password()
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if !admin_ok {
+            set_text(ui.pw_lbl, " (Administrator required)");
+            let _ = EnableWindow(ui.copy_pw_btn, false);
+        } else {
+            match pw_opt {
+                Some(pw) => {
+                    set_text(ui.pw_lbl, &format!(" {pw}"));
+                    let _ = EnableWindow(ui.copy_pw_btn, true);
+                }
+                None => {
+                    set_text(ui.pw_lbl, " (Custom password set)");
+                    let _ = EnableWindow(ui.copy_pw_btn, false);
+                }
             }
         }
+        let _ = EnableWindow(ui.gen_pw_btn, admin_ok);
+        let _ = EnableWindow(ui.quit_btn, admin_ok);
 
         let count = state.hub.session_count();
         let viewers_text = if count == 0 {
@@ -474,6 +502,9 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             None,
         )
         .ok()?;
+        // Prevent non-elevated screen-scraping / BitBlt from reading the password displayed in the
+        // status window (especially important when running in LocalSystem Windows Service mode).
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
         let make_font = |pt: i32, weight: i32, face: PCWSTR| -> HFONT {
             let h = CreateFontW(
@@ -749,6 +780,8 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 copy_addr_btn,
                 pw_lbl,
                 copy_pw_btn,
+                gen_pw_btn,
+                quit_btn,
                 viewers_lbl,
                 font_body,
                 font_title,
@@ -874,10 +907,16 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             let _ = AppendMenuW(menu, MF_STRING, ID_SIGNIN_HTTPS, PCWSTR(w_act.as_ptr()));
         }
 
-        let has_pw = hub.auth.lock().unwrap().visible_password().is_some();
+        let admin_ok = can_manage_host();
+        let has_pw = admin_ok && hub.auth.lock().unwrap().visible_password().is_some();
         let pw_flags = if has_pw { MF_STRING } else { MF_STRING | MF_GRAYED };
         let _ = AppendMenuW(menu, pw_flags, ID_COPY_PW, w!("Copy password"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_GEN_PW, w!("Generate new password"));
+        let gen_flags = if admin_ok {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let _ = AppendMenuW(menu, gen_flags, ID_GEN_PW, w!("Generate new password"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let count = hub.session_count();
@@ -886,12 +925,39 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         let _ = AppendMenuW(menu, kick_flags, ID_KICK_ALL, PCWSTR(kick_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        let auto_flags = if crate::control::get_autostart() {
+        let running_as_svc = crate::service::is_running_as_system();
+        let svc_installed = running_as_svc || crate::service::is_service_installed();
+        let svc_pending = SERVICE_OP_PENDING.load(Ordering::Acquire);
+        let mut svc_flags = if svc_installed {
             MF_STRING | MF_CHECKED
         } else {
             MF_STRING
         };
-        let _ = AppendMenuW(menu, auto_flags, ID_AUTOSTART, w!("Start at sign-in"));
+        if !admin_ok || svc_pending {
+            svc_flags |= MF_GRAYED;
+        }
+        let _ = AppendMenuW(
+            menu,
+            svc_flags,
+            ID_SERVICE_MODE,
+            w!("Admin & UAC access (Windows Service)"),
+        );
+
+        if running_as_svc {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_CHECKED | MF_GRAYED,
+                ID_AUTOSTART,
+                w!("Starts at boot (Windows Service)"),
+            );
+        } else {
+            let auto_flags = if crate::control::get_autostart() {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, auto_flags, ID_AUTOSTART, w!("Start at sign-in"));
+        }
 
         let paused = SHARING_PAUSED.load(Ordering::Acquire);
         let share_label = if paused {
@@ -901,7 +967,12 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         };
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_SHARE, share_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit Darpan Host"));
+        let quit_flags = if admin_ok {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let _ = AppendMenuW(menu, quit_flags, ID_QUIT, w!("Quit Darpan Host"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -917,6 +988,14 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         lparam: LPARAM,
     ) -> LRESULT {
         let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayState;
+        let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Acquire);
+        if tb_msg != 0 && msg == tb_msg {
+            if !state_ptr.is_null() {
+                let st = &*state_ptr;
+                let _ = Shell_NotifyIconW(NIM_ADD, &st.nid);
+            }
+            return LRESULT(0);
+        }
         match msg {
             WM_TRAY_ICON => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
@@ -981,7 +1060,14 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 if !state_ptr.is_null() {
                     let cmd = wparam.0 & 0xFFFF;
                     if cmd == ID_QUIT {
+                        if !can_manage_host() {
+                            return LRESULT(0);
+                        }
                         let hub = Arc::clone(&(*state_ptr).hub);
+                        if crate::service::is_running_as_system() {
+                            // Signal SCM to stop BEFORE exiting so supervisor does not respawn us.
+                            let _ = crate::service::signal_service_stop();
+                        }
                         hub.request_shutdown("host exited");
                         let _ = DestroyWindow(hwnd);
                         return LRESULT(0);
@@ -997,6 +1083,9 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                             write_clipboard(&addr, false);
                         }
                         ID_COPY_PW => {
+                            if !can_manage_host() {
+                                return LRESULT(0);
+                            }
                             if let Some(pw) =
                                 hub.auth.lock().unwrap().visible_password().map(str::to_string)
                             {
@@ -1004,6 +1093,9 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                             }
                         }
                         ID_GEN_PW => {
+                            if !can_manage_host() {
+                                return LRESULT(0);
+                            }
                             if let Ok(pw) = hub.auth.lock().unwrap().generate() {
                                 hub.kick(None, "password changed");
                                 write_clipboard(&pw, true);
@@ -1011,7 +1103,41 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                             }
                         }
                         ID_KICK_ALL => hub.kick(None, "disconnected by host"),
+                        ID_SERVICE_MODE => {
+                            if !can_manage_host()
+                                || SERVICE_OP_PENDING.swap(true, Ordering::AcqRel)
+                            {
+                                return LRESULT(0);
+                            }
+                            let data_dir = hub.cfg.data_dir.clone();
+                            let running_as_sys = crate::service::is_running_as_system();
+                            let installed = running_as_sys || crate::service::is_service_installed();
+                            let hub_c = Arc::clone(hub);
+                            std::thread::spawn(move || {
+                                if running_as_sys {
+                                    // Never invoke ShellExecuteW as LocalSystem; uninstall directly.
+                                    if let Err(e) = crate::service::uninstall_service() {
+                                        hub_c.log(&format!("service uninstall failed: {e}"));
+                                    }
+                                } else if installed {
+                                    if let Err(e) =
+                                        crate::service::request_elevated_service_uninstall()
+                                    {
+                                        hub_c.log(&format!("service uninstall skipped: {e}"));
+                                    }
+                                } else if let Err(e) =
+                                    crate::service::request_elevated_service_install(&data_dir)
+                                {
+                                    hub_c.log(&format!("service install skipped: {e}"));
+                                }
+                                SERVICE_OP_PENDING.store(false, Ordering::Release);
+                                hub_c.notify_ctl();
+                            });
+                        }
                         ID_AUTOSTART => {
+                            if crate::service::is_running_as_system() {
+                                return LRESULT(0);
+                            }
                             let cur = crate::control::get_autostart();
                             let _ = crate::control::set_autostart(!cur);
                             hub.notify_ctl();
@@ -1090,6 +1216,13 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         ) else {
             return;
         };
+
+        let tb_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        WM_TASKBAR_CREATED.store(tb_created, Ordering::Release);
+        if tb_created != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, tb_created, MSGFLT_ALLOW, None);
+        }
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_ICON, MSGFLT_ALLOW, None);
 
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let hook = SetWinEventHook(

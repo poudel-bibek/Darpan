@@ -3,6 +3,13 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=../../packaging/Darpan.ico");
+    println!("cargo:rerun-if-env-changed=DARPAN_NET_SHA256");
+    if let Ok(hash) = std::env::var("DARPAN_NET_SHA256") {
+        let hash = hash.trim().to_ascii_lowercase();
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            println!("cargo:rustc-env=DARPAN_EXPECTED_NET_SHA256={hash}");
+        }
+    }
 
     #[cfg(windows)]
     {

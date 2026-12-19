@@ -109,6 +109,8 @@ try {
     Pop-Location
 }
 $BuiltBins += $NetExe
+$NetSha256 = (Get-FileHash -Algorithm SHA256 $NetExe).Hash.ToLowerInvariant()
+Write-Host "    darpan-net.exe sha256: $NetSha256"
 
 # 3) Build Rust executables with local path stripping (CARGO_ENCODED_RUSTFLAGS handles spaces)
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
@@ -121,6 +123,7 @@ if ($env:USERPROFILE) {
 }
 $OldEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $OldRepo = $env:DARPAN_REPO
+$OldNetSha256 = $env:DARPAN_NET_SHA256
 $Sep = [string][char]0x1f
 $ExistingFlags = @()
 if ($OldEncodedRustFlags) {
@@ -136,6 +139,7 @@ Push-Location $WinDir
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = (@($ExistingFlags) + $RemapFlags) -join $Sep
     if ($Repo) { $env:DARPAN_REPO = $Repo }
+    $env:DARPAN_NET_SHA256 = $NetSha256
 
     if ($NeedViewer) {
         Write-Host "==> Darpan.exe ($RustTarget)"
@@ -157,6 +161,11 @@ try {
         Remove-Item Env:DARPAN_REPO -ErrorAction SilentlyContinue
     } else {
         $env:DARPAN_REPO = $OldRepo
+    }
+    if ($null -eq $OldNetSha256) {
+        Remove-Item Env:DARPAN_NET_SHA256 -ErrorAction SilentlyContinue
+    } else {
+        $env:DARPAN_NET_SHA256 = $OldNetSha256
     }
     Pop-Location
 }

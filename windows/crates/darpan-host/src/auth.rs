@@ -282,7 +282,12 @@ fn build_persisted_auth(
 ) -> Result<PersistedAuth, String> {
     #[cfg(windows)]
     let dpapi_pw = if keep_visible {
-        Some(B64.encode(dpapi_protect(password.as_bytes())?))
+        let blob = if crate::service::is_running_as_system() {
+            dpapi_protect_machine(password.as_bytes())?
+        } else {
+            dpapi_protect(password.as_bytes())?
+        };
+        Some(B64.encode(blob))
     } else {
         None
     };
@@ -567,8 +572,43 @@ impl Drop for LocalBlobGuard {
     }
 }
 
+/// Re-protects a migrated `host-auth.json` payload for the `LocalSystem` service (inside
+/// ACL-protected `%ProgramData%\Darpan`): decrypts user-scoped `dpapi_pw` while running under the
+/// elevated installing user's context and re-encrypts it with `CRYPTPROTECT_LOCAL_MACHINE` so the
+/// service can still display/copy the password. Preserves the PBKDF2 verifier even if `dpapi_pw`
+/// was absent or could not be decrypted.
+pub fn reprotect_auth_file_for_service(src_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    #[allow(unused_mut)]
+    let mut persisted: PersistedAuth =
+        serde_json::from_slice(src_bytes).map_err(|e| format!("parse host-auth.json: {e}"))?;
+    #[cfg(windows)]
+    {
+        if let Some(ref b64) = persisted.dpapi_pw {
+            let reprotected = B64
+                .decode(b64.as_bytes())
+                .ok()
+                .and_then(|raw| dpapi_unprotect(&raw).ok())
+                .and_then(|plain| dpapi_protect_machine(&plain).ok())
+                .map(|blob| B64.encode(blob));
+            persisted.dpapi_pw = reprotected;
+        }
+    }
+    serde_json::to_vec_pretty(&persisted).map_err(|e| format!("serialize host-auth.json: {e}"))
+}
+
 #[cfg(windows)]
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi_protect_with_flags(plain, 0)
+}
+
+#[cfg(windows)]
+fn dpapi_protect_machine(plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Security::Cryptography::CRYPTPROTECT_LOCAL_MACHINE;
+    dpapi_protect_with_flags(plain, CRYPTPROTECT_LOCAL_MACHINE)
+}
+
+#[cfg(windows)]
+fn dpapi_protect_with_flags(plain: &[u8], extra_flags: u32) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -586,7 +626,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
             None,
             None,
             None,
-            CRYPTPROTECT_UI_FORBIDDEN,
+            CRYPTPROTECT_UI_FORBIDDEN | extra_flags,
             &mut output,
         )
         .map_err(|e| format!("CryptProtectData: {e}"))?;

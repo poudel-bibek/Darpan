@@ -1289,6 +1289,7 @@ impl HostHub {
                                     }
                                 }
                                 "start" => {
+                                    crate::service::pulse_display_wake();
                                     warm_stop_deadline = None;
                                     restart_stream_deadline = None;
                                     watching = true;
@@ -1377,6 +1378,7 @@ impl HostHub {
                                             view_rect.h.max(1) as u32,
                                             view_rect,
                                         );
+                                        maybe_send_uipi_notice(&mut input_state, &ctrl_tx);
                                     }
                                 }
                                 "mb" => {
@@ -1399,12 +1401,14 @@ impl HostHub {
                                             view_rect.h.max(1) as u32,
                                             view_rect,
                                         );
+                                        maybe_send_uipi_notice(&mut input_state, &ctrl_tx);
                                     }
                                 }
                                 "wh" => {
                                     let dx = v.get("dx").and_then(Value::as_i64).unwrap_or(0) as i32;
                                     let dy = v.get("dy").and_then(Value::as_i64).unwrap_or(0) as i32;
                                     input_state.wheel(dx, dy);
+                                    maybe_send_uipi_notice(&mut input_state, &ctrl_tx);
                                 }
                                 "key" => {
                                     if let (Some(c), Some(d)) = (
@@ -1412,12 +1416,14 @@ impl HostHub {
                                         v.get("d").and_then(Value::as_bool),
                                     ) {
                                         input_state.key(c, d);
+                                        maybe_send_uipi_notice(&mut input_state, &ctrl_tx);
                                     }
                                 }
                                 "rel" => input_state.release_all(),
                                 "txt" => {
                                     if let Some(s) = v.get("s").and_then(Value::as_str) {
                                         input_state.text(s);
+                                        maybe_send_uipi_notice(&mut input_state, &ctrl_tx);
                                     }
                                 }
                                 "clip" => {
@@ -1699,6 +1705,8 @@ impl LegacyUpload {
         let (inbox_dir, _) = backend
             .inbox_os_path()
             .map_err(|e| format!("inbox unavailable: {}", e.code))?;
+        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+            .map_err(|()| "console user session unavailable".to_string())?;
         let name = sanitize_fput_name(raw_name);
         let tmp_path = inbox_dir.join(format!(
             ".darpan-upload-{}.part",
@@ -1751,8 +1759,27 @@ impl Drop for LegacyUpload {
     fn drop(&mut self) {
         drop(self.file.take());
         if !self.finished {
-            let _ = fs::remove_file(&self.tmp_path);
+            if let Ok(_imp) = crate::service::ConsoleUserImpersonationGuard::enter_if_system() {
+                let _ = fs::remove_file(&self.tmp_path);
+            }
         }
+    }
+}
+
+fn maybe_send_uipi_notice(input_state: &mut SessionInputState, ctrl_tx: &mpsc::Sender<Message>) {
+    if input_state.take_uipi_warning() {
+        let _ = try_send_ctrl_best_effort(
+            ctrl_tx,
+            Message::Text(
+                json!({
+                    "t": "notice",
+                    "level": "warn",
+                    "text": "An Administrator window has focus on Windows — enable Admin & UAC access (Windows Service) in Darpan Host tray to control it."
+                })
+                .to_string()
+                .into(),
+            ),
+        );
     }
 }
 
@@ -1776,7 +1803,9 @@ struct StreamShared {
     /// Monotonic keyframe request generation; cleared only once an IDR AU is actually emitted.
     kf_req_gen: u64,
     kf_done_gen: u64,
-    stream_announced: bool,
+    /// The stream ID whose `{"t":"stream", ...}` header has been announced (prevents an in-flight
+    /// frame from a superseded stream ID from suppressing announcement of a newly resumed stream).
+    announced_stream_id: Option<u16>,
     /// Unacked `(stream_id, seq) -> (sent_time_s, bytes)` for credit window & RTT measurement.
     in_flight: HashMap<(u16, u32), (f64, usize)>,
     rate: RateControl,
@@ -1819,7 +1848,7 @@ impl StreamPipeline {
                 fps: fps.clamp(1, 120),
                 kf_req_gen: 1,
                 kf_done_gen: 0,
-                stream_announced: false,
+                announced_stream_id: None,
                 in_flight: HashMap::new(),
                 rate: RateControl::new(start_br, cap_br, fps),
                 bitrate_dirty: None,
@@ -1868,7 +1897,7 @@ impl StreamPipeline {
         st.seq = 0;
         st.fps = fps.clamp(1, 120);
         st.kf_req_gen = st.kf_req_gen.saturating_add(1);
-        st.stream_announced = false;
+        st.announced_stream_id = None;
         st.in_flight.clear();
         let (start_br, cap_br) = if bitrate_kbps == 0 {
             (12_000, 50_000)
@@ -2052,6 +2081,30 @@ fn open_and_log_capture(
     Ok(cap)
 }
 
+fn open_secure_desktop_gdi_if_system(
+    hub: &HostHub,
+    rect: Rect,
+) -> Option<Box<dyn CaptureSource>> {
+    #[cfg(windows)]
+    {
+        if !hub.cfg.synthetic
+            && crate::service::is_running_as_system()
+            && crate::service::sync_thread_to_input_desktop()
+                == crate::service::InputDesktop::Secure
+        {
+            if let Ok(gdi) = crate::capture::GdiCapture::new_screen(rect) {
+                hub.log("capture opened: backend=gdi (secure desktop Winlogon fallback)");
+                return Some(Box::new(gdi));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hub, rect);
+    }
+    None
+}
+
 fn run_stream_worker(
     hub: Arc<HostHub>,
     shared: Arc<(Mutex<StreamShared>, Condvar)>,
@@ -2061,11 +2114,25 @@ fn run_stream_worker(
     cursors: Arc<Mutex<CursorCache>>,
     tx: mpsc::Sender<StreamOutput>,
 ) {
+    let elevated_service = !hub.cfg.synthetic && crate::service::is_running_as_system();
+    let mut on_secure_gdi = false;
+    if elevated_service {
+        let _ = crate::service::sync_thread_to_input_desktop();
+    }
     let mut cur_rect = initial_rect;
     let mut lock_notified = false;
     let mut capture: Option<Box<dyn CaptureSource>> =
         match open_and_log_capture(&hub, &monitor_name, cur_rect, &cursors) {
             Ok(c) => Some(c),
+            Err(CaptureError::AccessDenied) if elevated_service => {
+                if let Some(gdi) = open_secure_desktop_gdi_if_system(&hub, cur_rect) {
+                    on_secure_gdi = true;
+                    Some(gdi)
+                } else {
+                    None
+                }
+            }
+            Err(CaptureError::SessionDisconnected) if elevated_service => None,
             Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
                 hub.log("capture initial open hit AccessDenied/SessionDisconnected; waiting for desktop");
                 lock_notified = true;
@@ -2128,6 +2195,8 @@ fn run_stream_worker(
     let mut consecutive_empty_encodes: u32 = 0;
     let mut consecutive_enc_errors: u32 = 0;
     let mut lock_probe_ticks: u32 = 0;
+    let mut timer_guard: Option<crate::service::TimerResolutionGuard> = None;
+    let mut wake_guard: Option<crate::service::DisplayWakeGuard> = None;
 
     loop {
         // Wait while paused, desktop-locked, FPS-paced, or credit window full (0% idle CPU!).
@@ -2139,10 +2208,14 @@ fn run_stream_worker(
                     return;
                 }
                 if !st.active {
+                    timer_guard = None;
+                    wake_guard = None;
                     st = cv.wait(st).unwrap();
                     continue;
                 }
-                if hub.is_desktop_locked() {
+                if !elevated_service && hub.is_desktop_locked() {
+                    timer_guard = None;
+                    wake_guard = None;
                     let (guard, _) = cv.wait_timeout(st, Duration::from_millis(250)).unwrap();
                     st = guard;
                     lock_probe_ticks = lock_probe_ticks.wrapping_add(1);
@@ -2154,6 +2227,12 @@ fn run_stream_worker(
                         hub.set_desktop_locked(false);
                     }
                     continue;
+                }
+                if timer_guard.is_none() {
+                    timer_guard = Some(crate::service::TimerResolutionGuard::acquire());
+                }
+                if wake_guard.is_none() {
+                    wake_guard = Some(crate::service::DisplayWakeGuard::acquire());
                 }
                 lock_probe_ticks = 0;
                 let win = st.rate.window();
@@ -2207,8 +2286,24 @@ fn run_stream_worker(
             encoder.set_bitrate(br);
         }
 
+        if elevated_service {
+            let desk = crate::service::sync_thread_to_input_desktop();
+            if on_secure_gdi && desk == crate::service::InputDesktop::Default {
+                // Returned from UAC/Lock Screen (`Winlogon`) to `Default` desktop: drop GDI
+                // fallback so we immediately upgrade back to zero-overhead DXGI capture.
+                hub.log("capture: returned from secure desktop; upgrading back to DXGI");
+                capture = None;
+                on_secure_gdi = false;
+                last_frame = None;
+                empty_polls_without_frame = 0;
+            }
+        }
+
         // Reopen capture cleanly if it was dropped on AccessLost / AccessDenied / initial lock.
         if capture.is_none() {
+            if elevated_service {
+                let _ = crate::service::sync_thread_to_input_desktop();
+            }
             let (new_rect, modes_msg) = {
                 let mut disp = hub.display.lock().unwrap();
                 disp.refresh();
@@ -2217,6 +2312,7 @@ fn run_stream_worker(
             };
             match open_and_log_capture(&hub, &monitor_name, new_rect, &cursors) {
                 Ok(reopened) => {
+                    on_secure_gdi = false;
                     let (nw, nh) = reopened.dimensions();
                     capture = Some(reopened);
                     last_frame = None;
@@ -2237,7 +2333,7 @@ fn run_stream_worker(
                                     let mut st = shared.0.lock().unwrap();
                                     st.stream_id = new_id;
                                     st.seq = 0;
-                                    st.stream_announced = false;
+                                    st.announced_stream_id = None;
                                     st.in_flight.clear();
                                     st.kf_req_gen = st.kf_req_gen.saturating_add(1);
                                 }
@@ -2264,6 +2360,19 @@ fn run_stream_worker(
                     }
                     continue;
                 }
+                Err(CaptureError::AccessDenied) if elevated_service => {
+                    if let Some(gdi) = open_secure_desktop_gdi_if_system(&hub, new_rect) {
+                        capture = Some(gdi);
+                        on_secure_gdi = true;
+                        last_frame = None;
+                        empty_polls_without_frame = 0;
+                        continue;
+                    }
+                    if !wait_interruptible(&shared, Duration::from_millis(750)) {
+                        return;
+                    }
+                    continue;
+                }
                 Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
                     if !wait_interruptible(&shared, Duration::from_millis(750)) {
                         return;
@@ -2279,6 +2388,8 @@ fn run_stream_worker(
             }
         }
 
+        // Stamp pacing origin BEFORE capture+encode so target 60 fps measures frame-to-frame
+        // cadence instead of sleeping 16.67 ms *on top of* ~16 ms of capture+encode work.
         let cap_t0 = Instant::now();
         let frame_res = capture.as_mut().unwrap().next_frame(100);
         let cap_ms = cap_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2302,8 +2413,17 @@ fn run_stream_worker(
             Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
                 // Drop old capture handle FIRST so DXGI releases IDXGIOutputDuplication before reopen.
                 capture = None;
+                on_secure_gdi = false;
                 last_frame = None;
                 empty_polls_without_frame = 0;
+                if elevated_service {
+                    hub.log("capture hit AccessDenied (desktop switch); syncing input desktop and reopening");
+                    let _ = crate::service::sync_thread_to_input_desktop();
+                    if !wait_interruptible(&shared, Duration::from_millis(100)) {
+                        return;
+                    }
+                    continue;
+                }
                 if !lock_notified {
                     hub.log("capture hit AccessDenied/SessionDisconnected; dropping duplication");
                     lock_notified = true;
@@ -2327,8 +2447,12 @@ fn run_stream_worker(
                 // Drop old capture handle FIRST so DuplicateOutput never fails with E_INVALIDARG.
                 hub.log("capture hit AccessLost; dropping duplication and reopening");
                 capture = None;
+                on_secure_gdi = false;
                 last_frame = None;
                 empty_polls_without_frame = 0;
+                if elevated_service {
+                    let _ = crate::service::sync_thread_to_input_desktop();
+                }
                 if !wait_interruptible(&shared, Duration::from_millis(100)) {
                     return;
                 }
@@ -2403,7 +2527,7 @@ fn run_stream_worker(
                             let mut st = shared.0.lock().unwrap();
                             st.stream_id = new_id;
                             st.seq = 0;
-                            st.stream_announced = false;
+                            st.announced_stream_id = None;
                             st.in_flight.clear();
                             st.kf_req_gen = st.kf_req_gen.saturating_add(1);
                             kf_gen = st.kf_req_gen;
@@ -2514,7 +2638,7 @@ fn run_stream_worker(
                             let mut st = shared.0.lock().unwrap();
                             st.stream_id = new_id;
                             st.seq = 0;
-                            st.stream_announced = false;
+                            st.announced_stream_id = None;
                             st.in_flight.clear();
                             st.kf_req_gen = st.kf_req_gen.saturating_add(1);
                         }
@@ -2552,7 +2676,7 @@ fn run_stream_worker(
                             let mut st = shared.0.lock().unwrap();
                             st.stream_id = new_id;
                             st.seq = 0;
-                            st.stream_announced = false;
+                            st.announced_stream_id = None;
                             st.in_flight.clear();
                             st.kf_req_gen = st.kf_req_gen.saturating_add(1);
                         }
@@ -2566,10 +2690,19 @@ fn run_stream_worker(
             }
         };
 
-        last_encode_at = Some(Instant::now());
+        last_encode_at = Some(cap_t0);
 
         for au in aus {
-            let need_announce = !shared.0.lock().unwrap().stream_announced;
+            // Check that this stream ID is still active & current BEFORE announcing or sending;
+            // otherwise a frame encoded before a concurrent `stop` + `start` (`resume`) would emit
+            // a stale stream header or clobber the newly resumed stream's announcement state.
+            let need_announce = {
+                let st = shared.0.lock().unwrap();
+                if st.stopped || !st.active || st.stream_id != stream_id {
+                    break;
+                }
+                st.announced_stream_id != Some(stream_id)
+            };
             if need_announce {
                 let stream_hdr = json!({
                     "t": "stream",
@@ -2589,11 +2722,18 @@ fn run_stream_worker(
                 {
                     return;
                 }
-                shared.0.lock().unwrap().stream_announced = true;
+                let mut st = shared.0.lock().unwrap();
+                if st.stopped || !st.active || st.stream_id != stream_id {
+                    break;
+                }
+                st.announced_stream_id = Some(stream_id);
             }
 
             let seq = {
                 let mut st = shared.0.lock().unwrap();
+                if st.stopped || !st.active || st.stream_id != stream_id {
+                    break;
+                }
                 if au.is_key {
                     st.kf_done_gen = st.kf_done_gen.max(kf_gen);
                 }
@@ -2733,7 +2873,7 @@ mod tests {
                 fps: 60,
                 kf_req_gen: 1,
                 kf_done_gen: 1,
-                stream_announced: true,
+                announced_stream_id: Some(1),
                 in_flight: HashMap::from([
                     ((7, 1), (1.0, 1000)),
                     ((7, 3), (1.1, 1000)),
@@ -2832,5 +2972,92 @@ mod tests {
         drop(rx);
         assert!(!try_send_ctrl_best_effort(&tx, Message::Text("d".into())));
         assert!(!send_ctrl(&tx, Message::Text("e".into())).await);
+    }
+
+    #[tokio::test]
+    async fn rapid_pause_resume_always_announces_new_stream_id() {
+        let auth = AuthStore::memory_only("testpass1234").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "darpan-session-resume-race-{}",
+            crate::hex_encode(&random_bytes::<6>())
+        ));
+        let cfg = HostConfig {
+            synthetic: true,
+            synthetic_size: (320, 180),
+            data_dir: dir.clone(),
+            listening_port: 0,
+            fs_backend: FsBackend::host_default(),
+        };
+        let hub = HostHub::new(cfg, auth);
+        let cursors = Arc::new(Mutex::new(CursorCache::new()));
+        let (pipe, mut rx) = StreamPipeline::spawn(
+            Arc::clone(&hub),
+            1,
+            "SYNTH-1".into(),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 180,
+            },
+            60,
+            0,
+            cursors,
+        );
+
+        // Wait for initial stream 1 frame so worker is actively encoding at 60 fps.
+        let mut saw_frame_1 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !saw_frame_1 && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(StreamOutput::VideoFrame(raw))) =
+                tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            {
+                if let Some((hdr, _)) = VideoHeader::parse(&raw) {
+                    pipe.on_ack(hdr.stream, hdr.seq);
+                    if hdr.stream == 1 {
+                        saw_frame_1 = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_frame_1, "expected initial frame on stream 1");
+
+        // Rapidly pause + resume across 10 stream IDs back-to-back; every new stream ID must
+        // emit its own `{"t":"stream","id":...}` header followed by a keyframe for that ID.
+        for next_id in 2u16..=11u16 {
+            pipe.pause();
+            pipe.resume(next_id, 60, 0);
+            let mut saw_hdr = false;
+            let mut saw_key = false;
+            let step_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !(saw_hdr && saw_key) && tokio::time::Instant::now() < step_dl {
+                match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                    Ok(Some(StreamOutput::StreamHeader(s))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                            if v.get("id").and_then(Value::as_u64) == Some(next_id as u64) {
+                                saw_hdr = true;
+                            }
+                        }
+                    }
+                    Ok(Some(StreamOutput::VideoFrame(raw))) => {
+                        if let Some((hdr, _)) = VideoHeader::parse(&raw) {
+                            pipe.on_ack(hdr.stream, hdr.seq);
+                            if hdr.stream == next_id && hdr.is_key() {
+                                saw_key = true;
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            assert!(saw_hdr, "missing stream header for stream_id={next_id}");
+            assert!(saw_key, "missing keyframe for stream_id={next_id}");
+        }
+
+        let mut streamer = Some(pipe);
+        let mut frame_rx = Some(rx);
+        stop_stream(&mut streamer, &mut frame_rx).await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }
