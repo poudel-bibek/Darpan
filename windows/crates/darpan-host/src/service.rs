@@ -116,38 +116,32 @@ pub fn is_safe_console_https_url(raw: &str) -> bool {
         .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some())
 }
 
+#[cfg(not(windows))]
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    #[cfg(windows)]
-    {
-        win_impl::read_regular_file_no_reparse(path, max_bytes)
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
     }
-    #[cfg(not(windows))]
-    {
-        use std::io::Read;
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("stat {}: {e}", path.display()))?;
-        if !meta.file_type().is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
-        }
-        if meta.len() > max_bytes {
-            return Err(format!(
-                "{} exceeds maximum allowed size ({max_bytes} bytes)",
-                path.display()
-            ));
-        }
-        let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        f.take(max_bytes + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        if (buf.len() as u64) > max_bytes {
-            return Err(format!(
-                "{} grew past maximum allowed size ({max_bytes} bytes)",
-                path.display()
-            ));
-        }
-        Ok(buf)
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
     }
+    let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{} grew past maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
 }
 
 fn write_file_create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -163,8 +157,8 @@ fn write_file_create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Safely migrates `host-auth.json` (re-protecting `dpapi_pw` for the service account) and,
 /// when `migrate_tailnet` is true (Host-Only install without `Darpan.exe`), moves allowlisted
-/// `tailnet/` state files from `src` into `dst` without following symlinks/reparse points or
-/// duplicating a live Tailscale node key.
+/// `tailnet/` state files from `src` into `dst` without following symlinks/reparse points on
+/// either parent directories or leaf files, and without duplicating a live Tailscale node key.
 pub fn migrate_user_state_if_needed(
     src: &Path,
     dst: &Path,
@@ -173,9 +167,12 @@ pub fn migrate_user_state_if_needed(
     const MAX_AUTH_BYTES: u64 = 64 * 1024;
     const MAX_TAILNET_BYTES: u64 = 4 * 1024 * 1024;
 
-    if src == dst || !src.is_dir() {
+    if src == dst {
         return Ok(false);
     }
+    let Ok(src_canon) = validate_non_reparse_dir(src) else {
+        return Ok(false);
+    };
     fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     let dst_auth = dst.join("host-auth.json");
     if dst_auth.exists() {
@@ -184,7 +181,7 @@ pub fn migrate_user_state_if_needed(
 
     let mut copied_any = false;
     let src_auth = src.join("host-auth.json");
-    if let Ok(raw_auth) = read_regular_file_bounded(&src_auth, MAX_AUTH_BYTES) {
+    if let Ok(raw_auth) = read_regular_file_under(&src_canon, &src_auth, MAX_AUTH_BYTES) {
         let out_bytes = crate::auth::reprotect_auth_file_for_service(&raw_auth).unwrap_or(raw_auth);
         write_file_create_new(&dst_auth, &out_bytes)?;
         copied_any = true;
@@ -193,8 +190,10 @@ pub fn migrate_user_state_if_needed(
     if migrate_tailnet {
         let src_tn = src.join("tailnet");
         let dst_tn = dst.join("tailnet");
-        if let Ok(meta) = fs::symlink_metadata(&src_tn) {
-            if meta.file_type().is_dir() && !dst_tn.join("tailscaled.state").exists() {
+        if let Ok(src_tn_canon) = validate_non_reparse_dir(&src_tn) {
+            if is_path_strictly_under(&src_tn_canon, &src_canon)
+                && !dst_tn.join("tailscaled.state").exists()
+            {
                 fs::create_dir_all(&dst_tn)
                     .map_err(|e| format!("create {}: {e}", dst_tn.display()))?;
                 for name in ["tailscaled.state", "prefs.json", "serve.json"] {
@@ -206,21 +205,108 @@ pub fn migrate_user_state_if_needed(
                     if dst_file.exists() {
                         continue;
                     }
-                    if let Ok(bytes) = read_regular_file_bounded(&src_file, MAX_TAILNET_BYTES) {
+                    if let Ok(bytes) =
+                        read_regular_file_under(&src_tn_canon, &src_file, MAX_TAILNET_BYTES)
+                    {
                         write_file_create_new(&dst_file, &bytes)?;
                         copied_any = true;
                     }
                 }
-                // Move node-key ownership cleanly so per-user mode and the service can never run
-                // the same Tailscale node identity concurrently.
+                // Move node-key ownership cleanly via verified handle-based deletion so per-user
+                // mode and the service can never run the same Tailscale node identity concurrently
+                // and a junction swap on `src\tailnet` can never delete files outside `src_tn`.
                 if dst_tn.join("tailscaled.state").is_file() {
-                    let _ = fs::remove_file(src_tn.join("tailscaled.state"));
+                    let _ = delete_regular_file_under(
+                        &src_tn_canon,
+                        &src_tn.join("tailscaled.state"),
+                    );
                 }
             }
         }
     }
 
     Ok(copied_any)
+}
+
+fn is_path_strictly_under(child: &str, parent: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let c = child.trim_end_matches('\\').to_ascii_lowercase();
+        let p = parent.trim_end_matches('\\').to_ascii_lowercase();
+        c.len() > p.len() + 1 && c.starts_with(&p) && c.as_bytes()[p.len()] == b'\\'
+    }
+    #[cfg(not(windows))]
+    {
+        let c = child.trim_end_matches('/');
+        let p = parent.trim_end_matches('/');
+        c.len() > p.len() + 1 && c.starts_with(p) && c.as_bytes()[p.len()] == b'/'
+    }
+}
+
+fn validate_non_reparse_dir(path: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_impl::canonical_non_reparse_dir(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.file_type().is_dir() {
+            return Err(format!("{} is not a real directory", path.display()));
+        }
+        fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| format!("canonicalize {}: {e}", path.display()))
+    }
+}
+
+fn read_regular_file_under(
+    parent_canon: &str,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        win_impl::read_regular_file_no_reparse_under(Some(parent_canon), path, max_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        let canon = fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
+        if !is_path_strictly_under(&canon, parent_canon) {
+            return Err(format!("{} escapes source directory", path.display()));
+        }
+        read_regular_file_bounded(path, max_bytes)
+    }
+}
+
+fn delete_regular_file_under(parent_canon: &str, path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::delete_regular_file_no_reparse_under(parent_canon, path)
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        let canon = fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
+        if !is_path_strictly_under(&canon, parent_canon) {
+            return Err(format!("{} escapes source directory", path.display()));
+        }
+        fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))
+    }
 }
 
 /// RAII guard enabling 1 ms Windows timer resolution while actively streaming so 60 fps pacing
@@ -317,14 +403,19 @@ pub fn pulse_display_wake() {
     }
 }
 
-/// Thread-affine RAII guard that impersonates the active interactive console user whenever the
-/// host is running as `LocalSystem`, reverting via `RevertToSelf` on drop. Fails closed (`Err(())`)
-/// when running as `SYSTEM` with no signed-in console user so `/fs/` never runs with `SYSTEM`
-/// privileges.
+/// Thread-affine, re-entrant RAII guard that impersonates the active interactive console user
+/// whenever the host is running as `LocalSystem`, reverting via `RevertToSelf` only when the
+/// outermost guard on the thread drops. Fails closed (`Err(())`) when running as `SYSTEM` with
+/// no signed-in console user so `/fs/` never runs with `SYSTEM` privileges.
 pub struct ConsoleUserImpersonationGuard {
     #[cfg(windows)]
     impersonating: bool,
     _not_send: PhantomData<*mut ()>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static IMPERSONATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ConsoleUserImpersonationGuard {
@@ -338,7 +429,11 @@ impl ConsoleUserImpersonationGuard {
                     _not_send: PhantomData,
                 });
             }
-            win_impl::impersonate_active_console_user()?;
+            let depth = IMPERSONATE_DEPTH.with(|c| c.get());
+            if depth == 0 {
+                win_impl::impersonate_active_console_user()?;
+            }
+            IMPERSONATE_DEPTH.with(|c| c.set(depth + 1));
             Ok(Self {
                 impersonating: true,
                 _not_send: PhantomData,
@@ -357,7 +452,14 @@ impl Drop for ConsoleUserImpersonationGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
         if self.impersonating {
-            win_impl::revert_impersonation();
+            let next = IMPERSONATE_DEPTH.with(|c| {
+                let d = c.get().saturating_sub(1);
+                c.set(d);
+                d
+            });
+            if next == 0 {
+                win_impl::revert_impersonation();
+            }
         }
     }
 }
@@ -470,29 +572,30 @@ mod win_impl {
         ERROR_SUCCESS, HANDLE, HLOCAL, LUID, WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
-        SE_FILE_OBJECT,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
         AdjustTokenPrivileges, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
         GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
-        GetTokenInformation, ImpersonateLoggedOnUser, LookupPrivilegeValueW, RevertToSelf,
-        SecurityImpersonation, SetTokenInformation, TokenElevation, TokenElevationType,
-        TokenElevationTypeLimited, TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUIAccess,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
-        GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
-        TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_IMPERSONATE, TOKEN_LINKED_TOKEN,
-        TOKEN_PRIVILEGES, TOKEN_QUERY,
+        GetTokenInformation, ImpersonateLoggedOnUser, IsWellKnownSid, LookupPrivilegeValueW,
+        RevertToSelf, SecurityImpersonation, SetTokenInformation, TokenElevation,
+        TokenElevationType, TokenElevationTypeLimited, TokenLinkedToken, TokenPrimary,
+        TokenSessionId, TokenUIAccess, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
+        TOKEN_IMPERSONATE, TOKEN_LINKED_TOKEN, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetFileType, MoveFileExW,
+        CreateDirectoryW, CreateFileW, FileDispositionInfo, GetFileInformationByHandle,
+        GetFileType, GetFinalPathNameByHandleW, MoveFileExW, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TYPE_DISK, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
-        READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, MOVEFILE_DELAY_UNTIL_REBOOT,
+        MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -755,9 +858,62 @@ mod win_impl {
         }
     }
 
+    fn final_path_for_handle(h: HANDLE) -> Result<String, String> {
+        unsafe {
+            let mut buf = vec![0u16; 512];
+            let mut n = GetFinalPathNameByHandleW(h, &mut buf, FILE_NAME_NORMALIZED) as usize;
+            if n == 0 {
+                return Err("GetFinalPathNameByHandleW failed".into());
+            }
+            if n >= buf.len() {
+                buf.resize(n + 1, 0);
+                n = GetFinalPathNameByHandleW(h, &mut buf, FILE_NAME_NORMALIZED) as usize;
+                if n == 0 || n >= buf.len() {
+                    return Err("GetFinalPathNameByHandleW resized failed".into());
+                }
+            }
+            Ok(String::from_utf16_lossy(&buf[..n]))
+        }
+    }
+
+    pub fn canonical_non_reparse_dir(path: &Path) -> Result<String, String> {
+        let wpath = to_wide(&path.to_string_lossy());
+        unsafe {
+            let h = CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .map_err(|e| format!("open dir {}: {e}", path.display()))?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            let valid = GetFileInformationByHandle(h, &mut info).is_ok()
+                && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+                && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let res = if valid {
+                final_path_for_handle(h)
+            } else {
+                Err(format!(
+                    "{} is not a real directory (possible reparse point/junction)",
+                    path.display()
+                ))
+            };
+            let _ = CloseHandle(h);
+            res
+        }
+    }
+
     /// Opens a file with `FILE_FLAG_OPEN_REPARSE_POINT`, rejects symlinks/reparse points and
-    /// non-disk files, and reads up to `max_bytes` directly from that single validated handle.
-    pub fn read_regular_file_no_reparse(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    /// non-disk files, optionally verifies `GetFinalPathNameByHandleW` stays under `expected_parent`
+    /// (defeating parent-directory junction swaps), and reads directly from that validated handle.
+    pub fn read_regular_file_no_reparse_under(
+        expected_parent: Option<&str>,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
         let wpath = to_wide(&path.to_string_lossy());
         unsafe {
             let h = CreateFileW(
@@ -789,6 +945,22 @@ mod win_impl {
                     path.display()
                 ));
             }
+            if let Some(parent) = expected_parent {
+                let actual = match final_path_for_handle(h) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = CloseHandle(h);
+                        return Err(e);
+                    }
+                };
+                if !is_path_strictly_under(&actual, parent) {
+                    let _ = CloseHandle(h);
+                    return Err(format!(
+                        "{} resolved outside validated parent directory (refused)",
+                        path.display()
+                    ));
+                }
+            }
             let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
             if size > max_bytes {
                 let _ = CloseHandle(h);
@@ -810,6 +982,193 @@ mod win_impl {
             }
             Ok(buf)
         }
+    }
+
+    pub fn read_regular_file_no_reparse(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+        read_regular_file_no_reparse_under(None, path, max_bytes)
+    }
+
+    pub fn delete_regular_file_no_reparse_under(
+        expected_parent: &str,
+        path: &Path,
+    ) -> Result<(), String> {
+        const DELETE_ACCESS: u32 = 0x0001_0000;
+        let wpath = to_wide(&path.to_string_lossy());
+        unsafe {
+            let h = CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                DELETE_ACCESS | FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .map_err(|e| format!("open for delete {}: {e}", path.display()))?;
+            let res = (|| -> Result<(), String> {
+                if GetFileType(h) != FILE_TYPE_DISK {
+                    return Err(format!("{} is not a regular disk file", path.display()));
+                }
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                GetFileInformationByHandle(h, &mut info)
+                    .map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                    || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                {
+                    return Err(format!(
+                        "{} is a directory or reparse point (refused)",
+                        path.display()
+                    ));
+                }
+                let actual = final_path_for_handle(h)?;
+                if !is_path_strictly_under(&actual, expected_parent) {
+                    return Err(format!(
+                        "{} resolved outside validated parent directory (refused)",
+                        path.display()
+                    ));
+                }
+                let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+                SetFileInformationByHandle(
+                    h,
+                    FileDispositionInfo,
+                    (&disp as *const FILE_DISPOSITION_INFO) as *const c_void,
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+                .map_err(|e| format!("delete {}: {e}", path.display()))
+            })();
+            let _ = CloseHandle(h);
+            res
+        }
+    }
+
+    fn verify_handle_owned_by_system_or_admin(h: HANDLE, path: &Path) -> Result<(), String> {
+        unsafe {
+            let mut owner_sid = PSID::default();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            );
+            if err != ERROR_SUCCESS {
+                return Err(format!("GetSecurityInfo({}): {err:?}", path.display()));
+            }
+            let trusted = !owner_sid.0.is_null()
+                && (IsWellKnownSid(owner_sid, WinLocalSystemSid).as_bool()
+                    || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid).as_bool());
+            if !sd.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            if !trusted {
+                return Err(format!(
+                    "refusing pre-existing {} not owned by SYSTEM or Administrators",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Rejects reparse points AND verifies any pre-existing file/dir inside `%ProgramData%\Darpan`
+    /// is owned by `SYSTEM` or `Administrators` and locked with `SDDL_DATA_DIR`, preventing a
+    /// standard user from pre-planting `host-auth.json` or `tailnet\tailscaled.state`.
+    fn verify_and_lock_service_child_if_exists(path: &Path) -> Result<(), String> {
+        let wpath = to_wide(&path.to_string_lossy());
+        unsafe {
+            let Ok(h) = CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            ) else {
+                return Ok(());
+            };
+            let res = (|| -> Result<(), String> {
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                GetFileInformationByHandle(h, &mut info)
+                    .map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                    return Err(format!("refusing reparse point/junction at {}", path.display()));
+                }
+                verify_handle_owned_by_system_or_admin(h, path)?;
+                apply_sddl_to_handle(h, path, SDDL_DATA_DIR)
+            })();
+            let _ = CloseHandle(h);
+            res
+        }
+    }
+
+    fn apply_sddl_to_handle(h: HANDLE, path: &Path, sddl: PCWSTR) -> Result<(), String> {
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
+                .map_err(|e| format!("ConvertStringSecurityDescriptor: {e}"))?;
+            struct SdGuard(PSECURITY_DESCRIPTOR);
+            impl Drop for SdGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+                    }
+                }
+            }
+            let _sd_guard = SdGuard(sd);
+
+            let mut owner_sid = PSID::default();
+            let mut owner_defaulted = windows::core::BOOL(0);
+            GetSecurityDescriptorOwner(sd, &mut owner_sid, &mut owner_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorOwner: {e}"))?;
+
+            let mut group_sid = PSID::default();
+            let mut group_defaulted = windows::core::BOOL(0);
+            GetSecurityDescriptorGroup(sd, &mut group_sid, &mut group_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorGroup: {e}"))?;
+
+            let mut dacl_present = windows::core::BOOL(0);
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut dacl_defaulted = windows::core::BOOL(0);
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorDacl: {e}"))?;
+            if !dacl_present.as_bool() || dacl.is_null() {
+                return Err("SDDL did not produce a non-null DACL".into());
+            }
+
+            let err = SetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | GROUP_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                Some(owner_sid),
+                Some(group_sid),
+                Some(dacl),
+                None,
+            );
+            if err != ERROR_SUCCESS {
+                return Err(format!("SetSecurityInfo({}): {err:?}", path.display()));
+            }
+            Ok(())
+        }
+    }
+
+    fn verify_service_data_tree(svc_data: &Path) -> Result<(), String> {
+        ensure_secure_dir(svc_data, SDDL_DATA_DIR)?;
+        for child in ["host-auth.json", "host.log", "host-ctl.json", "tailnet"] {
+            verify_and_lock_service_child_if_exists(&svc_data.join(child))?;
+        }
+        let tn = svc_data.join("tailnet");
+        for tn_child in ["tailscaled.state", "prefs.json", "serve.json", "runtime.json"] {
+            verify_and_lock_service_child_if_exists(&tn.join(tn_child))?;
+        }
+        Ok(())
     }
 
     fn reject_if_reparse_point(path: &Path) -> Result<(), String> {
@@ -883,8 +1242,11 @@ mod win_impl {
                 bInheritHandle: windows::core::BOOL(0),
             };
             let wpath = to_wide(&path.to_string_lossy());
+            let mut already_existed = false;
             if let Err(e) = CreateDirectoryW(PCWSTR(wpath.as_ptr()), Some(&sa)) {
-                if e.code() != ERROR_ALREADY_EXISTS.to_hresult() {
+                if e.code() == ERROR_ALREADY_EXISTS.to_hresult() {
+                    already_existed = true;
+                } else {
                     return Err(format!("CreateDirectoryW({}): {e}", path.display()));
                 }
             }
@@ -911,6 +1273,13 @@ mod win_impl {
                     "{} is not a real directory (possible reparse point/junction)",
                     path.display()
                 ));
+            }
+
+            if already_existed {
+                if let Err(e) = verify_handle_owned_by_system_or_admin(h, path) {
+                    let _ = CloseHandle(h);
+                    return Err(e);
+                }
             }
 
             let err = SetSecurityInfo(
@@ -1505,24 +1874,18 @@ mod win_impl {
             write_binary_atomic(&dst_dir, "darpan-net.exe", &net_bytes)?;
         }
 
-        // 3) Create/lock %ProgramData%\Darpan (owner=SYSTEM, protected DACL SYSTEM+Administrators)
-        //    and migrate host-auth.json (+ tailnet state ONLY on Host-Only installs).
+        // 3) Create/lock %ProgramData%\Darpan (owner=SYSTEM, protected DACL SYSTEM+Administrators),
+        //    verifying any pre-existing directory & children are already SYSTEM/Admin-owned, and
+        //    migrate host-auth.json (+ tailnet state ONLY on Host-Only installs).
         let svc_data = service_data_dir();
-        ensure_secure_dir(&svc_data, SDDL_DATA_DIR)?;
-        for child in ["host-auth.json", "host.log", "host-ctl.json", "tailnet"] {
-            reject_if_reparse_point(&svc_data.join(child))?;
-        }
+        verify_service_data_tree(&svc_data)?;
         if let Some(src) = migrate_from {
             let migrate_tailnet = !full_app_present;
             if migrate_tailnet {
                 shutdown_sidecar_via_runtime(src);
             }
             let _ = migrate_user_state_if_needed(src, &svc_data, migrate_tailnet)?;
-            ensure_secure_dir(&svc_data, SDDL_DATA_DIR)?;
-            let dst_tn = svc_data.join("tailnet");
-            if dst_tn.exists() {
-                ensure_secure_dir(&dst_tn, SDDL_DATA_DIR)?;
-            }
+            verify_service_data_tree(&svc_data)?;
         }
 
         // 4) Enable SoftwareSASGeneration policy bit 1 so SendSAS(FALSE) works for remote Ctrl+Alt+Del.
@@ -1900,12 +2263,8 @@ mod win_impl {
 
         report_status(SERVICE_START_PENDING.0, 0, 5_000);
         let data_dir = service_data_dir();
-        // Security: fail closed if %ProgramData%\Darpan cannot be locked to SYSTEM + Administrators.
-        if ensure_secure_dir(&data_dir, SDDL_DATA_DIR).is_err()
-            || ["host-auth.json", "host.log", "host-ctl.json", "tailnet"]
-                .iter()
-                .any(|c| reject_if_reparse_point(&data_dir.join(c)).is_err())
-        {
+        // Security: fail closed if %ProgramData%\Darpan or any pre-existing child is untrusted.
+        if verify_service_data_tree(&data_dir).is_err() {
             report_status(SERVICE_STOPPED.0, ERROR_ACCESS_DENIED.0, 0);
             let _ = SVC_RT.lock().unwrap().take();
             let _ = CloseHandle(sess_ev);

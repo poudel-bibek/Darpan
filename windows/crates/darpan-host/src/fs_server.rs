@@ -275,10 +275,11 @@ impl FsBackend {
 
     /// Resolves the inbox directory to a local `PathBuf` (creating it if needed) for legacy `fput`.
     pub fn inbox_os_path(&self) -> Result<(PathBuf, String), FsHttpError> {
-        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
-            .map_err(|()| FsHttpError::new(403, "denied"))?;
+        // Resolve inbox path BEFORE impersonating because `WTSQueryUserToken` requires `SYSTEM`.
         let inbox = self.inbox();
         let (p, canon) = self.resolve(&inbox)?;
+        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+            .map_err(|()| FsHttpError::new(403, "denied"))?;
         let _ = fs::create_dir_all(&p);
         Ok((p, canon))
     }
@@ -1467,11 +1468,11 @@ pub fn sanitize_fput_name(raw: &str) -> String {
 
 /// Saves a legacy `/ws` `fput` upload file onto the inbox directory with ` (1)` rename semantics.
 pub fn place_legacy_fput(backend: &FsBackend, tmp: &Path, name: &str) -> Result<String, String> {
-    let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
-        .map_err(|()| "console user session unavailable".to_string())?;
     let (inbox_dir, inbox_posix) = backend
         .inbox_os_path()
         .map_err(|e| format!("inbox unavailable: {}", e.code))?;
+    let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+        .map_err(|()| "console user session unavailable".to_string())?;
     let target = inbox_dir.join(name);
     let final_name =
         place_upload(tmp, &target, "rename").map_err(|e| format!("place failed: {}", e.code))?;

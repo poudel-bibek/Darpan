@@ -1702,11 +1702,11 @@ struct LegacyUpload {
 
 impl LegacyUpload {
     fn start(backend: &FsBackend, raw_name: &str, size: u64) -> Result<Self, String> {
-        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
-            .map_err(|()| "console user session unavailable".to_string())?;
         let (inbox_dir, _) = backend
             .inbox_os_path()
             .map_err(|e| format!("inbox unavailable: {}", e.code))?;
+        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+            .map_err(|()| "console user session unavailable".to_string())?;
         let name = sanitize_fput_name(raw_name);
         let tmp_path = inbox_dir.join(format!(
             ".darpan-upload-{}.part",
