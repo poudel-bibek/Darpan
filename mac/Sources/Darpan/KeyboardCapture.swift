@@ -85,7 +85,7 @@ final class KeyboardCapture {
             let f = e.modifierFlags
             let chars = Self.eventCharacters(e, cgEvent: cg)
             let synth = Self.isSynthetic(cg)
-            if video?.hasMarkedText() != true,
+            if video?.hasMarkedText() != true && (synth || !inputMethodActive),
                let text = KeyboardTranslator.directText(
                    keyCode: e.keyCode,
                    flags: f.rawValue,
@@ -93,7 +93,9 @@ final class KeyboardCapture {
                    layoutCharacters: synth ? layoutCharacters(for: e.keyCode, flags: f) : nil,
                    isSynthetic: synth
                ) {
-                out(translator.releaseModifiers(matching: f.rawValue))
+                // Release all held modifiers (e.g. Shift) before `txt` so remote hosts don't apply
+                // them to Unicode injection or desync X11 Shift state; the next keyDown re-syncs.
+                out(translator.releaseModifiers(matching: 0))
                 sendText?(text)
                 return
             }
@@ -133,10 +135,15 @@ final class KeyboardCapture {
     }
 
     private func layoutCharacters(for keyCode: UInt16, flags: NSEvent.ModifierFlags) -> String? {
-        guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
-        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
-        guard data.count >= MemoryLayout<UCKeyboardLayout>.size else { return nil }
+        func layoutData(_ src: TISInputSource?) -> Data? {
+            guard let src,
+                  let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+            return data.count >= MemoryLayout<UCKeyboardLayout>.size ? data : nil
+        }
+        let data = layoutData(TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue())
+            ?? layoutData(TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue())
+        guard let data else { return nil }
         return data.withUnsafeBytes { buf -> String? in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
             var mods: UInt32 = 0

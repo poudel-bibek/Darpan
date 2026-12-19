@@ -165,9 +165,14 @@ func inputTests() {
            nil, "ArrowLeft (AppKit PUA) stays physical key")
         eq(KeyboardTranslator.directText(keyCode: 0x60, flags: 0, characters: "\u{F708}", layoutCharacters: nil, isSynthetic: false),
            nil, "F5 (AppKit PUA) stays physical key")
-        // Stale modifier release before sending `txt` releases stuck modifiers without pressing new ones.
-        _ = kb.flagsChanged(keyCode: 0x38, flags: shiftL)
-        eq(kb.releaseModifiers(matching: 0), [KeyEvent("ShiftLeft", false)], "stale Shift released before txt")
+        // Holding Shift through a non-ASCII `txt` key (e.g. Shift+3 → §, then A while Shift stays held)
+        // releases Shift before `txt` and cleanly re-presses Shift on the following physical key.
+        eq(kb.flagsChanged(keyCode: 0x38, flags: shiftL), [KeyEvent("ShiftLeft", true)], "Shift down")
+        eq(kb.releaseModifiers(matching: 0), [KeyEvent("ShiftLeft", false)], "Shift released before txt")
+        eq(kb.keyDown(keyCode: 0x00, isRepeat: false, flags: shiftL),
+           [KeyEvent("ShiftLeft", true), KeyEvent("KeyA", true)], "Shift re-synced on next keyDown")
+        eq(kb.keyUp(keyCode: 0x00, flags: shiftL), [KeyEvent("KeyA", false)], "KeyA up")
+        eq(kb.flagsChanged(keyCode: 0x38, flags: 0), [KeyEvent("ShiftLeft", false)], "Shift up")
         eq(kb.releaseModifiers(matching: F.shift), [], "releaseModifiers never presses new modifiers")
         check(kb.isIdle, "idle after directText modifier sync")
     }
