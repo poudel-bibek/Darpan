@@ -208,7 +208,7 @@ async fn handle_ctl_conn(mut stream: TcpStream, hub: Arc<HostHub>, expected_toke
 
     match (method, path) {
         ("GET", "/ctl/status") => {
-            let status = hub.ctl_status(get_autostart());
+            let status = hub.ctl_status(get_autostart() || crate::service::is_running_as_system());
             write_ctl_json(&mut stream, 200, "OK", &status).await;
         }
         ("GET", "/ctl/events") => {
@@ -219,7 +219,7 @@ async fn handle_ctl_conn(mut stream: TcpStream, hub: Arc<HostHub>, expected_toke
             }
             let mut rx = hub.subscribe_ctl();
             let mut shut = hub.subscribe_shutdown();
-            let init = hub.ctl_status(get_autostart());
+            let init = hub.ctl_status(get_autostart() || crate::service::is_running_as_system());
             let first = format!("data: {init}\n\n");
             if stream.write_all(first.as_bytes()).await.is_err() || stream.flush().await.is_err() {
                 return;
@@ -230,7 +230,7 @@ async fn handle_ctl_conn(mut stream: TcpStream, hub: Arc<HostHub>, expected_toke
                     ev = rx.recv() => {
                         match ev {
                             Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                let snap = hub.ctl_status(get_autostart());
+                                let snap = hub.ctl_status(get_autostart() || crate::service::is_running_as_system());
                                 let chunk = format!("data: {snap}\n\n");
                                 if stream.write_all(chunk.as_bytes()).await.is_err()
                                     || stream.flush().await.is_err()
@@ -280,6 +280,16 @@ async fn handle_ctl_conn(mut stream: TcpStream, hub: Arc<HostHub>, expected_toke
             write_ctl_json(&mut stream, 200, "OK", &json!({ "ok": true })).await;
         }
         ("POST", "/ctl/autostart") => {
+            if crate::service::is_running_as_system() {
+                write_ctl_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"e":"managed by Windows Service"}),
+                )
+                .await;
+                return;
+            }
             let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let Some(enabled) = parsed.get("enabled").and_then(Value::as_bool) else {
                 write_ctl_json(&mut stream, 400, "Bad Request", &json!({"e":"missing enabled"})).await;
@@ -736,7 +746,7 @@ async fn spawn_sidecar(
     Ok((info.ctl, info.token, child, full_app_present))
 }
 
-fn is_safe_bearer_token(token: &str) -> bool {
+pub fn is_safe_bearer_token(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| (0x21..0x7f).contains(&b))
 }
 

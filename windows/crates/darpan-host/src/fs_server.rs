@@ -192,15 +192,42 @@ impl FsBackend {
         }
     }
 
-    pub fn home(&self) -> &str {
+    pub fn home(&self) -> String {
         match self {
-            Self::WindowsDrives { home, .. } | Self::VirtualDrives { home, .. } => home,
+            Self::WindowsDrives { home, .. } => {
+                #[cfg(windows)]
+                if crate::service::is_running_as_system() {
+                    if let Some(p) = crate::service::active_console_user_home() {
+                        if let Some(posix) = windows_to_posix_path(&p.to_string_lossy()) {
+                            return posix;
+                        }
+                    }
+                }
+                home.clone()
+            }
+            Self::VirtualDrives { home, .. } => home.clone(),
         }
     }
 
-    pub fn inbox(&self) -> &str {
+    pub fn inbox(&self) -> String {
         match self {
-            Self::WindowsDrives { inbox, .. } | Self::VirtualDrives { inbox, .. } => inbox,
+            Self::WindowsDrives { inbox, .. } => {
+                #[cfg(windows)]
+                if crate::service::is_running_as_system() {
+                    if let Some(p) = crate::service::active_console_user_desktop() {
+                        if let Some(posix) = windows_to_posix_path(&p.to_string_lossy()) {
+                            return posix;
+                        }
+                    }
+                    if let Some(p) = crate::service::active_console_user_home() {
+                        if let Some(posix) = windows_to_posix_path(&p.to_string_lossy()) {
+                            return format!("{posix}/Desktop");
+                        }
+                    }
+                }
+                inbox.clone()
+            }
+            Self::VirtualDrives { inbox, .. } => inbox.clone(),
         }
     }
 
@@ -248,7 +275,10 @@ impl FsBackend {
 
     /// Resolves the inbox directory to a local `PathBuf` (creating it if needed) for legacy `fput`.
     pub fn inbox_os_path(&self) -> Result<(PathBuf, String), FsHttpError> {
-        let (p, canon) = self.resolve(self.inbox())?;
+        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+            .map_err(|()| FsHttpError::new(403, "denied"))?;
+        let inbox = self.inbox();
+        let (p, canon) = self.resolve(&inbox)?;
         let _ = fs::create_dir_all(&p);
         Ok((p, canon))
     }
@@ -307,6 +337,12 @@ fn windows_known_home() -> String {
 fn windows_known_desktop() -> Option<String> {
     use windows::Win32::UI::Shell::FOLDERID_Desktop;
     if crate::service::is_running_as_system() {
+        if let Some(desktop) = crate::service::active_console_user_desktop() {
+            let s = desktop.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
         if let Some(home) = crate::service::active_console_user_home() {
             let desktop = home.join("Desktop");
             if desktop.is_dir() {
@@ -450,7 +486,11 @@ impl FsService {
 
     fn issue_ticket(&self, sid: &str, posix_path: String) -> Result<String, FsHttpError> {
         let (os_path, canon) = self.backend.resolve(&posix_path)?;
-        ensure_regular_file(&os_path)?;
+        {
+            let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+                .map_err(|()| FsHttpError::new(403, "denied"))?;
+            ensure_regular_file(&os_path)?;
+        }
 
         let mut st = self.state.lock().unwrap();
         let now = now_s();
@@ -573,6 +613,8 @@ impl FsService {
                     let backend = self.backend.clone();
                     let p_clone = req_path.clone();
                     let (entries, more) = tokio::task::spawn_blocking(move || {
+                        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+                            .map_err(|()| FsHttpError::new(403, "denied"))?;
                         if deep {
                             scan_deep(&backend, &p_clone)
                         } else {
@@ -619,9 +661,13 @@ impl FsService {
                 }
                 ("POST", "/fs/mkdir") => {
                     let (os_path, canon) = self.backend.resolve(&req_path)?;
-                    tokio::task::spawn_blocking(move || fs::create_dir(&os_path).map_err(map_io_err))
-                        .await
-                        .map_err(|_| FsHttpError::new(500, "failed"))??;
+                    tokio::task::spawn_blocking(move || {
+                        let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+                            .map_err(|()| FsHttpError::new(403, "denied"))?;
+                        fs::create_dir(&os_path).map_err(map_io_err)
+                    })
+                    .await
+                    .map_err(|_| FsHttpError::new(500, "failed"))??;
                     write_json(stream, 201, &serde_json::json!({ "path": canon }), keep, &[]).await;
                 }
                 ("POST", "/fs/ticket") => {
@@ -683,7 +729,11 @@ impl FsService {
         let (os_path, canon) = self.backend.resolve(posix_path)?;
         let meta = tokio::task::spawn_blocking({
             let p = os_path.clone();
-            move || open_regular_meta(&p)
+            move || {
+                let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+                    .map_err(|()| FsHttpError::new(403, "denied"))?;
+                open_regular_meta(&p)
+            }
         })
         .await
         .map_err(|_| FsHttpError::new(500, "failed"))??;
@@ -823,6 +873,8 @@ impl FsService {
         let mode_owned = mode.to_string();
         let os_path_clone = os_path.clone();
         let (file, tmp_path) = tokio::task::spawn_blocking(move || {
+            let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+                .map_err(|()| FsHttpError::new(403, "denied"))?;
             prepare_put(&os_path_clone, &parent_os, &mode_owned)
         })
         .await
@@ -875,18 +927,30 @@ impl FsService {
         drop(file.lock().unwrap().take());
 
         if let Err(e) = write_result {
-            let _ = fs::remove_file(&tmp_path);
+            let p = tmp_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(_imp) = crate::service::ConsoleUserImpersonationGuard::enter_if_system() {
+                    let _ = fs::remove_file(&p);
+                }
+            })
+            .await;
             return Err(e);
         }
 
         let mode_owned = mode.to_string();
         let tmp_clone = tmp_path.clone();
-        let placed_name = tokio::task::spawn_blocking(move || place_upload(&tmp_clone, &os_path, &mode_owned))
-            .await
-            .map_err(|_| {
+        let placed_name = tokio::task::spawn_blocking(move || {
+            let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+                .map_err(|()| FsHttpError::new(403, "denied"))?;
+            place_upload(&tmp_clone, &os_path, &mode_owned)
+        })
+        .await
+        .map_err(|_| {
+            if let Ok(_imp) = crate::service::ConsoleUserImpersonationGuard::enter_if_system() {
                 let _ = fs::remove_file(&tmp_path);
-                FsHttpError::new(500, "failed")
-            })?;
+            }
+            FsHttpError::new(500, "failed")
+        })?;
 
         match placed_name {
             Ok(final_filename) => {
@@ -895,7 +959,15 @@ impl FsService {
                 Ok(format!("/{drive}/{}", final_segs.join("/")))
             }
             Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
+                let p = tmp_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(_imp) =
+                        crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+                    {
+                        let _ = fs::remove_file(&p);
+                    }
+                })
+                .await;
                 Err(e)
             }
         }
@@ -1395,6 +1467,8 @@ pub fn sanitize_fput_name(raw: &str) -> String {
 
 /// Saves a legacy `/ws` `fput` upload file onto the inbox directory with ` (1)` rename semantics.
 pub fn place_legacy_fput(backend: &FsBackend, tmp: &Path, name: &str) -> Result<String, String> {
+    let _imp = crate::service::ConsoleUserImpersonationGuard::enter_if_system()
+        .map_err(|()| "console user session unavailable".to_string())?;
     let (inbox_dir, inbox_posix) = backend
         .inbox_os_path()
         .map_err(|e| format!("inbox unavailable: {}", e.code))?;

@@ -3,34 +3,53 @@
 //! Win32 desktop-switching, UIPI elevation detection, display wake, and 1 ms timer pacing.
 //!
 //! Security model:
-//! - Service binaries are installed into `%ProgramFiles%\Darpan\service\` (admin/SYSTEM write-only),
-//!   never executed as `SYSTEM` from a user-writable `%LOCALAPPDATA%` directory.
-//! - Service state lives in `%ProgramData%\Darpan` with a protected DACL granting access only to
-//!   `SYSTEM` and `Administrators` (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`).
+//! - Service binaries are installed into `%ProgramFiles%\Darpan\service\` (known-folder resolved,
+//!   reparse-point rejected, owned by Administrators, protected DACL `SYSTEM + Administrators` write
+//!   / `Users` read+execute), never executed as `SYSTEM` from a user-writable directory.
+//! - `darpan-net.exe` integrity is verified against the build-time pinned SHA-256 digest (and
+//!   validated as a regular PE file opened via `FILE_FLAG_OPEN_REPARSE_POINT`) before installing.
+//! - Service state lives in `%ProgramData%\Darpan` with `SYSTEM` owner and a protected DACL
+//!   granting access only to `SYSTEM` and `Administrators`
+//!   (`O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`), enforced via handle-based `SetSecurityInfo`
+//!   after rejecting reparse points/junctions.
 //! - Session 0 supervisor (`--service`) duplicates its `LocalSystem` token into the active console
-//!   session with `TokenUIAccess = 1` to run `--service-worker` at 0% idle CPU.
+//!   session with `TokenUIAccess = 1` inside a kill-on-close Job Object at 0% idle CPU.
+//! - `/fs/` operations impersonate the active console user (`ConsoleUserImpersonationGuard`) and
+//!   fail closed when no console user is signed in.
 //! - Browser URLs (`Sign in with Tailscale`) are never opened as `SYSTEM`; they are launched under
-//!   the active console user's non-elevated token via `WTSQueryUserToken`.
+//!   the active console user's non-elevated token with the user's environment block.
 
 use std::fs;
+use std::io::Write;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 pub const SERVICE_NAME: &str = "DarpanHost";
 pub const SERVICE_DISPLAY_NAME: &str = "Darpan Host";
 pub const SERVICE_DESCRIPTION: &str =
     "Shares this Windows PC privately over Tailscale with full Administrator, UAC, and lock screen access.";
 
+/// SHA-256 digest of the co-built `darpan-net.exe` embedded by `windows/build.ps1` + `build.rs`.
+#[cfg(windows)]
+const EXPECTED_NET_SHA256: Option<&str> = option_env!("DARPAN_EXPECTED_NET_SHA256");
+
+/// Active Win32 input desktop state returned by [`sync_thread_to_input_desktop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDesktop {
+    Default,
+    Secure,
+    Unavailable,
+}
+
 /// Trusted read-only-for-users directory holding `LocalSystem` service binaries.
 pub fn service_install_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Ok(v) = std::env::var("ProgramFiles") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("Darpan").join("service");
-            }
-        }
-        PathBuf::from(r"C:\Program Files\Darpan\service")
+        win_impl::known_program_files_dir()
+            .join("Darpan")
+            .join("service")
     }
     #[cfg(not(windows))]
     {
@@ -42,13 +61,7 @@ pub fn service_install_dir() -> PathBuf {
 pub fn service_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Ok(v) = std::env::var("ProgramData") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("Darpan");
-            }
-        }
-        PathBuf::from(r"C:\ProgramData\Darpan")
+        win_impl::known_program_data_dir().join("Darpan")
     }
     #[cfg(not(windows))]
     {
@@ -62,22 +75,104 @@ pub fn build_service_bin_path(exe_path: &Path) -> String {
     format!("\"{raw}\" --service")
 }
 
-/// Allowlist of filenames migrated from per-user `%LOCALAPPDATA%\Darpan` into `%ProgramData%\Darpan`
-/// during `--install-service` (preserves password + Tailscale node identity without copying ephemeral
-/// locks or runtime files).
+/// Strict allowlist of persistent `tailnet/` filenames migrated from per-user state into
+/// `%ProgramData%\Darpan\tailnet` during Host-Only `--install-service`.
 pub fn is_safe_migration_tailnet_file(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." || name == "runtime.json" {
-        return false;
-    }
-    if name.ends_with(".lock") || name.ends_with(".tmp") {
-        return false;
-    }
-    !name.contains('/') && !name.contains('\\') && !name.contains('\0')
+    matches!(name, "tailscaled.state" | "prefs.json" | "serve.json")
 }
 
-/// Safely migrates `host-auth.json` and non-symlink regular files inside `tailnet/` from `src`
-/// into `dst` if `dst/host-auth.json` does not already exist. Never follows symlinks.
-pub fn migrate_user_state_if_needed(src: &Path, dst: &Path) -> Result<bool, String> {
+/// Validates a `darpan-net.exe` binary payload before installing it into the `LocalSystem` service
+/// directory: requires a valid Windows PE (`MZ`) header and, when compiled with a pinned digest,
+/// an exact SHA-256 match.
+pub fn verify_net_binary_bytes(bytes: &[u8], expected_sha256: Option<&str>) -> Result<(), String> {
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+        return Err("darpan-net.exe is not a valid Windows PE binary".into());
+    }
+    if let Some(expected) = expected_sha256 {
+        let digest = Sha256::digest(bytes);
+        let actual = crate::hex_encode(&digest);
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(format!(
+                "refusing to install darpan-net.exe: SHA-256 mismatch (got {actual}, expected {expected})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `https://` URL before passing it to `rundll32 url.dll,FileProtocolHandler`.
+pub fn is_safe_console_https_url(raw: &str) -> bool {
+    if raw.len() > 2048
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '"' | '\'' | '`' | '&' | '|' | ';' | '<' | '>')
+        })
+    {
+        return false;
+    }
+    url::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some())
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        win_impl::read_regular_file_no_reparse(path, max_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "{} exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+        let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        f.take(max_bytes + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if (buf.len() as u64) > max_bytes {
+            return Err(format!(
+                "{} grew past maximum allowed size ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+        Ok(buf)
+    }
+}
+
+fn write_file_create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Safely migrates `host-auth.json` (re-protecting `dpapi_pw` for the service account) and,
+/// when `migrate_tailnet` is true (Host-Only install without `Darpan.exe`), moves allowlisted
+/// `tailnet/` state files from `src` into `dst` without following symlinks/reparse points or
+/// duplicating a live Tailscale node key.
+pub fn migrate_user_state_if_needed(
+    src: &Path,
+    dst: &Path,
+    migrate_tailnet: bool,
+) -> Result<bool, String> {
+    const MAX_AUTH_BYTES: u64 = 64 * 1024;
+    const MAX_TAILNET_BYTES: u64 = 4 * 1024 * 1024;
+
     if src == dst || !src.is_dir() {
         return Ok(false);
     }
@@ -86,42 +181,45 @@ pub fn migrate_user_state_if_needed(src: &Path, dst: &Path) -> Result<bool, Stri
     if dst_auth.exists() {
         return Ok(false);
     }
+
     let mut copied_any = false;
     let src_auth = src.join("host-auth.json");
-    if let Ok(meta) = fs::symlink_metadata(&src_auth) {
-        if meta.file_type().is_file() {
-            fs::copy(&src_auth, &dst_auth)
-                .map_err(|e| format!("copy host-auth.json: {e}"))?;
-            copied_any = true;
-        }
+    if let Ok(raw_auth) = read_regular_file_bounded(&src_auth, MAX_AUTH_BYTES) {
+        let out_bytes = crate::auth::reprotect_auth_file_for_service(&raw_auth).unwrap_or(raw_auth);
+        write_file_create_new(&dst_auth, &out_bytes)?;
+        copied_any = true;
     }
-    let src_tn = src.join("tailnet");
-    let dst_tn = dst.join("tailnet");
-    if let Ok(meta) = fs::symlink_metadata(&src_tn) {
-        if meta.file_type().is_dir() && !dst_tn.join("tailscaled.state").exists() {
-            fs::create_dir_all(&dst_tn)
-                .map_err(|e| format!("create {}: {e}", dst_tn.display()))?;
-            if let Ok(entries) = fs::read_dir(&src_tn) {
-                for ent in entries.flatten() {
-                    let fname = ent.file_name();
-                    let name = fname.to_string_lossy();
-                    if !is_safe_migration_tailnet_file(&name) {
+
+    if migrate_tailnet {
+        let src_tn = src.join("tailnet");
+        let dst_tn = dst.join("tailnet");
+        if let Ok(meta) = fs::symlink_metadata(&src_tn) {
+            if meta.file_type().is_dir() && !dst_tn.join("tailscaled.state").exists() {
+                fs::create_dir_all(&dst_tn)
+                    .map_err(|e| format!("create {}: {e}", dst_tn.display()))?;
+                for name in ["tailscaled.state", "prefs.json", "serve.json"] {
+                    if !is_safe_migration_tailnet_file(name) {
                         continue;
                     }
-                    let path = ent.path();
-                    if let Ok(m) = fs::symlink_metadata(&path) {
-                        if m.file_type().is_file() {
-                            let target = dst_tn.join(&*name);
-                            if !target.exists() {
-                                let _ = fs::copy(&path, &target);
-                                copied_any = true;
-                            }
-                        }
+                    let src_file = src_tn.join(name);
+                    let dst_file = dst_tn.join(name);
+                    if dst_file.exists() {
+                        continue;
                     }
+                    if let Ok(bytes) = read_regular_file_bounded(&src_file, MAX_TAILNET_BYTES) {
+                        write_file_create_new(&dst_file, &bytes)?;
+                        copied_any = true;
+                    }
+                }
+                // Move node-key ownership cleanly so per-user mode and the service can never run
+                // the same Tailscale node identity concurrently.
+                if dst_tn.join("tailscaled.state").is_file() {
+                    let _ = fs::remove_file(src_tn.join("tailscaled.state"));
                 }
             }
         }
     }
+
     Ok(copied_any)
 }
 
@@ -161,9 +259,11 @@ impl Drop for TimerResolutionGuard {
 
 /// Keeps the Windows display awake (and wakes a powered-off monitor) while a viewer is actively
 /// streaming; clears the execution-state override on drop so idle hosts sleep/dim normally.
+/// `!Send` because `SetThreadExecutionState` is thread-affine.
 pub struct DisplayWakeGuard {
     #[cfg(windows)]
     active: bool,
+    _not_send: PhantomData<*mut ()>,
 }
 
 impl DisplayWakeGuard {
@@ -178,11 +278,16 @@ impl DisplayWakeGuard {
                     ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
                 );
             }
-            Self { active: true }
+            Self {
+                active: true,
+                _not_send: PhantomData,
+            }
         }
         #[cfg(not(windows))]
         {
-            Self {}
+            Self {
+                _not_send: PhantomData,
+            }
         }
     }
 }
@@ -212,9 +317,64 @@ pub fn pulse_display_wake() {
     }
 }
 
+/// Thread-affine RAII guard that impersonates the active interactive console user whenever the
+/// host is running as `LocalSystem`, reverting via `RevertToSelf` on drop. Fails closed (`Err(())`)
+/// when running as `SYSTEM` with no signed-in console user so `/fs/` never runs with `SYSTEM`
+/// privileges.
+pub struct ConsoleUserImpersonationGuard {
+    #[cfg(windows)]
+    impersonating: bool,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl ConsoleUserImpersonationGuard {
+    #[allow(clippy::result_unit_err)]
+    pub fn enter_if_system() -> Result<Self, ()> {
+        #[cfg(windows)]
+        {
+            if !is_running_as_system() {
+                return Ok(Self {
+                    impersonating: false,
+                    _not_send: PhantomData,
+                });
+            }
+            win_impl::impersonate_active_console_user()?;
+            Ok(Self {
+                impersonating: true,
+                _not_send: PhantomData,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                _not_send: PhantomData,
+            })
+        }
+    }
+}
+
+impl Drop for ConsoleUserImpersonationGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.impersonating {
+            win_impl::revert_impersonation();
+        }
+    }
+}
+
 #[cfg(not(windows))]
 pub fn is_running_as_system() -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn is_running_as_admin() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_console_user_admin() -> bool {
+    true
 }
 
 #[cfg(not(windows))]
@@ -233,12 +393,17 @@ pub fn is_foreground_window_elevated() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn sync_thread_to_input_desktop() -> bool {
-    false
+pub fn sync_thread_to_input_desktop() -> InputDesktop {
+    InputDesktop::Default
 }
 
 #[cfg(not(windows))]
 pub fn active_console_user_home() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn active_console_user_desktop() -> Option<PathBuf> {
     None
 }
 
@@ -290,28 +455,62 @@ pub fn run_service_dispatcher() -> Result<(), String> {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::core::{w, GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING,
-        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, HANDLE, HLOCAL, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+        ERROR_SUCCESS, HANDLE, HLOCAL, LUID, WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
-        SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, GetSecurityDescriptorDacl,
-        GetTokenInformation, SecurityImpersonation, SetTokenInformation, TokenElevation,
-        TokenPrimary, TokenSessionId, TokenUIAccess, WinBuiltinAdministratorsSid,
-        WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, TOKEN_ALL_ACCESS, TOKEN_ELEVATION, TOKEN_QUERY,
+        AdjustTokenPrivileges, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+        GetTokenInformation, ImpersonateLoggedOnUser, LookupPrivilegeValueW, RevertToSelf,
+        SecurityImpersonation, SetTokenInformation, TokenElevation, TokenElevationType,
+        TokenElevationTypeLimited, TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUIAccess,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
+        GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+        TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_IMPERSONATE, TOKEN_LINKED_TOKEN,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetFileType, MoveFileExW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TYPE_DISK, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
+        READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
+    };
     use windows::Win32::System::RemoteDesktop::{
         WTSGetActiveConsoleSessionId, WTSQueryUserToken,
     };
@@ -321,47 +520,115 @@ mod win_impl {
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
         StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
         SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SESSIONCHANGE,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_AUTO_START,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
         SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
         SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
         SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
         SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-        SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SERVICE_ALL_ACCESS, SERVICE_STOP,
+        SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+        SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
         SetThreadDesktop, DESKTOP_ACCESS_FLAGS, HDESK, UOI_NAME,
     };
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
         CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
         OpenProcessToken, ResetEvent, SetEvent, TerminateProcess, WaitForMultipleObjects,
-        WaitForSingleObject, CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS,
+        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, NORMAL_PRIORITY_CLASS,
         PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_Profile, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
+        FOLDERID_Desktop, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+        SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId, SW_HIDE,
     };
 
     const NO_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
+    const SDDL_DATA_DIR: PCWSTR = w!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const SDDL_BIN_DIR: PCWSTR = w!("O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GXGR;;;BU)");
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn check_well_known_sid(sid_type: windows::Win32::Security::WELL_KNOWN_SID_TYPE) -> bool {
+    fn known_folder(id: &GUID, token: Option<HANDLE>) -> Option<PathBuf> {
         unsafe {
-            let mut sid_buf = [0u8; 68];
-            let mut sid_len = sid_buf.len() as u32;
+            let pwstr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, token).ok()?;
+            let s = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const c_void));
+            s.filter(|p| !p.trim().is_empty()).map(PathBuf::from)
+        }
+    }
+
+    pub fn known_program_files_dir() -> PathBuf {
+        known_folder(&FOLDERID_ProgramFiles, None)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    }
+
+    pub fn known_program_data_dir() -> PathBuf {
+        known_folder(&FOLDERID_ProgramData, None)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+    }
+
+    fn system32_dir() -> PathBuf {
+        unsafe {
+            let mut buf = [0u16; 260];
+            let n = GetSystemDirectoryW(Some(&mut buf)) as usize;
+            if n > 0 && n < buf.len() {
+                return PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+            }
+        }
+        PathBuf::from(r"C:\Windows\System32")
+    }
+
+    fn enable_current_token_privilege(priv_name: PCWSTR) -> bool {
+        unsafe {
+            let mut tok = HANDLE::default();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut tok,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut luid = LUID::default();
+            let ok = if LookupPrivilegeValueW(PCWSTR::null(), priv_name, &mut luid).is_ok() {
+                let tp = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                AdjustTokenPrivileges(tok, false, Some(&tp), 0, None, None).is_ok()
+            } else {
+                false
+            };
+            let _ = CloseHandle(tok);
+            ok
+        }
+    }
+
+    fn check_well_known_sid_on_token(
+        token: Option<HANDLE>,
+        sid_type: windows::Win32::Security::WELL_KNOWN_SID_TYPE,
+    ) -> bool {
+        unsafe {
+            // 4-byte aligned SID storage (`SECURITY_MAX_SID_SIZE == 68`).
+            let mut sid_buf = [0u32; 17];
+            let mut sid_len = (sid_buf.len() * 4) as u32;
             let psid = PSID(sid_buf.as_mut_ptr() as *mut c_void);
             if CreateWellKnownSid(sid_type, None, Some(psid), &mut sid_len).is_err() {
                 return false;
             }
             let mut is_member = windows::core::BOOL(0);
-            if CheckTokenMembership(None, psid, &mut is_member).is_err() {
+            if CheckTokenMembership(token, psid, &mut is_member).is_err() {
                 return false;
             }
             is_member.as_bool()
@@ -370,11 +637,324 @@ mod win_impl {
 
     pub fn is_running_as_system() -> bool {
         static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| check_well_known_sid(WinLocalSystemSid))
+        *CACHED.get_or_init(|| check_well_known_sid_on_token(None, WinLocalSystemSid))
     }
 
     pub fn is_running_as_admin() -> bool {
-        is_running_as_system() || check_well_known_sid(WinBuiltinAdministratorsSid)
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            is_running_as_system()
+                || check_well_known_sid_on_token(None, WinBuiltinAdministratorsSid)
+        })
+    }
+
+    /// Returns `true` when the active console user is a member of `BUILTIN\Administrators`
+    /// (checking both the active token and UAC-linked admin token). Always returns `true` in
+    /// per-user mode because the host already runs as the signed-in user.
+    pub fn is_console_user_admin() -> bool {
+        if !is_running_as_system() {
+            return true;
+        }
+        unsafe {
+            let sid = WTSGetActiveConsoleSessionId();
+            if sid == NO_CONSOLE_SESSION {
+                return false;
+            }
+            let mut user_tok = HANDLE::default();
+            if WTSQueryUserToken(sid, &mut user_tok).is_err() {
+                return false;
+            }
+            let mut imp_tok = HANDLE::default();
+            let dup_ok = DuplicateTokenEx(
+                user_tok,
+                TOKEN_QUERY | TOKEN_IMPERSONATE,
+                None,
+                SecurityImpersonation,
+                windows::Win32::Security::TokenImpersonation,
+                &mut imp_tok,
+            )
+            .is_ok();
+            let mut is_admin = dup_ok
+                && check_well_known_sid_on_token(Some(imp_tok), WinBuiltinAdministratorsSid);
+            if dup_ok {
+                let _ = CloseHandle(imp_tok);
+            }
+
+            // Under UAC split-token, a logged-in Administrator's explorer token has
+            // `TokenElevationTypeLimited`; inspect its linked elevated token.
+            if !is_admin {
+                let mut elev_type = TOKEN_ELEVATION_TYPE(0);
+                let mut ret_len = 0u32;
+                if GetTokenInformation(
+                    user_tok,
+                    TokenElevationType,
+                    Some((&mut elev_type as *mut TOKEN_ELEVATION_TYPE) as *mut c_void),
+                    std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                    &mut ret_len,
+                )
+                .is_ok()
+                    && elev_type == TokenElevationTypeLimited
+                {
+                    let mut linked = TOKEN_LINKED_TOKEN::default();
+                    let mut l_len = 0u32;
+                    if GetTokenInformation(
+                        user_tok,
+                        TokenLinkedToken,
+                        Some((&mut linked as *mut TOKEN_LINKED_TOKEN) as *mut c_void),
+                        std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                        &mut l_len,
+                    )
+                    .is_ok()
+                        && !linked.LinkedToken.is_invalid()
+                    {
+                        let mut linked_imp = HANDLE::default();
+                        if DuplicateTokenEx(
+                            linked.LinkedToken,
+                            TOKEN_QUERY | TOKEN_IMPERSONATE,
+                            None,
+                            SecurityImpersonation,
+                            windows::Win32::Security::TokenImpersonation,
+                            &mut linked_imp,
+                        )
+                        .is_ok()
+                        {
+                            is_admin = check_well_known_sid_on_token(
+                                Some(linked_imp),
+                                WinBuiltinAdministratorsSid,
+                            );
+                            let _ = CloseHandle(linked_imp);
+                        }
+                        let _ = CloseHandle(linked.LinkedToken);
+                    }
+                }
+            }
+            let _ = CloseHandle(user_tok);
+            is_admin
+        }
+    }
+
+    pub fn impersonate_active_console_user() -> Result<(), ()> {
+        unsafe {
+            let sid = WTSGetActiveConsoleSessionId();
+            if sid == NO_CONSOLE_SESSION {
+                return Err(());
+            }
+            let mut user_tok = HANDLE::default();
+            if WTSQueryUserToken(sid, &mut user_tok).is_err() {
+                return Err(());
+            }
+            let res = ImpersonateLoggedOnUser(user_tok);
+            let _ = CloseHandle(user_tok);
+            res.map_err(|_| ())
+        }
+    }
+
+    pub fn revert_impersonation() {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
+
+    /// Opens a file with `FILE_FLAG_OPEN_REPARSE_POINT`, rejects symlinks/reparse points and
+    /// non-disk files, and reads up to `max_bytes` directly from that single validated handle.
+    pub fn read_regular_file_no_reparse(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let wpath = to_wide(&path.to_string_lossy());
+        unsafe {
+            let h = CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+
+            if GetFileType(h) != FILE_TYPE_DISK {
+                let _ = CloseHandle(h);
+                return Err(format!("{} is not a regular disk file", path.display()));
+            }
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            if GetFileInformationByHandle(h, &mut info).is_err() {
+                let _ = CloseHandle(h);
+                return Err(format!("stat {}: GetFileInformationByHandle failed", path.display()));
+            }
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+            {
+                let _ = CloseHandle(h);
+                return Err(format!(
+                    "{} is a directory or reparse point (refused)",
+                    path.display()
+                ));
+            }
+            let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+            if size > max_bytes {
+                let _ = CloseHandle(h);
+                return Err(format!(
+                    "{} exceeds maximum allowed size ({max_bytes} bytes)",
+                    path.display()
+                ));
+            }
+            let file = fs::File::from_raw_handle(h.0);
+            let mut buf = Vec::with_capacity(size as usize);
+            file.take(max_bytes + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            if (buf.len() as u64) > max_bytes {
+                return Err(format!(
+                    "{} grew past maximum allowed size ({max_bytes} bytes)",
+                    path.display()
+                ));
+            }
+            Ok(buf)
+        }
+    }
+
+    fn reject_if_reparse_point(path: &Path) -> Result<(), String> {
+        let wpath = to_wide(&path.to_string_lossy());
+        unsafe {
+            let Ok(h) = CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            ) else {
+                return Ok(());
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            let is_reparse = GetFileInformationByHandle(h, &mut info).is_ok()
+                && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let _ = CloseHandle(h);
+            if is_reparse {
+                return Err(format!("refusing reparse point/junction at {}", path.display()));
+            }
+            Ok(())
+        }
+    }
+
+    /// Creates or validates `path` (rejecting junctions/reparse points) and atomically applies
+    /// owner, group, and protected DACL from `sddl` via handle-based `SetSecurityInfo`.
+    fn ensure_secure_dir(path: &Path, sddl: PCWSTR) -> Result<(), String> {
+        let _ = enable_current_token_privilege(w!("SeTakeOwnershipPrivilege"));
+        let _ = enable_current_token_privilege(w!("SeRestorePrivilege"));
+
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
+                .map_err(|e| format!("ConvertStringSecurityDescriptor: {e}"))?;
+
+            struct SdGuard(PSECURITY_DESCRIPTOR);
+            impl Drop for SdGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+                    }
+                }
+            }
+            let _sd_guard = SdGuard(sd);
+
+            let mut owner_sid = PSID::default();
+            let mut owner_defaulted = windows::core::BOOL(0);
+            GetSecurityDescriptorOwner(sd, &mut owner_sid, &mut owner_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorOwner: {e}"))?;
+
+            let mut group_sid = PSID::default();
+            let mut group_defaulted = windows::core::BOOL(0);
+            GetSecurityDescriptorGroup(sd, &mut group_sid, &mut group_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorGroup: {e}"))?;
+
+            let mut dacl_present = windows::core::BOOL(0);
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut dacl_defaulted = windows::core::BOOL(0);
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorDacl: {e}"))?;
+            if !dacl_present.as_bool() || dacl.is_null() {
+                return Err("SDDL did not produce a non-null DACL".into());
+            }
+
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: windows::core::BOOL(0),
+            };
+            let wpath = to_wide(&path.to_string_lossy());
+            if let Err(e) = CreateDirectoryW(PCWSTR(wpath.as_ptr()), Some(&sa)) {
+                if e.code() != ERROR_ALREADY_EXISTS.to_hresult() {
+                    return Err(format!("CreateDirectoryW({}): {e}", path.display()));
+                }
+            }
+
+            let h = CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .map_err(|e| format!("open dir {}: {e}", path.display()))?;
+
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            let info_res = GetFileInformationByHandle(h, &mut info);
+            if info_res.is_err()
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+            {
+                let _ = CloseHandle(h);
+                return Err(format!(
+                    "{} is not a real directory (possible reparse point/junction)",
+                    path.display()
+                ));
+            }
+
+            let err = SetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | GROUP_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                Some(owner_sid),
+                Some(group_sid),
+                Some(dacl),
+                None,
+            );
+            let _ = CloseHandle(h);
+            if err != ERROR_SUCCESS {
+                return Err(format!("SetSecurityInfo({}): {err:?}", path.display()));
+            }
+            Ok(())
+        }
+    }
+
+    fn write_binary_atomic(dst_dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        let final_path = dst_dir.join(filename);
+        reject_if_reparse_point(&final_path)?;
+        let tmp_path = dst_dir.join(format!(
+            ".{filename}.tmp-{}",
+            crate::hex_encode(&crate::random_bytes::<6>())
+        ));
+        write_file_create_new(&tmp_path, bytes)?;
+        let w_tmp = to_wide(&tmp_path.to_string_lossy());
+        let w_dst = to_wide(&final_path.to_string_lossy());
+        let ok = unsafe {
+            MoveFileExW(
+                PCWSTR(w_tmp.as_ptr()),
+                PCWSTR(w_dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+        if let Err(e) = ok {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("install {}: {e}", final_path.display()));
+        }
+        Ok(final_path)
     }
 
     fn query_service_state() -> Option<u32> {
@@ -475,31 +1055,76 @@ mod win_impl {
         }
     }
 
-    /// Attaches the current windowless worker thread to the active Win32 input desktop
-    /// (`Default` vs `Winlogon` for UAC / Lock Screen). Returns `true` when the active input
-    /// desktop is a non-Default secure desktop (`Winlogon` / `Screen-saver`).
-    ///
-    /// SAFETY: Must ONLY be called on dedicated worker threads that own zero HWNDs or hooks.
-    pub fn sync_thread_to_input_desktop() -> bool {
-        unsafe {
-            // GENERIC_ALL (0x10000000) / DESKTOP_ALL_ACCESS needed for both capture & SendInput.
-            let access = DESKTOP_ACCESS_FLAGS(0x000F_01FF);
-            let Ok(h_in) = OpenInputDesktop(Default::default(), false, access) else {
-                return false;
-            };
-            let in_name = desktop_name(h_in).unwrap_or_default();
-            let cur = GetThreadDesktop(GetCurrentThreadId()).ok();
-            let cur_name = cur.and_then(desktop_name).unwrap_or_default();
-            if !in_name.eq_ignore_ascii_case(&cur_name) {
-                let _ = SetThreadDesktop(h_in);
+    struct ThreadDesktopOwner {
+        owned: Option<HDESK>,
+        original: Option<HDESK>,
+    }
+
+    impl Drop for ThreadDesktopOwner {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(orig) = self.original {
+                    let _ = SetThreadDesktop(orig);
+                }
+                if let Some(h) = self.owned.take() {
+                    let _ = CloseDesktop(h);
+                }
             }
-            let _ = CloseDesktop(h_in);
-            !in_name.is_empty() && !in_name.eq_ignore_ascii_case("Default")
         }
     }
 
-    /// Resolves the active console user's home profile directory when running as `SYSTEM`.
-    pub fn active_console_user_home() -> Option<PathBuf> {
+    thread_local! {
+        static THREAD_DESK: RefCell<ThreadDesktopOwner> = const {
+            RefCell::new(ThreadDesktopOwner {
+                owned: None,
+                original: None,
+            })
+        };
+    }
+
+    /// Attaches the current windowless worker thread to the active Win32 input desktop
+    /// (`Default` vs `Winlogon` for UAC / Lock Screen) without leaking `HDESK` handles.
+    ///
+    /// SAFETY: Must ONLY be called on dedicated worker threads that own zero HWNDs or hooks.
+    pub fn sync_thread_to_input_desktop() -> InputDesktop {
+        // DESKTOP_READOBJECTS (0x0001) | DESKTOP_WRITEOBJECTS (0x0080) | DESKTOP_SWITCHDESKTOP (0x0100)
+        const ACCESS: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(0x0181);
+        unsafe {
+            let Ok(h_in) = OpenInputDesktop(Default::default(), false, ACCESS) else {
+                return InputDesktop::Unavailable;
+            };
+            let Some(in_name) = desktop_name(h_in).filter(|n| !n.is_empty()) else {
+                let _ = CloseDesktop(h_in);
+                return InputDesktop::Unavailable;
+            };
+            let cur = GetThreadDesktop(GetCurrentThreadId()).ok();
+            let cur_name = cur.and_then(desktop_name).unwrap_or_default();
+            if in_name.eq_ignore_ascii_case(&cur_name) {
+                let _ = CloseDesktop(h_in);
+            } else if SetThreadDesktop(h_in).is_ok() {
+                // Close previous owned handle only AFTER SetThreadDesktop switched away from it.
+                THREAD_DESK.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    if st.original.is_none() {
+                        st.original = cur;
+                    }
+                    if let Some(prev) = st.owned.replace(h_in) {
+                        let _ = CloseDesktop(prev);
+                    }
+                });
+            } else {
+                let _ = CloseDesktop(h_in);
+                return InputDesktop::Unavailable;
+            }
+            if in_name.eq_ignore_ascii_case("Default") {
+                InputDesktop::Default
+            } else {
+                InputDesktop::Secure
+            }
+        }
+    }
+
+    fn active_console_user_known_folder(id: &GUID) -> Option<PathBuf> {
         unsafe {
             let sid = WTSGetActiveConsoleSessionId();
             if sid == NO_CONSOLE_SESSION {
@@ -509,24 +1134,32 @@ mod win_impl {
             if WTSQueryUserToken(sid, &mut tok).is_err() {
                 return None;
             }
-            let res = SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT, Some(tok));
+            let out = known_folder(id, Some(tok));
             let _ = CloseHandle(tok);
-            let pwstr = res.ok()?;
-            let s = pwstr.to_string().ok();
-            windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
-            s.filter(|p| !p.trim().is_empty()).map(PathBuf::from)
+            out
         }
     }
 
+    /// Resolves the active console user's home profile directory when running as `SYSTEM`.
+    pub fn active_console_user_home() -> Option<PathBuf> {
+        active_console_user_known_folder(&FOLDERID_Profile)
+    }
+
+    /// Resolves the active console user's Desktop directory (including OneDrive redirection) when
+    /// running as `SYSTEM`.
+    pub fn active_console_user_desktop() -> Option<PathBuf> {
+        active_console_user_known_folder(&FOLDERID_Desktop)
+    }
+
     /// Opens an `https://` URL in the active console user's default browser using the user's
-    /// non-elevated token (never spawns a browser process as `SYSTEM`).
+    /// non-elevated token and user environment block (never spawns a browser process as `SYSTEM`).
     pub fn open_url_as_console_user(url: &str) -> bool {
-        if !url.starts_with("https://")
-            || url.len() > 2048
-            || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '&' | '|' | ';' | '<' | '>'))
-        {
+        if !is_safe_console_https_url(url) {
             return false;
         }
+        let _ = enable_current_token_privilege(w!("SeAssignPrimaryTokenPrivilege"));
+        let _ = enable_current_token_privilege(w!("SeIncreaseQuotaPrivilege"));
+
         unsafe {
             let sid = WTSGetActiveConsoleSessionId();
             if sid == NO_CONSOLE_SESSION {
@@ -550,16 +1183,29 @@ mod win_impl {
             if !dup_ok {
                 return false;
             }
-            let sys_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-            let app = to_wide(&format!(r"{sys_dir}\System32\rundll32.exe"));
+
+            let mut env_block: *mut c_void = std::ptr::null_mut();
+            let has_env =
+                CreateEnvironmentBlock(&mut env_block, Some(primary_tok), false).is_ok();
+            let cwd_opt = known_folder(&FOLDERID_Profile, Some(primary_tok));
+            let w_cwd = cwd_opt.as_ref().map(|p| to_wide(&p.to_string_lossy()));
+
+            let rundll = system32_dir().join("rundll32.exe");
+            let rundll_s = rundll.to_string_lossy();
+            let app = to_wide(&rundll_s);
             let mut cmdline = to_wide(&format!(
-                r#""{sys_dir}\System32\rundll32.exe" url.dll,FileProtocolHandler {url}"#
+                "\"{rundll_s}\" url.dll,FileProtocolHandler {url}"
             ));
             let mut desktop = to_wide(r"winsta0\default");
             let mut si = STARTUPINFOW::default();
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             si.lpDesktop = PWSTR(desktop.as_mut_ptr());
             let mut pi = PROCESS_INFORMATION::default();
+            let flags = if has_env {
+                NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT
+            } else {
+                NORMAL_PRIORITY_CLASS
+            };
             let ok = CreateProcessAsUserW(
                 Some(primary_tok),
                 PCWSTR(app.as_ptr()),
@@ -567,13 +1213,19 @@ mod win_impl {
                 None,
                 None,
                 false,
-                NORMAL_PRIORITY_CLASS,
-                None,
-                PCWSTR::null(),
+                flags,
+                if has_env { Some(env_block) } else { None },
+                w_cwd
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
                 &si,
                 &mut pi,
             )
             .is_ok();
+            if has_env && !env_block.is_null() {
+                let _ = DestroyEnvironmentBlock(env_block);
+            }
             let _ = CloseHandle(primary_tok);
             if ok {
                 let _ = CloseHandle(pi.hThread);
@@ -583,72 +1235,70 @@ mod win_impl {
         }
     }
 
+    /// Ensures `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration`
+    /// allows services (bit 1) so `SendSAS(FALSE)` works for remote Ctrl+Alt+Del on the lock screen.
+    fn enable_software_sas_policy() {
+        unsafe {
+            let subkey = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+            let val_name = w!("SoftwareSASGeneration");
+            let mut hkey = HKEY::default();
+            if RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            ) != ERROR_SUCCESS
+            {
+                return;
+            }
+            let mut cur: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let _ = RegGetValueW(
+                hkey,
+                PCWSTR::null(),
+                val_name,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut cur as *mut u32) as *mut c_void),
+                Some(&mut size),
+            );
+            let next = cur | 1;
+            if next != cur {
+                let bytes = next.to_le_bytes();
+                let _ = RegSetValueExW(hkey, val_name, None, REG_DWORD, Some(&bytes));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
     /// Invokes `sas.dll!SendSAS(FALSE)` when running as `SYSTEM` so a remote viewer sending
-    /// Ctrl+Alt+Del can unlock a Windows sign-in screen.
+    /// Ctrl+Alt+Del can unlock a Windows sign-in screen. Loaded once from System32 only.
     pub fn send_sas_if_system() -> bool {
         if !is_running_as_system() {
             return false;
         }
-        unsafe {
-            let Ok(hmod) = LoadLibraryW(w!("sas.dll")) else {
-                return false;
-            };
-            let Some(proc) = GetProcAddress(hmod, windows::core::s!("SendSAS")) else {
-                return false;
-            };
-            let send_sas: extern "system" fn(windows::core::BOOL) = std::mem::transmute(proc);
-            send_sas(windows::core::BOOL(0));
+        type SendSasFn = extern "system" fn(windows::core::BOOL);
+        static SEND_SAS: OnceLock<Option<SendSasFn>> = OnceLock::new();
+        let func = *SEND_SAS.get_or_init(|| unsafe {
+            let hmod = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let proc = GetProcAddress(hmod, windows::core::s!("SendSAS"))?;
+            Some(std::mem::transmute::<_, SendSasFn>(proc))
+        });
+        if let Some(f) = func {
+            f(windows::core::BOOL(0));
             true
+        } else {
+            false
         }
     }
 
-    fn apply_system_admin_only_dacl(path: &Path) -> Result<(), String> {
-        unsafe {
-            let mut sd = PSECURITY_DESCRIPTOR::default();
-            // Protected DACL: SYSTEM Full Control + Builtin Administrators Full Control, inherited.
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
-                SDDL_REVISION_1,
-                &mut sd,
-                None,
-            )
-            .map_err(|e| format!("ConvertStringSecurityDescriptor: {e}"))?;
-
-            let mut dacl_present = windows::core::BOOL(0);
-            let mut dacl: *mut ACL = std::ptr::null_mut();
-            let mut dacl_defaulted = windows::core::BOOL(0);
-            let res = GetSecurityDescriptorDacl(
-                sd,
-                &mut dacl_present,
-                &mut dacl,
-                &mut dacl_defaulted,
-            )
-            .map_err(|e| format!("GetSecurityDescriptorDacl: {e}"))
-            .and_then(|()| {
-                let mut wpath = to_wide(&path.to_string_lossy());
-                let err = SetNamedSecurityInfoW(
-                    PCWSTR(wpath.as_mut_ptr()),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None,
-                    None,
-                    Some(dacl),
-                    None,
-                );
-                if err.is_err() {
-                    Err(format!("SetNamedSecurityInfoW({}): {:?}", path.display(), err))
-                } else {
-                    Ok(())
-                }
-            });
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
-            res
-        }
-    }
-
-    fn shutdown_existing_host_via_ctl(dir: &Path) {
-        let ctl_path = dir.join("host-ctl.json");
-        let Ok(bytes) = fs::read(&ctl_path) else {
+    fn post_loopback_shutdown_from_json(json_path: &Path, endpoint: &str) {
+        let Ok(bytes) = read_regular_file_no_reparse(json_path, 64 * 1024) else {
             return;
         };
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -660,20 +1310,33 @@ mod win_impl {
         ) else {
             return;
         };
+        if !crate::control::is_safe_bearer_token(tok) {
+            return;
+        }
         let Some(host_port) = crate::control::parse_loopback_host_port(ctl) else {
             return;
         };
         if let Ok(mut s) = std::net::TcpStream::connect(&host_port) {
-            use std::io::Write;
             let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
             let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
             let req = format!(
-                "POST /ctl/shutdown HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "POST {endpoint} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             );
             let _ = s.write_all(req.as_bytes());
             let _ = s.flush();
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(400));
         }
+    }
+
+    fn shutdown_existing_host_via_ctl(dir: &Path) {
+        post_loopback_shutdown_from_json(&dir.join("host-ctl.json"), "/ctl/shutdown");
+    }
+
+    fn shutdown_sidecar_via_runtime(dir: &Path) {
+        post_loopback_shutdown_from_json(
+            &dir.join("tailnet").join("runtime.json"),
+            "/shutdown",
+        );
     }
 
     fn wait_service_stopped(svc: SC_HANDLE, timeout: Duration) {
@@ -743,15 +1406,15 @@ mod win_impl {
         }
     }
 
-    pub fn request_elevated_service_install(migrate_from: &Path) -> Result<(), String> {
+    fn shell_execute_runas(params: &str) -> Result<(), String> {
+        if is_running_as_system() {
+            return Err("ShellExecuteW must not be called as LocalSystem".into());
+        }
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let w_exe = to_wide(&exe.to_string_lossy());
-        let params = format!(
-            "--install-service --migrate-from \"{}\"",
-            migrate_from.to_string_lossy().replace('"', "")
-        );
-        let w_params = to_wide(&params);
+        let w_params = to_wide(params);
         unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             let h = ShellExecuteW(
                 None,
                 w!("runas"),
@@ -760,31 +1423,44 @@ mod win_impl {
                 PCWSTR::null(),
                 SW_HIDE,
             );
+            if com.is_ok() {
+                CoUninitialize();
+            }
             if (h.0 as isize) <= 32 {
-                return Err(format!("UAC elevation cancelled or failed (code {})", h.0 as isize));
+                return Err(format!(
+                    "UAC elevation cancelled or failed (code {})",
+                    h.0 as isize
+                ));
             }
         }
         Ok(())
     }
 
+    pub fn request_elevated_service_install(migrate_from: &Path) -> Result<(), String> {
+        let clean = migrate_from
+            .to_string_lossy()
+            .replace('"', "")
+            .trim_end_matches('\\')
+            .to_string();
+        let params = format!("--install-service --migrate-from \"{clean}\"");
+        shell_execute_runas(&params)
+    }
+
     pub fn request_elevated_service_uninstall() -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let w_exe = to_wide(&exe.to_string_lossy());
-        let w_params = to_wide("--uninstall-service");
-        unsafe {
-            let h = ShellExecuteW(
-                None,
-                w!("runas"),
-                PCWSTR(w_exe.as_ptr()),
-                PCWSTR(w_params.as_ptr()),
-                PCWSTR::null(),
-                SW_HIDE,
-            );
-            if (h.0 as isize) <= 32 {
-                return Err(format!("UAC elevation cancelled or failed (code {})", h.0 as isize));
+        shell_execute_runas("--uninstall-service")
+    }
+
+    fn remove_file_or_schedule_reboot(path: &Path) {
+        if fs::remove_file(path).is_err() && path.exists() {
+            let w_path = to_wide(&path.to_string_lossy());
+            unsafe {
+                let _ = MoveFileExW(
+                    PCWSTR(w_path.as_ptr()),
+                    PCWSTR::null(),
+                    MOVEFILE_DELAY_UNTIL_REBOOT,
+                );
             }
         }
-        Ok(())
     }
 
     pub fn install_service(migrate_from: Option<&Path>) -> Result<(), String> {
@@ -799,40 +1475,63 @@ mod win_impl {
         }
         shutdown_existing_host_via_ctl(&crate::data_dir());
 
-        // 2) Copy binaries into protected %ProgramFiles%\Darpan\service\ (never run SYSTEM from LOCALAPPDATA).
+        // 2) Validate & atomically install binaries into ACL-locked %ProgramFiles%\Darpan\service\.
         let current_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let src_dir = current_exe
             .parent()
             .ok_or("cannot determine darpan-host.exe directory")?;
+        let full_app_present = src_dir.join("Darpan.exe").is_file();
+
+        let pf_darpan = known_program_files_dir().join("Darpan");
+        ensure_secure_dir(&pf_darpan, SDDL_BIN_DIR)?;
         let dst_dir = service_install_dir();
-        fs::create_dir_all(&dst_dir)
-            .map_err(|e| format!("create {}: {e}", dst_dir.display()))?;
+        ensure_secure_dir(&dst_dir, SDDL_BIN_DIR)?;
+
+        const MAX_BIN_BYTES: u64 = 96 * 1024 * 1024;
         let dst_host = dst_dir.join("darpan-host.exe");
         if current_exe != dst_host {
-            fs::copy(&current_exe, &dst_host)
-                .map_err(|e| format!("copy darpan-host.exe to {}: {e}", dst_host.display()))?;
+            let host_bytes = read_regular_file_no_reparse(&current_exe, MAX_BIN_BYTES)?;
+            if host_bytes.len() < 64 || &host_bytes[..2] != b"MZ" {
+                return Err("darpan-host.exe is not a valid Windows PE binary".into());
+            }
+            write_binary_atomic(&dst_dir, "darpan-host.exe", &host_bytes)?;
         }
+
         let src_net = src_dir.join("darpan-net.exe");
         let dst_net = dst_dir.join("darpan-net.exe");
-        if src_net.is_file() && src_net != dst_net {
-            fs::copy(&src_net, &dst_net)
-                .map_err(|e| format!("copy darpan-net.exe to {}: {e}", dst_net.display()))?;
+        if src_net != dst_net && src_net.exists() {
+            let net_bytes = read_regular_file_no_reparse(&src_net, MAX_BIN_BYTES)?;
+            verify_net_binary_bytes(&net_bytes, EXPECTED_NET_SHA256)?;
+            write_binary_atomic(&dst_dir, "darpan-net.exe", &net_bytes)?;
         }
 
-        // 3) Create protected %ProgramData%\Darpan and migrate existing password + tailnet state once.
+        // 3) Create/lock %ProgramData%\Darpan (owner=SYSTEM, protected DACL SYSTEM+Administrators)
+        //    and migrate host-auth.json (+ tailnet state ONLY on Host-Only installs).
         let svc_data = service_data_dir();
-        fs::create_dir_all(&svc_data)
-            .map_err(|e| format!("create {}: {e}", svc_data.display()))?;
-        apply_system_admin_only_dacl(&svc_data)?;
+        ensure_secure_dir(&svc_data, SDDL_DATA_DIR)?;
+        for child in ["host-auth.json", "host.log", "host-ctl.json", "tailnet"] {
+            reject_if_reparse_point(&svc_data.join(child))?;
+        }
         if let Some(src) = migrate_from {
-            let _ = migrate_user_state_if_needed(src, &svc_data)?;
-            let _ = apply_system_admin_only_dacl(&svc_data);
+            let migrate_tailnet = !full_app_present;
+            if migrate_tailnet {
+                shutdown_sidecar_via_runtime(src);
+            }
+            let _ = migrate_user_state_if_needed(src, &svc_data, migrate_tailnet)?;
+            ensure_secure_dir(&svc_data, SDDL_DATA_DIR)?;
+            let dst_tn = svc_data.join("tailnet");
+            if dst_tn.exists() {
+                ensure_secure_dir(&dst_tn, SDDL_DATA_DIR)?;
+            }
         }
 
-        // 4) Remove per-user HKCU autostart so user-mode doesn't collide with the boot service.
+        // 4) Enable SoftwareSASGeneration policy bit 1 so SendSAS(FALSE) works for remote Ctrl+Alt+Del.
+        enable_software_sas_policy();
+
+        // 5) Remove per-user HKCU autostart so user-mode doesn't collide with the boot service.
         let _ = crate::control::set_autostart(false);
 
-        // 5) Register or update DarpanHost SCM service as LocalSystem + auto-restart recovery.
+        // 6) Register or update DarpanHost SCM service as LocalSystem + auto-restart recovery.
         let bin_path = build_service_bin_path(&dst_host);
         let w_name = to_wide(SERVICE_NAME);
         let w_disp = to_wide(SERVICE_DISPLAY_NAME);
@@ -854,7 +1553,7 @@ mod win_impl {
                 PCWSTR::null(),
                 None,
                 PCWSTR::null(),
-                PCWSTR::null(), // LocalSystem
+                w!("LocalSystem"),
                 PCWSTR::null(),
             ) {
                 Ok(h) => h,
@@ -864,7 +1563,7 @@ mod win_impl {
                             let _ = CloseServiceHandle(scm);
                             format!("OpenServiceW existing: {e2}")
                         })?;
-                    let _ = ChangeServiceConfigW(
+                    if let Err(e2) = ChangeServiceConfigW(
                         h,
                         SERVICE_WIN32_OWN_PROCESS,
                         SERVICE_AUTO_START,
@@ -873,10 +1572,14 @@ mod win_impl {
                         PCWSTR::null(),
                         None,
                         PCWSTR::null(),
-                        PCWSTR::null(),
+                        w!("LocalSystem"),
                         PCWSTR::null(),
                         PCWSTR(w_disp.as_ptr()),
-                    );
+                    ) {
+                        let _ = CloseServiceHandle(h);
+                        let _ = CloseServiceHandle(scm);
+                        return Err(format!("ChangeServiceConfigW: {e2}"));
+                    }
                     h
                 }
                 Err(e) => {
@@ -936,18 +1639,32 @@ mod win_impl {
         if !is_running_as_admin() {
             return Err("--uninstall-service requires Administrator privileges".into());
         }
+        let self_is_service = is_running_as_system();
+        let dir = service_install_dir();
         unsafe {
             let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
                 .map_err(|e| format!("OpenSCManagerW: {e}"))?;
             let w_name = to_wide(SERVICE_NAME);
             let res = match OpenServiceW(scm, PCWSTR(w_name.as_ptr()), SERVICE_ALL_ACCESS) {
                 Ok(svc) => {
-                    let mut st = SERVICE_STATUS::default();
-                    let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
-                    wait_service_stopped(svc, Duration::from_secs(10));
-                    let del = DeleteService(svc).map_err(|e| format!("DeleteService: {e}"));
-                    let _ = CloseServiceHandle(svc);
-                    del
+                    // Mark service deleted FIRST when invoked from inside the running service
+                    // worker so SCM removes it even if stopping terminates this process.
+                    if self_is_service {
+                        let del = DeleteService(svc).map_err(|e| format!("DeleteService: {e}"));
+                        remove_file_or_schedule_reboot(&dir.join("darpan-host.exe"));
+                        remove_file_or_schedule_reboot(&dir.join("darpan-net.exe"));
+                        let mut st = SERVICE_STATUS::default();
+                        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+                        let _ = CloseServiceHandle(svc);
+                        del
+                    } else {
+                        let mut st = SERVICE_STATUS::default();
+                        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+                        wait_service_stopped(svc, Duration::from_secs(10));
+                        let del = DeleteService(svc).map_err(|e| format!("DeleteService: {e}"));
+                        let _ = CloseServiceHandle(svc);
+                        del
+                    }
                 }
                 Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => Ok(()),
                 Err(e) => Err(format!("OpenServiceW: {e}")),
@@ -955,9 +1672,10 @@ mod win_impl {
             let _ = CloseServiceHandle(scm);
             res?;
         }
-        let dir = service_install_dir();
-        let _ = fs::remove_file(dir.join("darpan-host.exe"));
-        let _ = fs::remove_file(dir.join("darpan-net.exe"));
+        if !self_is_service {
+            remove_file_or_schedule_reboot(&dir.join("darpan-host.exe"));
+            remove_file_or_schedule_reboot(&dir.join("darpan-net.exe"));
+        }
         Ok(())
     }
 
@@ -975,18 +1693,17 @@ mod win_impl {
 
     static SVC_RT: Mutex<Option<SvcRuntime>> = Mutex::new(None);
 
-    fn report_status(state: u32, exit_code: u32, wait_hint_ms: u32) {
-        let guard = SVC_RT.lock().unwrap();
-        let Some(rt) = guard.as_ref() else { return };
+    fn report_status_direct(
+        status_handle: SERVICE_STATUS_HANDLE,
+        state: u32,
+        exit_code: u32,
+        wait_hint_ms: u32,
+        checkpoint: u32,
+    ) {
         let controls = if state == SERVICE_RUNNING.0 {
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
         } else {
             0
-        };
-        let cp = if state == SERVICE_RUNNING.0 || state == SERVICE_STOPPED.0 {
-            0
-        } else {
-            rt.checkpoint.fetch_add(1, Ordering::AcqRel) + 1
         };
         let st = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
@@ -994,12 +1711,23 @@ mod win_impl {
             dwControlsAccepted: controls,
             dwWin32ExitCode: exit_code,
             dwServiceSpecificExitCode: 0,
-            dwCheckPoint: cp,
+            dwCheckPoint: checkpoint,
             dwWaitHint: wait_hint_ms,
         };
         unsafe {
-            let _ = SetServiceStatus(rt.status_handle, &st);
+            let _ = SetServiceStatus(status_handle, &st);
         }
+    }
+
+    fn report_status(state: u32, exit_code: u32, wait_hint_ms: u32) {
+        let guard = SVC_RT.lock().unwrap();
+        let Some(rt) = guard.as_ref() else { return };
+        let cp = if state == SERVICE_RUNNING.0 || state == SERVICE_STOPPED.0 {
+            0
+        } else {
+            rt.checkpoint.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        report_status_direct(rt.status_handle, state, exit_code, wait_hint_ms, cp);
     }
 
     unsafe extern "system" fn service_ctrl_handler(
@@ -1010,11 +1738,13 @@ mod win_impl {
     ) -> u32 {
         match ctrl {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                // Report SERVICE_STOP_PENDING BEFORE signaling stop_event so service_main cannot
+                // race ahead and report SERVICE_STOPPED before SERVICE_STOP_PENDING.
+                report_status(SERVICE_STOP_PENDING.0, 0, 8_000);
                 if let Some(rt) = SVC_RT.lock().unwrap().as_ref() {
                     rt.stopping.store(true, Ordering::Release);
                     let _ = SetEvent(rt.stop_event);
                 }
-                report_status(SERVICE_STOP_PENDING.0, 0, 5_000);
                 0
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
@@ -1028,15 +1758,45 @@ mod win_impl {
         }
     }
 
+    fn create_kill_on_close_job() -> Option<HANDLE> {
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION) as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(job)
+        }
+    }
+
     /// Spawns `--service-worker` in the target active console session with a duplicated
-    /// `LocalSystem` token + `TokenUIAccess = 1` so it can capture and inject into normal apps,
-    /// Administrator windows, UAC prompts, and the Windows lock/sign-in screen.
-    fn spawn_console_worker(session_id: u32, data_dir: &Path) -> Result<HANDLE, String> {
+    /// `LocalSystem` token + `TokenUIAccess = 1` inside the supervisor's kill-on-close Job Object.
+    fn spawn_console_worker(
+        session_id: u32,
+        data_dir: &Path,
+        job: Option<HANDLE>,
+    ) -> Result<HANDLE, String> {
+        let _ = enable_current_token_privilege(w!("SeAssignPrimaryTokenPrivilege"));
+        let _ = enable_current_token_privilege(w!("SeIncreaseQuotaPrivilege"));
+
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         unsafe {
             let mut self_tok = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut self_tok)
-                .map_err(|e| format!("OpenProcessToken: {e}"))?;
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ALL_ACCESS,
+                &mut self_tok,
+            )
+            .map_err(|e| format!("OpenProcessToken: {e}"))?;
             let mut worker_tok = HANDLE::default();
             let dup = DuplicateTokenEx(
                 self_tok,
@@ -1094,6 +1854,9 @@ mod win_impl {
             );
             let _ = CloseHandle(worker_tok);
             res.map_err(|e| format!("CreateProcessAsUserW(session={session_id}): {e}"))?;
+            if let Some(j) = job {
+                let _ = AssignProcessToJobObject(j, pi.hProcess);
+            }
             let _ = CloseHandle(pi.hThread);
             Ok(pi.hProcess)
         }
@@ -1118,10 +1881,12 @@ mod win_impl {
             return;
         };
         let Ok(stop_ev) = CreateEventW(None, true, false, PCWSTR::null()) else {
+            report_status_direct(sh, SERVICE_STOPPED.0, 1, 0, 0);
             return;
         };
         let Ok(sess_ev) = CreateEventW(None, true, false, PCWSTR::null()) else {
             let _ = CloseHandle(stop_ev);
+            report_status_direct(sh, SERVICE_STOPPED.0, 1, 0, 0);
             return;
         };
 
@@ -1135,12 +1900,26 @@ mod win_impl {
 
         report_status(SERVICE_START_PENDING.0, 0, 5_000);
         let data_dir = service_data_dir();
-        let _ = fs::create_dir_all(&data_dir);
-        let _ = apply_system_admin_only_dacl(&data_dir);
-        crate::control::append_host_log(&data_dir, "Windows Service supervisor started (LocalSystem)");
+        // Security: fail closed if %ProgramData%\Darpan cannot be locked to SYSTEM + Administrators.
+        if ensure_secure_dir(&data_dir, SDDL_DATA_DIR).is_err()
+            || ["host-auth.json", "host.log", "host-ctl.json", "tailnet"]
+                .iter()
+                .any(|c| reject_if_reparse_point(&data_dir.join(c)).is_err())
+        {
+            report_status(SERVICE_STOPPED.0, ERROR_ACCESS_DENIED.0, 0);
+            let _ = SVC_RT.lock().unwrap().take();
+            let _ = CloseHandle(sess_ev);
+            let _ = CloseHandle(stop_ev);
+            return;
+        }
+        let job = create_kill_on_close_job();
+        crate::control::append_host_log(
+            &data_dir,
+            "Windows Service supervisor started (LocalSystem)",
+        );
         report_status(SERVICE_RUNNING.0, 0, 0);
 
-        let mut active_child: Option<(u32, HANDLE)> = None;
+        let mut active_child: Option<(u32, HANDLE, Instant)> = None;
         let mut backoff_ms: u32 = 1_500;
 
         loop {
@@ -1158,7 +1937,7 @@ mod win_impl {
             let console_sid = WTSGetActiveConsoleSessionId();
 
             // If console session changed, tear down worker in stale session first.
-            if let Some((child_sid, h_child)) = active_child {
+            if let Some((child_sid, h_child, _)) = active_child {
                 if console_sid != child_sid {
                     crate::control::append_host_log(
                         &data_dir,
@@ -1172,13 +1951,13 @@ mod win_impl {
 
             // Spawn worker in active console session if none running.
             if active_child.is_none() && console_sid != NO_CONSOLE_SESSION {
-                match spawn_console_worker(console_sid, &data_dir) {
+                match spawn_console_worker(console_sid, &data_dir, job) {
                     Ok(h_child) => {
                         crate::control::append_host_log(
                             &data_dir,
                             &format!("service supervisor: spawned elevated worker in session {console_sid}"),
                         );
-                        active_child = Some((console_sid, h_child));
+                        active_child = Some((console_sid, h_child, Instant::now()));
                     }
                     Err(e) => {
                         crate::control::append_host_log(
@@ -1191,15 +1970,16 @@ mod win_impl {
                         if wr == WAIT_OBJECT_0 {
                             break;
                         }
-                        let _ = ResetEvent(sess_ev);
+                        if wr == WAIT_FAILED {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
                         continue;
                     }
                 }
             }
 
             // Zero-idle wait until STOP, SESSIONCHANGE, or worker exit.
-            if let Some((_, h_child)) = active_child {
-                let started = Instant::now();
+            if let Some((_, h_child, started)) = active_child {
                 let handles = [stop_ev, sess_ev, h_child];
                 let wr = WaitForMultipleObjects(&handles, false, 0xFFFF_FFFF);
                 if wr == WAIT_OBJECT_0 {
@@ -1222,19 +2002,30 @@ mod win_impl {
                     if w2 == WAIT_OBJECT_0 {
                         break;
                     }
+                    if w2 == WAIT_FAILED {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                } else if wr == WAIT_FAILED {
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             } else {
-                // No active console session yet; block at 0% CPU until session connects or STOP.
+                // No active console session yet; block at 0% CPU until SESSIONCHANGE or STOP.
                 let handles = [stop_ev, sess_ev];
-                let wr = WaitForMultipleObjects(&handles, false, 3_000);
+                let wr = WaitForMultipleObjects(&handles, false, 0xFFFF_FFFF);
                 if wr == WAIT_OBJECT_0 {
                     break;
+                }
+                if wr == WAIT_FAILED {
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             }
         }
 
-        if let Some((_, h_child)) = active_child.take() {
+        if let Some((_, h_child, _)) = active_child.take() {
             stop_worker_gracefully(h_child, &data_dir);
+        }
+        if let Some(j) = job {
+            let _ = CloseHandle(j);
         }
         crate::control::append_host_log(&data_dir, "Windows Service supervisor stopped");
         report_status(SERVICE_STOPPED.0, 0, 0);
@@ -1261,8 +2052,9 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    active_console_user_home, install_service, is_foreground_window_elevated, is_running_as_system,
-    is_service_installed, is_service_running, open_url_as_console_user,
+    active_console_user_desktop, active_console_user_home, install_service,
+    is_console_user_admin, is_foreground_window_elevated, is_running_as_admin,
+    is_running_as_system, is_service_installed, is_service_running, open_url_as_console_user,
     request_elevated_service_install, request_elevated_service_uninstall, run_service_dispatcher,
     send_sas_if_system, signal_service_stop, stop_service_if_running,
     sync_thread_to_input_desktop, uninstall_service,
@@ -1287,52 +2079,83 @@ mod tests {
     }
 
     #[test]
-    fn migration_allowlist_filters_ephemeral_and_traversal_names() {
+    fn migration_allowlist_only_permits_known_persistent_files() {
         assert!(is_safe_migration_tailnet_file("tailscaled.state"));
         assert!(is_safe_migration_tailnet_file("prefs.json"));
+        assert!(is_safe_migration_tailnet_file("serve.json"));
         assert!(!is_safe_migration_tailnet_file("runtime.json"));
         assert!(!is_safe_migration_tailnet_file("tailnet.lock"));
         assert!(!is_safe_migration_tailnet_file("state.tmp"));
+        assert!(!is_safe_migration_tailnet_file("unknown.bin"));
         assert!(!is_safe_migration_tailnet_file(".."));
         assert!(!is_safe_migration_tailnet_file("a/b"));
         assert!(!is_safe_migration_tailnet_file("a\\b"));
     }
 
     #[test]
-    fn migrate_user_state_copies_auth_and_tailnet_once_without_clobbering() {
+    fn verify_net_binary_rejects_non_pe_and_hash_mismatch() {
+        assert!(verify_net_binary_bytes(b"not-a-pe", None).is_err());
+        let mut fake_pe = vec![0u8; 128];
+        fake_pe[0] = b'M';
+        fake_pe[1] = b'Z';
+        assert!(verify_net_binary_bytes(&fake_pe, None).is_ok());
+        let good_hash = crate::hex_encode(&Sha256::digest(&fake_pe));
+        assert!(verify_net_binary_bytes(&fake_pe, Some(&good_hash)).is_ok());
+        assert!(verify_net_binary_bytes(&fake_pe, Some(&"0".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn console_https_url_validation() {
+        assert!(is_safe_console_https_url("https://login.tailscale.com/a/1234"));
+        assert!(!is_safe_console_https_url("http://login.tailscale.com/a/1234"));
+        assert!(!is_safe_console_https_url("file:///C:/Windows/cmd.exe"));
+        assert!(!is_safe_console_https_url("https://example.com/?a=1&b=2"));
+        assert!(!is_safe_console_https_url("https://example.com/a b"));
+    }
+
+    #[test]
+    fn migrate_user_state_moves_tailnet_for_host_only_and_skips_for_full_app() {
         let base = std::env::temp_dir().join(format!(
             "darpan-svc-migrate-test-{}",
             crate::hex_encode(&crate::random_bytes::<6>())
         ));
-        let src = base.join("user");
-        let dst = base.join("programdata");
+        // 1) Host-only install migrates auth + moves tailscaled.state so node key isn't duplicated.
+        let src = base.join("user-hostonly");
+        let dst = base.join("programdata-hostonly");
         fs::create_dir_all(src.join("tailnet")).unwrap();
-        fs::write(src.join("host-auth.json"), b"{\"pw\":\"hash\"}").unwrap();
+        let auth_json = r#"{"salt":"AAAA","iter":200000,"key":"BBBB","set":1}"#;
+        fs::write(src.join("host-auth.json"), auth_json).unwrap();
         fs::write(src.join("tailnet").join("tailscaled.state"), b"state1").unwrap();
         fs::write(src.join("tailnet").join("runtime.json"), b"ephemeral").unwrap();
-        fs::write(src.join("tailnet").join("darpan.lock"), b"lock").unwrap();
+        fs::write(src.join("tailnet").join("random.dat"), b"ignored").unwrap();
 
-        let copied = migrate_user_state_if_needed(&src, &dst).unwrap();
+        let copied = migrate_user_state_if_needed(&src, &dst, true).unwrap();
         assert!(copied);
-        assert_eq!(
-            fs::read_to_string(dst.join("host-auth.json")).unwrap(),
-            "{\"pw\":\"hash\"}"
-        );
+        assert!(dst.join("host-auth.json").is_file());
         assert_eq!(
             fs::read_to_string(dst.join("tailnet").join("tailscaled.state")).unwrap(),
             "state1"
         );
+        // Source tailscaled.state removed after moving ownership; ephemeral/unknown files skipped.
+        assert!(!src.join("tailnet").join("tailscaled.state").exists());
         assert!(!dst.join("tailnet").join("runtime.json").exists());
-        assert!(!dst.join("tailnet").join("darpan.lock").exists());
+        assert!(!dst.join("tailnet").join("random.dat").exists());
 
-        // Second run must never overwrite existing ProgramData auth/state.
-        fs::write(src.join("host-auth.json"), b"{\"pw\":\"changed\"}").unwrap();
-        let copied_again = migrate_user_state_if_needed(&src, &dst).unwrap();
-        assert!(!copied_again);
-        assert_eq!(
-            fs::read_to_string(dst.join("host-auth.json")).unwrap(),
-            "{\"pw\":\"hash\"}"
-        );
+        // Second run must not clobber existing migrated files.
+        fs::write(src.join("host-auth.json"), b"{\"salt\":\"CCCC\",\"iter\":1,\"key\":\"DDDD\",\"set\":2}").unwrap();
+        assert!(!migrate_user_state_if_needed(&src, &dst, true).unwrap());
+
+        // 2) Full-App install migrates ONLY host-auth.json so Darpan.exe keeps its own tailnet node.
+        let src2 = base.join("user-full");
+        let dst2 = base.join("programdata-full");
+        fs::create_dir_all(src2.join("tailnet")).unwrap();
+        fs::write(src2.join("host-auth.json"), auth_json).unwrap();
+        fs::write(src2.join("tailnet").join("tailscaled.state"), b"shared-node").unwrap();
+
+        assert!(migrate_user_state_if_needed(&src2, &dst2, false).unwrap());
+        assert!(dst2.join("host-auth.json").is_file());
+        assert!(!dst2.join("tailnet").join("tailscaled.state").exists());
+        assert!(src2.join("tailnet").join("tailscaled.state").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

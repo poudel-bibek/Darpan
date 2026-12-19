@@ -275,6 +275,7 @@ pub struct SessionInputState {
     held_buttons: HashSet<u8>,
     uipi_warning_pending: bool,
     last_uipi_warning: Option<std::time::Instant>,
+    last_uipi_probe: Option<std::time::Instant>,
 }
 
 impl SessionInputState {
@@ -282,18 +283,40 @@ impl SessionInputState {
         Self::default()
     }
 
-    fn note_inject_result(&mut self, ok: bool) {
-        if !ok && !crate::service::is_running_as_system() {
-            let can_check = self
-                .last_uipi_warning
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15));
-            if can_check && !self.uipi_warning_pending && crate::service::is_foreground_window_elevated() {
-                self.uipi_warning_pending = true;
-            }
+    fn note_inject_result(&mut self, ok: bool, discrete: bool) {
+        // When running as Administrator or LocalSystem Service, UIPI does not block elevated windows.
+        if crate::service::is_running_as_admin() {
+            return;
+        }
+        // Win32 SendInput often still returns the full event count even when UIPI silently drops
+        // input destined for an elevated foreground window; therefore probe the foreground window
+        // on discrete user actions (throttled to every 2 s) as well as on explicit failures.
+        if ok && !discrete {
+            return;
+        }
+        if self.uipi_warning_pending {
+            return;
+        }
+        if self
+            .last_uipi_warning
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15))
+        {
+            return;
+        }
+        if ok
+            && self
+                .last_uipi_probe
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+        {
+            return;
+        }
+        self.last_uipi_probe = Some(std::time::Instant::now());
+        if crate::service::is_foreground_window_elevated() {
+            self.uipi_warning_pending = true;
         }
     }
 
-    /// Returns `true` (rate-limited to once every 15 s) when Win32 `SendInput` was blocked by UIPI
+    /// Returns `true` (rate-limited to once every 15 s) when Win32 `SendInput` is blocked by UIPI
     /// because an Administrator window has foreground focus while running in per-user mode.
     pub fn take_uipi_warning(&mut self) -> bool {
         if self.uipi_warning_pending {
@@ -315,15 +338,20 @@ impl SessionInputState {
             return;
         };
         if down {
-            self.held_keys.insert(code.to_string());
-            if code == "Delete" && self.is_ctrl_alt_held() && crate::service::send_sas_if_system() {
-                return;
+            if code == "Delete" && self.is_ctrl_alt_held() && crate::service::is_running_as_system()
+            {
+                // Release held Ctrl/Alt before switching to Winlogon so modifiers don't stick.
+                self.release_all();
+                if crate::service::send_sas_if_system() {
+                    return;
+                }
             }
+            self.held_keys.insert(code.to_string());
         } else {
             self.held_keys.remove(code);
         }
         let ok = inject_key(action, down);
-        self.note_inject_result(ok);
+        self.note_inject_result(ok, down);
     }
 
     pub fn text(&mut self, s: &str) {
@@ -332,7 +360,7 @@ impl SessionInputState {
         }
         for batch in encode_unicode_batches(s) {
             let ok = inject_unicode_batch(&batch);
-            self.note_inject_result(ok);
+            self.note_inject_result(ok, true);
         }
     }
 
@@ -340,7 +368,7 @@ impl SessionInputState {
         let vdesk = virtual_desktop_rect();
         let (nx, ny) = normalize_virtual_desktop(stream_x, stream_y, stream_w, stream_h, mon, vdesk);
         let ok = inject_mouse_move(nx, ny);
-        self.note_inject_result(ok);
+        self.note_inject_result(ok, false);
     }
 
     pub fn mouse_button(
@@ -364,18 +392,18 @@ impl SessionInputState {
             self.held_buttons.remove(&button);
         }
         let ok = inject_mouse_button(button, down);
-        self.note_inject_result(ok);
+        self.note_inject_result(ok, down);
     }
 
     pub fn wheel(&mut self, dx: i32, dy: i32) {
         let (hx, vy) = win32_wheel_deltas(dx, dy);
         if vy != 0 {
             let ok = inject_wheel(false, vy);
-            self.note_inject_result(ok);
+            self.note_inject_result(ok, true);
         }
         if hx != 0 {
             let ok = inject_wheel(true, hx);
-            self.note_inject_result(ok);
+            self.note_inject_result(ok, true);
         }
     }
 
@@ -438,32 +466,28 @@ fn send_inputs_checked(inputs: Vec<windows::Win32::UI::Input::KeyboardAndMouse::
         };
     }
 
-    // In LocalSystem Windows Service mode, run SendInput on a dedicated windowless thread so
-    // `SetThreadDesktop(OpenInputDesktop(...))` always succeeds and follows Default <-> Winlogon
-    // (UAC prompts and Lock/Sign-in screens). Blocks at 0% idle CPU when no input arrives.
-    type Job = (Vec<INPUT>, mpsc::SyncSender<bool>);
-    static INPUT_TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    // In LocalSystem Windows Service mode, enqueue SendInput onto a dedicated windowless thread so
+    // `SetThreadDesktop(OpenInputDesktop(...))` follows Default <-> Winlogon (UAC / Lock Screen)
+    // without blocking Tokio async workers and with 0% idle CPU when no input arrives.
+    static INPUT_TX: OnceLock<Mutex<mpsc::SyncSender<Vec<INPUT>>>> = OnceLock::new();
     let tx_mutex = INPUT_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<INPUT>>(64);
         let _ = std::thread::Builder::new()
             .name("darpan-sys-input".into())
             .spawn(move || {
-                while let Ok((batch, reply)) = rx.recv() {
-                    let _ = crate::service::sync_thread_to_input_desktop();
-                    let ok = unsafe {
-                        SendInput(&batch, core::mem::size_of::<INPUT>() as i32)
-                            == batch.len() as u32
-                    };
-                    let _ = reply.send(ok);
+                while let Ok(batch) = rx.recv() {
+                    if crate::service::sync_thread_to_input_desktop()
+                        != crate::service::InputDesktop::Unavailable
+                    {
+                        unsafe {
+                            let _ = SendInput(&batch, core::mem::size_of::<INPUT>() as i32);
+                        }
+                    }
                 }
             });
         Mutex::new(tx)
     });
-    let (rtx, rrx) = mpsc::sync_channel(1);
-    if tx_mutex.lock().unwrap().send((inputs, rtx)).is_err() {
-        return false;
-    }
-    rrx.recv().unwrap_or(false)
+    tx_mutex.lock().unwrap().try_send(inputs).is_ok()
 }
 
 #[cfg(windows)]
