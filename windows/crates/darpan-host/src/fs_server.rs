@@ -287,6 +287,14 @@ fn windows_known_folder(folder_id: &windows_core::GUID) -> Option<String> {
 #[cfg(windows)]
 fn windows_known_home() -> String {
     use windows::Win32::UI::Shell::FOLDERID_Profile;
+    if crate::service::is_running_as_system() {
+        if let Some(p) = crate::service::active_console_user_home() {
+            let s = p.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
     if let Some(p) = windows_known_folder(&FOLDERID_Profile) {
         if !p.is_empty() {
             return p;
@@ -298,6 +306,14 @@ fn windows_known_home() -> String {
 #[cfg(windows)]
 fn windows_known_desktop() -> Option<String> {
     use windows::Win32::UI::Shell::FOLDERID_Desktop;
+    if crate::service::is_running_as_system() {
+        if let Some(home) = crate::service::active_console_user_home() {
+            let desktop = home.join("Desktop");
+            if desktop.is_dir() {
+                return Some(desktop.to_string_lossy().into_owned());
+            }
+        }
+    }
     windows_known_folder(&FOLDERID_Desktop)
 }
 

@@ -453,8 +453,10 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
             let conn = tokio::select! {
                 _ = shutdown_rx.recv() => return,
                 res = async {
-                    if let Some((ctl, tok)) = try_attach_runtime(&runtime_path, &upstream).await {
-                        return Ok((ctl, tok, None, true));
+                    if !crate::service::is_running_as_system() {
+                        if let Some((ctl, tok)) = try_attach_runtime(&runtime_path, &upstream).await {
+                            return Ok((ctl, tok, None, true));
+                        }
                     }
                     let Some(bin) = find_tailnet_binary() else {
                         return Err("darpan-net.exe not found next to darpan-host.exe".to_string());
@@ -462,14 +464,15 @@ pub fn spawn_tailnet_supervisor(hub: Arc<HostHub>, upstream_port: u16) -> JoinHa
                     match spawn_sidecar(&bin, &state_dir, &upstream).await {
                         Ok((ctl, tok, child, shared)) => Ok((ctl, tok, Some(child), shared)),
                         Err(e) => {
-                            // Retry attach once in case Full App raced us to spawn it.
-                            if let Some((ctl, tok)) =
-                                try_attach_runtime(&runtime_path, &upstream).await
-                            {
-                                Ok((ctl, tok, None, true))
-                            } else {
-                                Err(e)
+                            // Retry attach once in case Full App raced us to spawn it (never in SYSTEM mode).
+                            if !crate::service::is_running_as_system() {
+                                if let Some((ctl, tok)) =
+                                    try_attach_runtime(&runtime_path, &upstream).await
+                                {
+                                    return Ok((ctl, tok, None, true));
+                                }
                             }
+                            Err(e)
                         }
                     }
                 } => res,
@@ -617,9 +620,10 @@ async fn spawn_sidecar(
     // When installed alongside the Full App (`Darpan.exe`), launch `darpan-net.exe` in
     // `--shared` mode WITHOUT `--no-socks` or `kill_on_drop` so the desktop viewer can share
     // the same node and stay connected if `darpan-host.exe` exits first.
-    let full_app_present = bin
-        .parent()
-        .is_some_and(|dir| dir.join("Darpan.exe").is_file());
+    let full_app_present = !crate::service::is_running_as_system()
+        && bin
+            .parent()
+            .is_some_and(|dir| dir.join("Darpan.exe").is_file());
 
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args([

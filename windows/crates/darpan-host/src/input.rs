@@ -267,15 +267,47 @@ pub fn win32_wheel_deltas(dx: i32, dy: i32) -> (i32, i32) {
 }
 
 /// Per-session held key & button tracker so `rel` and disconnect never leave stuck modifiers.
+/// Also tracks UIPI input blocks (when an elevated window has focus in per-user mode) and
+/// routes `SendInput` through a windowless input-desktop worker thread when running as `SYSTEM`.
 #[derive(Debug, Default)]
 pub struct SessionInputState {
     held_keys: HashSet<String>,
     held_buttons: HashSet<u8>,
+    uipi_warning_pending: bool,
+    last_uipi_warning: Option<std::time::Instant>,
 }
 
 impl SessionInputState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn note_inject_result(&mut self, ok: bool) {
+        if !ok && !crate::service::is_running_as_system() {
+            let can_check = self
+                .last_uipi_warning
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15));
+            if can_check && !self.uipi_warning_pending && crate::service::is_foreground_window_elevated() {
+                self.uipi_warning_pending = true;
+            }
+        }
+    }
+
+    /// Returns `true` (rate-limited to once every 15 s) when Win32 `SendInput` was blocked by UIPI
+    /// because an Administrator window has foreground focus while running in per-user mode.
+    pub fn take_uipi_warning(&mut self) -> bool {
+        if self.uipi_warning_pending {
+            self.uipi_warning_pending = false;
+            self.last_uipi_warning = Some(std::time::Instant::now());
+            return true;
+        }
+        false
+    }
+
+    fn is_ctrl_alt_held(&self) -> bool {
+        let ctrl = self.held_keys.contains("ControlLeft") || self.held_keys.contains("ControlRight");
+        let alt = self.held_keys.contains("AltLeft") || self.held_keys.contains("AltRight");
+        ctrl && alt
     }
 
     pub fn key(&mut self, code: &str, down: bool) {
@@ -284,10 +316,14 @@ impl SessionInputState {
         };
         if down {
             self.held_keys.insert(code.to_string());
+            if code == "Delete" && self.is_ctrl_alt_held() && crate::service::send_sas_if_system() {
+                return;
+            }
         } else {
             self.held_keys.remove(code);
         }
-        inject_key(action, down);
+        let ok = inject_key(action, down);
+        self.note_inject_result(ok);
     }
 
     pub fn text(&mut self, s: &str) {
@@ -295,14 +331,16 @@ impl SessionInputState {
             return;
         }
         for batch in encode_unicode_batches(s) {
-            inject_unicode_batch(&batch);
+            let ok = inject_unicode_batch(&batch);
+            self.note_inject_result(ok);
         }
     }
 
     pub fn mouse_move(&mut self, stream_x: i32, stream_y: i32, stream_w: u32, stream_h: u32, mon: Rect) {
         let vdesk = virtual_desktop_rect();
         let (nx, ny) = normalize_virtual_desktop(stream_x, stream_y, stream_w, stream_h, mon, vdesk);
-        inject_mouse_move(nx, ny);
+        let ok = inject_mouse_move(nx, ny);
+        self.note_inject_result(ok);
     }
 
     pub fn mouse_button(
@@ -325,16 +363,19 @@ impl SessionInputState {
         } else {
             self.held_buttons.remove(&button);
         }
-        inject_mouse_button(button, down);
+        let ok = inject_mouse_button(button, down);
+        self.note_inject_result(ok);
     }
 
     pub fn wheel(&mut self, dx: i32, dy: i32) {
         let (hx, vy) = win32_wheel_deltas(dx, dy);
         if vy != 0 {
-            inject_wheel(false, vy);
+            let ok = inject_wheel(false, vy);
+            self.note_inject_result(ok);
         }
         if hx != 0 {
-            inject_wheel(true, hx);
+            let ok = inject_wheel(true, hx);
+            self.note_inject_result(ok);
         }
     }
 
@@ -384,10 +425,52 @@ pub fn virtual_desktop_rect() -> Rect {
 }
 
 #[cfg(windows)]
+fn send_inputs_checked(inputs: Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>) -> bool {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+
+    if inputs.is_empty() {
+        return true;
+    }
+    if !crate::service::is_running_as_system() {
+        return unsafe {
+            SendInput(&inputs, core::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
+        };
+    }
+
+    // In LocalSystem Windows Service mode, run SendInput on a dedicated windowless thread so
+    // `SetThreadDesktop(OpenInputDesktop(...))` always succeeds and follows Default <-> Winlogon
+    // (UAC prompts and Lock/Sign-in screens). Blocks at 0% idle CPU when no input arrives.
+    type Job = (Vec<INPUT>, mpsc::SyncSender<bool>);
+    static INPUT_TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    let tx_mutex = INPUT_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new()
+            .name("darpan-sys-input".into())
+            .spawn(move || {
+                while let Ok((batch, reply)) = rx.recv() {
+                    let _ = crate::service::sync_thread_to_input_desktop();
+                    let ok = unsafe {
+                        SendInput(&batch, core::mem::size_of::<INPUT>() as i32)
+                            == batch.len() as u32
+                    };
+                    let _ = reply.send(ok);
+                }
+            });
+        Mutex::new(tx)
+    });
+    let (rtx, rrx) = mpsc::sync_channel(1);
+    if tx_mutex.lock().unwrap().send((inputs, rtx)).is_err() {
+        return false;
+    }
+    rrx.recv().unwrap_or(false)
+}
+
+#[cfg(windows)]
 pub fn inject_key(action: KeyAction, down: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
     };
     let (vk, scan, mut flags) = match action {
         KeyAction::Scancode { scan, extended } => {
@@ -414,7 +497,7 @@ pub fn inject_key(action: KeyAction, down: bool) -> bool {
             },
         },
     };
-    unsafe { SendInput(&[input], core::mem::size_of::<INPUT>() as i32) == 1 }
+    send_inputs_checked(vec![input])
 }
 
 #[cfg(not(windows))]
@@ -425,7 +508,7 @@ pub fn inject_key(_action: KeyAction, _down: bool) -> bool {
 #[cfg(windows)]
 pub fn inject_unicode_batch(batch: &[UnicodeKeyUnit]) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         VIRTUAL_KEY,
     };
     if batch.is_empty() {
@@ -452,7 +535,7 @@ pub fn inject_unicode_batch(batch: &[UnicodeKeyUnit]) -> bool {
             }
         })
         .collect();
-    unsafe { SendInput(&inputs, core::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
+    send_inputs_checked(inputs)
 }
 
 #[cfg(not(windows))]
@@ -463,7 +546,7 @@ pub fn inject_unicode_batch(_batch: &[UnicodeKeyUnit]) -> bool {
 #[cfg(windows)]
 pub fn inject_mouse_move(nx: i32, ny: i32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
     };
     let input = INPUT {
@@ -479,7 +562,7 @@ pub fn inject_mouse_move(nx: i32, ny: i32) -> bool {
             },
         },
     };
-    unsafe { SendInput(&[input], core::mem::size_of::<INPUT>() as i32) == 1 }
+    send_inputs_checked(vec![input])
 }
 
 #[cfg(not(windows))]
@@ -490,7 +573,7 @@ pub fn inject_mouse_move(_nx: i32, _ny: i32) -> bool {
 #[cfg(windows)]
 pub fn inject_mouse_button(button: u8, down: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
         MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     };
@@ -522,7 +605,7 @@ pub fn inject_mouse_button(button: u8, down: bool) -> bool {
             },
         },
     };
-    unsafe { SendInput(&[input], core::mem::size_of::<INPUT>() as i32) == 1 }
+    send_inputs_checked(vec![input])
 }
 
 #[cfg(not(windows))]
@@ -533,7 +616,7 @@ pub fn inject_mouse_button(_button: u8, _down: bool) -> bool {
 #[cfg(windows)]
 pub fn inject_wheel(horizontal: bool, delta: i32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     };
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -552,7 +635,7 @@ pub fn inject_wheel(horizontal: bool, delta: i32) -> bool {
             },
         },
     };
-    unsafe { SendInput(&[input], core::mem::size_of::<INPUT>() as i32) == 1 }
+    send_inputs_checked(vec![input])
 }
 
 #[cfg(not(windows))]

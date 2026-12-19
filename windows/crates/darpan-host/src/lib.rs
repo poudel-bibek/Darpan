@@ -17,6 +17,7 @@ pub mod fs_server;
 pub mod input;
 pub mod self_test;
 pub mod server;
+pub mod service;
 pub mod session;
 pub mod tray;
 pub mod web_assets;

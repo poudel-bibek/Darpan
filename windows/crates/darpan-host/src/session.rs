@@ -1289,6 +1289,7 @@ impl HostHub {
                                     }
                                 }
                                 "start" => {
+                                    crate::service::pulse_display_wake();
                                     warm_stop_deadline = None;
                                     restart_stream_deadline = None;
                                     watching = true;
@@ -1377,6 +1378,20 @@ impl HostHub {
                                             view_rect.h.max(1) as u32,
                                             view_rect,
                                         );
+                                        if input_state.take_uipi_warning() {
+                                            let _ = try_send_ctrl_best_effort(
+                                                &ctrl_tx,
+                                                Message::Text(
+                                                    json!({
+                                                        "t": "notice",
+                                                        "level": "warn",
+                                                        "text": "An Administrator window has focus on Windows — enable Admin & UAC access (Windows Service) in Darpan Host tray to control it."
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                                 "mb" => {
@@ -1399,12 +1414,40 @@ impl HostHub {
                                             view_rect.h.max(1) as u32,
                                             view_rect,
                                         );
+                                        if input_state.take_uipi_warning() {
+                                            let _ = try_send_ctrl_best_effort(
+                                                &ctrl_tx,
+                                                Message::Text(
+                                                    json!({
+                                                        "t": "notice",
+                                                        "level": "warn",
+                                                        "text": "An Administrator window has focus on Windows — enable Admin & UAC access (Windows Service) in Darpan Host tray to control it."
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                                 "wh" => {
                                     let dx = v.get("dx").and_then(Value::as_i64).unwrap_or(0) as i32;
                                     let dy = v.get("dy").and_then(Value::as_i64).unwrap_or(0) as i32;
                                     input_state.wheel(dx, dy);
+                                    if input_state.take_uipi_warning() {
+                                        let _ = try_send_ctrl_best_effort(
+                                            &ctrl_tx,
+                                            Message::Text(
+                                                json!({
+                                                    "t": "notice",
+                                                    "level": "warn",
+                                                    "text": "An Administrator window has focus on Windows — enable Admin & UAC access (Windows Service) in Darpan Host tray to control it."
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ),
+                                        );
+                                    }
                                 }
                                 "key" => {
                                     if let (Some(c), Some(d)) = (
@@ -1412,12 +1455,40 @@ impl HostHub {
                                         v.get("d").and_then(Value::as_bool),
                                     ) {
                                         input_state.key(c, d);
+                                        if input_state.take_uipi_warning() {
+                                            let _ = try_send_ctrl_best_effort(
+                                                &ctrl_tx,
+                                                Message::Text(
+                                                    json!({
+                                                        "t": "notice",
+                                                        "level": "warn",
+                                                        "text": "An Administrator window has focus on Windows — enable Admin & UAC access (Windows Service) in Darpan Host tray to control it."
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                                 "rel" => input_state.release_all(),
                                 "txt" => {
                                     if let Some(s) = v.get("s").and_then(Value::as_str) {
                                         input_state.text(s);
+                                        if input_state.take_uipi_warning() {
+                                            let _ = try_send_ctrl_best_effort(
+                                                &ctrl_tx,
+                                                Message::Text(
+                                                    json!({
+                                                        "t": "notice",
+                                                        "level": "warn",
+                                                        "text": "An Administrator window has focus on Windows — enable Admin & UAC access (Windows Service) in Darpan Host tray to control it."
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                                 "clip" => {
@@ -2052,6 +2123,27 @@ fn open_and_log_capture(
     Ok(cap)
 }
 
+fn open_secure_desktop_gdi_if_system(
+    hub: &HostHub,
+    rect: Rect,
+) -> Option<Box<dyn CaptureSource>> {
+    #[cfg(windows)]
+    {
+        if !hub.cfg.synthetic && crate::service::is_running_as_system() {
+            let _ = crate::service::sync_thread_to_input_desktop();
+            if let Ok(gdi) = crate::capture::GdiCapture::new_screen(rect) {
+                hub.log("capture opened: backend=gdi (secure desktop Winlogon fallback)");
+                return Some(Box::new(gdi));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hub, rect);
+    }
+    None
+}
+
 fn run_stream_worker(
     hub: Arc<HostHub>,
     shared: Arc<(Mutex<StreamShared>, Condvar)>,
@@ -2061,25 +2153,39 @@ fn run_stream_worker(
     cursors: Arc<Mutex<CursorCache>>,
     tx: mpsc::Sender<StreamOutput>,
 ) {
+    let elevated_service = !hub.cfg.synthetic && crate::service::is_running_as_system();
+    let mut on_secure_gdi = false;
+    if elevated_service {
+        let _ = crate::service::sync_thread_to_input_desktop();
+    }
     let mut cur_rect = initial_rect;
     let mut lock_notified = false;
     let mut capture: Option<Box<dyn CaptureSource>> =
         match open_and_log_capture(&hub, &monitor_name, cur_rect, &cursors) {
             Ok(c) => Some(c),
             Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
-                hub.log("capture initial open hit AccessDenied/SessionDisconnected; waiting for desktop");
-                lock_notified = true;
-                if tx
-                    .blocking_send(StreamOutput::Notice {
-                        level: "warn",
-                        text: "Windows is on a lock screen or UAC prompt — unlock locally to resume"
-                            .to_string(),
-                    })
-                    .is_err()
-                {
-                    return;
+                if elevated_service {
+                    if let Some(gdi) = open_secure_desktop_gdi_if_system(&hub, cur_rect) {
+                        on_secure_gdi = true;
+                        Some(gdi)
+                    } else {
+                        None
+                    }
+                } else {
+                    hub.log("capture initial open hit AccessDenied/SessionDisconnected; waiting for desktop");
+                    lock_notified = true;
+                    if tx
+                        .blocking_send(StreamOutput::Notice {
+                            level: "warn",
+                            text: "Windows is on a lock screen or UAC prompt — unlock locally to resume"
+                                .to_string(),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    None
                 }
-                None
             }
             Err(CaptureError::AccessLost) => {
                 hub.log("capture initial open hit AccessLost; retrying");
@@ -2128,6 +2234,8 @@ fn run_stream_worker(
     let mut consecutive_empty_encodes: u32 = 0;
     let mut consecutive_enc_errors: u32 = 0;
     let mut lock_probe_ticks: u32 = 0;
+    let mut timer_guard: Option<crate::service::TimerResolutionGuard> = None;
+    let mut wake_guard: Option<crate::service::DisplayWakeGuard> = None;
 
     loop {
         // Wait while paused, desktop-locked, FPS-paced, or credit window full (0% idle CPU!).
@@ -2139,10 +2247,12 @@ fn run_stream_worker(
                     return;
                 }
                 if !st.active {
+                    timer_guard = None;
+                    wake_guard = None;
                     st = cv.wait(st).unwrap();
                     continue;
                 }
-                if hub.is_desktop_locked() {
+                if !elevated_service && hub.is_desktop_locked() {
                     let (guard, _) = cv.wait_timeout(st, Duration::from_millis(250)).unwrap();
                     st = guard;
                     lock_probe_ticks = lock_probe_ticks.wrapping_add(1);
@@ -2154,6 +2264,12 @@ fn run_stream_worker(
                         hub.set_desktop_locked(false);
                     }
                     continue;
+                }
+                if timer_guard.is_none() {
+                    timer_guard = Some(crate::service::TimerResolutionGuard::acquire());
+                }
+                if wake_guard.is_none() {
+                    wake_guard = Some(crate::service::DisplayWakeGuard::acquire());
                 }
                 lock_probe_ticks = 0;
                 let win = st.rate.window();
@@ -2207,8 +2323,24 @@ fn run_stream_worker(
             encoder.set_bitrate(br);
         }
 
+        if elevated_service {
+            let now_secure = crate::service::sync_thread_to_input_desktop();
+            if on_secure_gdi && !now_secure {
+                // Returned from UAC/Lock Screen (`Winlogon`) to `Default` desktop: drop GDI
+                // fallback so we immediately upgrade back to zero-overhead DXGI capture.
+                hub.log("capture: returned from secure desktop; upgrading back to DXGI");
+                capture = None;
+                on_secure_gdi = false;
+                last_frame = None;
+                empty_polls_without_frame = 0;
+            }
+        }
+
         // Reopen capture cleanly if it was dropped on AccessLost / AccessDenied / initial lock.
         if capture.is_none() {
+            if elevated_service {
+                let _ = crate::service::sync_thread_to_input_desktop();
+            }
             let (new_rect, modes_msg) = {
                 let mut disp = hub.display.lock().unwrap();
                 disp.refresh();
@@ -2217,6 +2349,7 @@ fn run_stream_worker(
             };
             match open_and_log_capture(&hub, &monitor_name, new_rect, &cursors) {
                 Ok(reopened) => {
+                    on_secure_gdi = false;
                     let (nw, nh) = reopened.dimensions();
                     capture = Some(reopened);
                     last_frame = None;
@@ -2265,6 +2398,15 @@ fn run_stream_worker(
                     continue;
                 }
                 Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
+                    if elevated_service {
+                        if let Some(gdi) = open_secure_desktop_gdi_if_system(&hub, new_rect) {
+                            capture = Some(gdi);
+                            on_secure_gdi = true;
+                            last_frame = None;
+                            empty_polls_without_frame = 0;
+                            continue;
+                        }
+                    }
                     if !wait_interruptible(&shared, Duration::from_millis(750)) {
                         return;
                     }
@@ -2279,6 +2421,8 @@ fn run_stream_worker(
             }
         }
 
+        // Stamp pacing origin BEFORE capture+encode so target 60 fps measures frame-to-frame
+        // cadence instead of sleeping 16.67 ms *on top of* ~16 ms of capture+encode work.
         let cap_t0 = Instant::now();
         let frame_res = capture.as_mut().unwrap().next_frame(100);
         let cap_ms = cap_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2302,8 +2446,17 @@ fn run_stream_worker(
             Err(CaptureError::AccessDenied | CaptureError::SessionDisconnected) => {
                 // Drop old capture handle FIRST so DXGI releases IDXGIOutputDuplication before reopen.
                 capture = None;
+                on_secure_gdi = false;
                 last_frame = None;
                 empty_polls_without_frame = 0;
+                if elevated_service {
+                    hub.log("capture hit AccessDenied (desktop switch); syncing input desktop and reopening");
+                    let _ = crate::service::sync_thread_to_input_desktop();
+                    if !wait_interruptible(&shared, Duration::from_millis(100)) {
+                        return;
+                    }
+                    continue;
+                }
                 if !lock_notified {
                     hub.log("capture hit AccessDenied/SessionDisconnected; dropping duplication");
                     lock_notified = true;
@@ -2327,8 +2480,12 @@ fn run_stream_worker(
                 // Drop old capture handle FIRST so DuplicateOutput never fails with E_INVALIDARG.
                 hub.log("capture hit AccessLost; dropping duplication and reopening");
                 capture = None;
+                on_secure_gdi = false;
                 last_frame = None;
                 empty_polls_without_frame = 0;
+                if elevated_service {
+                    let _ = crate::service::sync_thread_to_input_desktop();
+                }
                 if !wait_interruptible(&shared, Duration::from_millis(100)) {
                     return;
                 }
@@ -2566,7 +2723,7 @@ fn run_stream_worker(
             }
         };
 
-        last_encode_at = Some(Instant::now());
+        last_encode_at = Some(cap_t0);
 
         for au in aus {
             let need_announce = !shared.0.lock().unwrap().stream_announced;
