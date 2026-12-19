@@ -1774,7 +1774,7 @@ fn maybe_send_uipi_notice(input_state: &mut SessionInputState, ctrl_tx: &mpsc::S
                 json!({
                     "t": "notice",
                     "level": "warn",
-                    "text": "An Administrator window has focus on Windows — enable Admin & UAC access (Windows Service) in Darpan Host tray to control it."
+                    "text": "Admin window active — open Darpan Host on Windows and click 'Enable Admin & UAC' to control Admin & UAC prompts."
                 })
                 .to_string()
                 .into(),
@@ -2081,26 +2081,26 @@ fn open_and_log_capture(
     Ok(cap)
 }
 
-fn open_secure_desktop_gdi_if_system(
+fn open_secure_desktop_capture(
     hub: &HostHub,
+    monitor_name: &str,
     rect: Rect,
+    cursors: &Arc<Mutex<CursorCache>>,
 ) -> Option<Box<dyn CaptureSource>> {
     #[cfg(windows)]
     {
-        if !hub.cfg.synthetic
-            && crate::service::is_running_as_system()
-            && crate::service::sync_thread_to_input_desktop()
-                == crate::service::InputDesktop::Secure
-        {
-            if let Ok(gdi) = crate::capture::GdiCapture::new_screen(rect) {
-                hub.log("capture opened: backend=gdi (secure desktop Winlogon fallback)");
-                return Some(Box::new(gdi));
-            }
+        if !hub.cfg.synthetic && crate::service::is_running_as_system() {
+            hub.log("capture opened: backend=winlogon (dedicated windowless secure-desktop thread)");
+            return Some(Box::new(crate::capture::SecureDesktopCapture::start(
+                monitor_name.to_string(),
+                rect,
+                Arc::clone(cursors),
+            )));
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (hub, rect);
+        let _ = (hub, monitor_name, rect, cursors);
     }
     None
 }
@@ -2116,18 +2116,26 @@ fn run_stream_worker(
 ) {
     let elevated_service = !hub.cfg.synthetic && crate::service::is_running_as_system();
     let mut on_secure_gdi = false;
-    if elevated_service {
-        let _ = crate::service::sync_thread_to_input_desktop();
-    }
     let mut cur_rect = initial_rect;
     let mut lock_notified = false;
-    let mut capture: Option<Box<dyn CaptureSource>> =
+    let mut capture: Option<Box<dyn CaptureSource>> = if elevated_service
+        && crate::service::query_input_desktop() == crate::service::InputDesktop::Secure
+    {
+        on_secure_gdi = true;
+        open_secure_desktop_capture(&hub, &monitor_name, cur_rect, &cursors)
+    } else {
         match open_and_log_capture(&hub, &monitor_name, cur_rect, &cursors) {
             Ok(c) => Some(c),
-            Err(CaptureError::AccessDenied) if elevated_service => {
-                if let Some(gdi) = open_secure_desktop_gdi_if_system(&hub, cur_rect) {
-                    on_secure_gdi = true;
-                    Some(gdi)
+            Err(CaptureError::AccessDenied | CaptureError::AccessLost) if elevated_service => {
+                if crate::service::query_input_desktop() == crate::service::InputDesktop::Secure {
+                    if let Some(sec) =
+                        open_secure_desktop_capture(&hub, &monitor_name, cur_rect, &cursors)
+                    {
+                        on_secure_gdi = true;
+                        Some(sec)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -2160,7 +2168,8 @@ fn run_stream_worker(
                 });
                 return;
             }
-        };
+        }
+    };
 
     let (mut enc_w, mut enc_h) = capture
         .as_ref()
@@ -2195,6 +2204,8 @@ fn run_stream_worker(
     let mut consecutive_empty_encodes: u32 = 0;
     let mut consecutive_enc_errors: u32 = 0;
     let mut lock_probe_ticks: u32 = 0;
+    let mut last_desk_gen: u64 = 0;
+    let mut last_desk_probe = Instant::now() - Duration::from_secs(1);
     let mut timer_guard: Option<crate::service::TimerResolutionGuard> = None;
     let mut wake_guard: Option<crate::service::DisplayWakeGuard> = None;
 
@@ -2287,22 +2298,61 @@ fn run_stream_worker(
         }
 
         if elevated_service {
-            let desk = crate::service::sync_thread_to_input_desktop();
-            if on_secure_gdi && desk == crate::service::InputDesktop::Default {
-                // Returned from UAC/Lock Screen (`Winlogon`) to `Default` desktop: drop GDI
-                // fallback so we immediately upgrade back to zero-overhead DXGI capture.
-                hub.log("capture: returned from secure desktop; upgrading back to DXGI");
-                capture = None;
-                on_secure_gdi = false;
-                last_frame = None;
-                empty_polls_without_frame = 0;
+            let cur_gen = crate::service::desktop_switch_gen();
+            if on_secure_gdi
+                || capture.is_none()
+                || cur_gen != last_desk_gen
+                || last_desk_probe.elapsed() >= Duration::from_millis(200)
+            {
+                last_desk_gen = cur_gen;
+                last_desk_probe = Instant::now();
+                let desk = crate::service::query_input_desktop();
+                if desk == crate::service::InputDesktop::Secure && !on_secure_gdi {
+                    // Switched to UAC / Lock / Sign-in Screen (`Winlogon`): drop DXGI and spawn
+                    // our isolated windowless Winlogon capture thread (never calls
+                    // SetThreadDesktop on this DXGI / Media Foundation encoder thread!).
+                    hub.log("capture: switched to secure desktop (UAC/Lock Screen); starting windowless Winlogon capture");
+                    capture = None;
+                    if let Some(sec) =
+                        open_secure_desktop_capture(&hub, &monitor_name, cur_rect, &cursors)
+                    {
+                        capture = Some(sec);
+                        on_secure_gdi = true;
+                        last_frame = None;
+                        empty_polls_without_frame = 0;
+                        lock_notified = false;
+                        let mut st = shared.0.lock().unwrap();
+                        st.kf_req_gen = st.kf_req_gen.saturating_add(1);
+                    }
+                } else if on_secure_gdi && desk == crate::service::InputDesktop::Default {
+                    // Returned from UAC/Lock Screen (`Winlogon`) to `Default` desktop: stop
+                    // Winlogon capture thread and immediately upgrade back to zero-overhead DXGI.
+                    hub.log("capture: returned from secure desktop; upgrading back to DXGI");
+                    capture = None;
+                    on_secure_gdi = false;
+                    last_frame = None;
+                    empty_polls_without_frame = 0;
+                }
             }
         }
 
         // Reopen capture cleanly if it was dropped on AccessLost / AccessDenied / initial lock.
         if capture.is_none() {
-            if elevated_service {
-                let _ = crate::service::sync_thread_to_input_desktop();
+            if elevated_service
+                && crate::service::query_input_desktop() == crate::service::InputDesktop::Secure
+            {
+                if let Some(sec) =
+                    open_secure_desktop_capture(&hub, &monitor_name, cur_rect, &cursors)
+                {
+                    capture = Some(sec);
+                    on_secure_gdi = true;
+                    last_frame = None;
+                    empty_polls_without_frame = 0;
+                    lock_notified = false;
+                    let mut st = shared.0.lock().unwrap();
+                    st.kf_req_gen = st.kf_req_gen.saturating_add(1);
+                    continue;
+                }
             }
             let (new_rect, modes_msg) = {
                 let mut disp = hub.display.lock().unwrap();
@@ -2360,15 +2410,23 @@ fn run_stream_worker(
                     }
                     continue;
                 }
-                Err(CaptureError::AccessDenied) if elevated_service => {
-                    if let Some(gdi) = open_secure_desktop_gdi_if_system(&hub, new_rect) {
-                        capture = Some(gdi);
-                        on_secure_gdi = true;
-                        last_frame = None;
-                        empty_polls_without_frame = 0;
-                        continue;
+                Err(CaptureError::AccessDenied | CaptureError::AccessLost) if elevated_service => {
+                    if crate::service::query_input_desktop() == crate::service::InputDesktop::Secure
+                    {
+                        if let Some(sec) =
+                            open_secure_desktop_capture(&hub, &monitor_name, new_rect, &cursors)
+                        {
+                            capture = Some(sec);
+                            on_secure_gdi = true;
+                            last_frame = None;
+                            empty_polls_without_frame = 0;
+                            lock_notified = false;
+                            let mut st = shared.0.lock().unwrap();
+                            st.kf_req_gen = st.kf_req_gen.saturating_add(1);
+                            continue;
+                        }
                     }
-                    if !wait_interruptible(&shared, Duration::from_millis(750)) {
+                    if !wait_interruptible(&shared, Duration::from_millis(250)) {
                         return;
                     }
                     continue;
@@ -2380,6 +2438,21 @@ fn run_stream_worker(
                     continue;
                 }
                 Err(_) => {
+                    if elevated_service
+                        && crate::service::query_input_desktop()
+                            == crate::service::InputDesktop::Secure
+                    {
+                        if let Some(sec) =
+                            open_secure_desktop_capture(&hub, &monitor_name, new_rect, &cursors)
+                        {
+                            capture = Some(sec);
+                            on_secure_gdi = true;
+                            last_frame = None;
+                            empty_polls_without_frame = 0;
+                            lock_notified = false;
+                            continue;
+                        }
+                    }
                     if !wait_interruptible(&shared, Duration::from_millis(250)) {
                         return;
                     }
@@ -2417,9 +2490,8 @@ fn run_stream_worker(
                 last_frame = None;
                 empty_polls_without_frame = 0;
                 if elevated_service {
-                    hub.log("capture hit AccessDenied (desktop switch); syncing input desktop and reopening");
-                    let _ = crate::service::sync_thread_to_input_desktop();
-                    if !wait_interruptible(&shared, Duration::from_millis(100)) {
+                    hub.log("capture hit AccessDenied (desktop switch); reopening for active input desktop");
+                    if !wait_interruptible(&shared, Duration::from_millis(50)) {
                         return;
                     }
                     continue;
@@ -2450,10 +2522,7 @@ fn run_stream_worker(
                 on_secure_gdi = false;
                 last_frame = None;
                 empty_polls_without_frame = 0;
-                if elevated_service {
-                    let _ = crate::service::sync_thread_to_input_desktop();
-                }
-                if !wait_interruptible(&shared, Duration::from_millis(100)) {
+                if !wait_interruptible(&shared, Duration::from_millis(50)) {
                     return;
                 }
                 continue;

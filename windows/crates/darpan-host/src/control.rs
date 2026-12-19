@@ -383,7 +383,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let cmd = format!("\"{}\" --tray", exe.display());
+        let cmd = format!("\"{}\" --tray --background", exe.display());
         let mut wide: Vec<u16> = std::ffi::OsStr::new(&cmd).encode_wide().collect();
         wide.push(0);
         let bytes = unsafe { core::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };

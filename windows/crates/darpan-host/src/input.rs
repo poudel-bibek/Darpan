@@ -383,15 +383,18 @@ impl SessionInputState {
         if button > 4 {
             return;
         }
-        if let Some((x, y)) = pos {
-            self.mouse_move(x, y, stream_w, stream_h, mon);
-        }
         if down {
             self.held_buttons.insert(button);
         } else {
             self.held_buttons.remove(&button);
         }
-        let ok = inject_mouse_button(button, down);
+        let ok = if let Some((x, y)) = pos {
+            let vdesk = virtual_desktop_rect();
+            let (nx, ny) = normalize_virtual_desktop(x, y, stream_w, stream_h, mon, vdesk);
+            inject_mouse_move_and_button(nx, ny, button, down)
+        } else {
+            inject_mouse_button(button, down)
+        };
         self.note_inject_result(ok, down);
     }
 
@@ -452,9 +455,73 @@ pub fn virtual_desktop_rect() -> Rect {
     }
 }
 
+/// Coalescing queue for LocalSystem `SendInput` dispatch:
+/// - Mouse moves overwrite a single `pending_move` slot (0 queue buildup, 0 dropped clicks).
+/// - Discrete events (clicks, keys, wheel, Unicode text) preserve strict FIFO ordering.
+/// - Draining flushes any `pending_move` immediately before the next discrete event so
+///   pointer position stays causally ordered relative to clicks/scrolls.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct SysInputQueue<T> {
+    pending_move: Option<T>,
+    discrete: std::collections::VecDeque<Vec<T>>,
+    max_discrete: usize,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<T> SysInputQueue<T> {
+    pub(crate) fn new(max_discrete: usize) -> Self {
+        Self {
+            pending_move: None,
+            discrete: std::collections::VecDeque::new(),
+            max_discrete: max_discrete.max(1),
+        }
+    }
+
+    pub(crate) fn push_move(&mut self, ev: T) {
+        self.pending_move = Some(ev);
+    }
+
+    pub(crate) fn push_discrete(&mut self, batch: Vec<T>, supersedes_move: bool) -> bool {
+        if batch.is_empty() {
+            return true;
+        }
+        if supersedes_move {
+            // Atomic `[move(x, y), button]` supersedes any older unconsumed mouse move.
+            self.pending_move = None;
+        } else if let Some(mv) = self.pending_move.take() {
+            // Preserve causal order: flush pending pointer position before key/wheel/no-pos click.
+            if self.discrete.len() < self.max_discrete {
+                self.discrete.push_back(vec![mv]);
+            }
+        }
+        if self.discrete.len() >= self.max_discrete {
+            return false;
+        }
+        self.discrete.push_back(batch);
+        true
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending_move.is_none() && self.discrete.is_empty()
+    }
+
+    pub(crate) fn pop_next(&mut self) -> Option<Vec<T>> {
+        if let Some(ev) = self.discrete.pop_front() {
+            return Some(ev);
+        }
+        self.pending_move.take().map(|mv| vec![mv])
+    }
+}
+
 #[cfg(windows)]
-fn send_inputs_checked(inputs: Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>) -> bool {
-    use std::sync::{mpsc, Mutex, OnceLock};
+fn send_inputs_checked(
+    inputs: Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>,
+    coalescable_move: bool,
+    supersedes_move: bool,
+) -> bool {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
 
     if inputs.is_empty() {
@@ -468,26 +535,67 @@ fn send_inputs_checked(inputs: Vec<windows::Win32::UI::Input::KeyboardAndMouse::
 
     // In LocalSystem Windows Service mode, enqueue SendInput onto a dedicated windowless thread so
     // `SetThreadDesktop(OpenInputDesktop(...))` follows Default <-> Winlogon (UAC / Lock Screen)
-    // without blocking Tokio async workers and with 0% idle CPU when no input arrives.
-    static INPUT_TX: OnceLock<Mutex<mpsc::SyncSender<Vec<INPUT>>>> = OnceLock::new();
-    let tx_mutex = INPUT_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Vec<INPUT>>(64);
+    // without blocking Tokio async workers, without dropping clicks under fast mouse motion,
+    // and with 0% idle CPU when no input arrives.
+    struct QueuePair {
+        mu: Mutex<SysInputQueue<INPUT>>,
+        cv: Condvar,
+    }
+    // SAFETY: Win32 `INPUT` is plain value data (`Copy` POD struct, no pointers).
+    unsafe impl Send for QueuePair {}
+    unsafe impl Sync for QueuePair {}
+
+    static INPUT_Q: OnceLock<QueuePair> = OnceLock::new();
+    let q = INPUT_Q.get_or_init(|| QueuePair {
+        mu: Mutex::new(SysInputQueue::new(512)),
+        cv: Condvar::new(),
+    });
+    static WORKER_STARTED: OnceLock<()> = OnceLock::new();
+    WORKER_STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("darpan-sys-input".into())
             .spawn(move || {
-                while let Ok(batch) = rx.recv() {
-                    if crate::service::sync_thread_to_input_desktop()
-                        != crate::service::InputDesktop::Unavailable
-                    {
+                let mut last_gen = 0u64;
+                let mut last_sync = Instant::now() - Duration::from_secs(1);
+                loop {
+                    let batch = {
+                        let mut guard = q.mu.lock().unwrap();
+                        while guard.is_empty() {
+                            guard = q.cv.wait(guard).unwrap();
+                        }
+                        guard.pop_next()
+                    };
+                    let Some(batch) = batch else { continue };
+                    let cur_gen = crate::service::desktop_switch_gen();
+                    if cur_gen != last_gen || last_sync.elapsed() >= Duration::from_millis(250) {
+                        let _ = crate::service::sync_thread_to_input_desktop();
+                        last_gen = cur_gen;
+                        last_sync = Instant::now();
+                    }
+                    let sent =
+                        unsafe { SendInput(&batch, core::mem::size_of::<INPUT>() as i32) };
+                    if sent < batch.len() as u32 {
+                        // Retry once after force-syncing to the active desktop (e.g. just switched to UAC).
+                        let _ = crate::service::sync_thread_to_input_desktop();
+                        last_gen = crate::service::desktop_switch_gen();
+                        last_sync = Instant::now();
                         unsafe {
                             let _ = SendInput(&batch, core::mem::size_of::<INPUT>() as i32);
                         }
                     }
                 }
             });
-        Mutex::new(tx)
     });
-    tx_mutex.lock().unwrap().try_send(inputs).is_ok()
+
+    let mut guard = q.mu.lock().unwrap();
+    let ok = if coalescable_move && inputs.len() == 1 {
+        guard.push_move(inputs[0]);
+        true
+    } else {
+        guard.push_discrete(inputs, supersedes_move)
+    };
+    q.cv.notify_one();
+    ok
 }
 
 #[cfg(windows)]
@@ -521,7 +629,7 @@ pub fn inject_key(action: KeyAction, down: bool) -> bool {
             },
         },
     };
-    send_inputs_checked(vec![input])
+    send_inputs_checked(vec![input], false, false)
 }
 
 #[cfg(not(windows))]
@@ -559,7 +667,7 @@ pub fn inject_unicode_batch(batch: &[UnicodeKeyUnit]) -> bool {
             }
         })
         .collect();
-    send_inputs_checked(inputs)
+    send_inputs_checked(inputs, false, false)
 }
 
 #[cfg(not(windows))]
@@ -568,12 +676,12 @@ pub fn inject_unicode_batch(_batch: &[UnicodeKeyUnit]) -> bool {
 }
 
 #[cfg(windows)]
-pub fn inject_mouse_move(nx: i32, ny: i32) -> bool {
+fn build_mouse_move_input(nx: i32, ny: i32) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
     };
-    let input = INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -585,17 +693,14 @@ pub fn inject_mouse_move(nx: i32, ny: i32) -> bool {
                 dwExtraInfo: 0,
             },
         },
-    };
-    send_inputs_checked(vec![input])
-}
-
-#[cfg(not(windows))]
-pub fn inject_mouse_move(_nx: i32, _ny: i32) -> bool {
-    true
+    }
 }
 
 #[cfg(windows)]
-pub fn inject_mouse_button(button: u8, down: bool) -> bool {
+fn build_mouse_button_input(
+    button: u8,
+    down: bool,
+) -> Option<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
@@ -614,9 +719,9 @@ pub fn inject_mouse_button(button: u8, down: bool) -> bool {
         (3, false) => (MOUSEEVENTF_XUP, XBUTTON1),
         (4, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
         (4, false) => (MOUSEEVENTF_XUP, XBUTTON2),
-        _ => return false,
+        _ => return None,
     };
-    let input = INPUT {
+    Some(INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -628,8 +733,38 @@ pub fn inject_mouse_button(button: u8, down: bool) -> bool {
                 dwExtraInfo: 0,
             },
         },
+    })
+}
+
+#[cfg(windows)]
+pub fn inject_mouse_move(nx: i32, ny: i32) -> bool {
+    send_inputs_checked(vec![build_mouse_move_input(nx, ny)], true, false)
+}
+
+#[cfg(not(windows))]
+pub fn inject_mouse_move(_nx: i32, _ny: i32) -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub fn inject_mouse_move_and_button(nx: i32, ny: i32, button: u8, down: bool) -> bool {
+    let Some(btn) = build_mouse_button_input(button, down) else {
+        return false;
     };
-    send_inputs_checked(vec![input])
+    send_inputs_checked(vec![build_mouse_move_input(nx, ny), btn], false, true)
+}
+
+#[cfg(not(windows))]
+pub fn inject_mouse_move_and_button(_nx: i32, _ny: i32, _button: u8, _down: bool) -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub fn inject_mouse_button(button: u8, down: bool) -> bool {
+    let Some(btn) = build_mouse_button_input(button, down) else {
+        return false;
+    };
+    send_inputs_checked(vec![btn], false, false)
 }
 
 #[cfg(not(windows))]
@@ -659,7 +794,7 @@ pub fn inject_wheel(horizontal: bool, delta: i32) -> bool {
             },
         },
     };
-    send_inputs_checked(vec![input])
+    send_inputs_checked(vec![input], false, false)
 }
 
 #[cfg(not(windows))]
@@ -757,5 +892,33 @@ mod tests {
         // Inverted vertical wheel sign
         assert_eq!(win32_wheel_deltas(120, 120), (120, -120));
         assert_eq!(win32_wheel_deltas(0, -240), (0, 240));
+    }
+
+    #[test]
+    fn sys_input_queue_coalesces_moves_without_dropping_clicks_or_order() {
+        let mut q: SysInputQueue<&'static str> = SysInputQueue::new(4);
+
+        // Burst of mouse moves collapses to a single latest move.
+        for _ in 0..10_000 {
+            q.push_move("mv_old");
+        }
+        q.push_move("mv_latest");
+        // Atomic move+click supersedes older pending move; subsequent move stays queued after it.
+        assert!(q.push_discrete(vec!["mv_click", "btn_down"], true));
+        q.push_move("mv_after");
+
+        assert_eq!(q.pop_next(), Some(vec!["mv_click", "btn_down"]));
+        assert_eq!(q.pop_next(), Some(vec!["mv_after"]));
+        assert!(q.is_empty());
+
+        // Non-superseding discrete event (wheel/key) preserves causal order of preceding move.
+        q.push_move("mv_before_wheel");
+        assert!(q.push_discrete(vec!["wheel"], false));
+        q.push_move("mv_after_wheel");
+
+        assert_eq!(q.pop_next(), Some(vec!["mv_before_wheel"]));
+        assert_eq!(q.pop_next(), Some(vec!["wheel"]));
+        assert_eq!(q.pop_next(), Some(vec!["mv_after_wheel"]));
+        assert!(q.is_empty());
     }
 }

@@ -25,6 +25,7 @@ use darpan_host::{data_dir, HOST_VERSION};
 #[derive(Debug)]
 struct Args {
     tray: bool,
+    background: bool,
     headless: bool,
     service: bool,
     service_worker: bool,
@@ -46,6 +47,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         tray: false,
+        background: false,
         headless: false,
         service: false,
         service_worker: false,
@@ -68,11 +70,13 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--tray" => a.tray = true,
+            "--background" => a.background = true,
             "--headless" => a.headless = true,
             "--service" => a.service = true,
             "--service-worker" => {
                 a.service_worker = true;
                 a.tray = cfg!(windows);
+                a.background = true;
             }
             "--install-service" => a.install_service = true,
             "--uninstall-service" => a.uninstall_service = true,
@@ -126,6 +130,7 @@ fn print_help() {
         "Darpan Host {HOST_VERSION}\n\
          Usage: darpan-host [OPTIONS]\n\
            --tray                  Run with native Windows system tray icon (default on Windows)\n\
+           --background            Start quietly in the system tray without opening the status window\n\
            --headless              Run without system tray icon\n\
            --install-service       Install & start DarpanHost Windows Service (Admin/UAC/lock screen)\n\
            --uninstall-service     Stop & remove DarpanHost Windows Service\n\
@@ -290,6 +295,17 @@ fn main() -> ExitCode {
         };
     }
 
+    // If Darpan Host is already running (tray or Windows Service), launching from the Start Menu
+    // brings up the existing status window instead of silently failing on port 47470.
+    if args.tray
+        && !args.headless
+        && !args.service_worker
+        && !args.set_password
+        && darpan_host::tray::signal_existing_tray_instance(!args.background)
+    {
+        return ExitCode::SUCCESS;
+    }
+
     let dir = args.data_dir.unwrap_or_else(|| {
         if args.service_worker || darpan_host::service::is_running_as_system() {
             darpan_host::service::service_data_dir()
@@ -396,7 +412,7 @@ fn main() -> ExitCode {
             }
         });
     } else {
-        run_tray_loop(Arc::clone(&hub));
+        run_tray_loop(Arc::clone(&hub), !args.background);
         // Ensure shutdown is broadcast even if tray exited via WM_ENDSESSION/WM_QUIT directly.
         hub.request_shutdown("tray exiting");
     }

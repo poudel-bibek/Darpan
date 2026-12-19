@@ -95,6 +95,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 #if MyEdition == "host"
 
 [Tasks]
+Name: "service"; Description: "Enable Admin, UAC & Lock Screen access (recommended — installs Windows Service)"; GroupDescription: "Remote control:"
 Name: "autostart"; Description: "Start Darpan Host automatically when I sign in"; GroupDescription: "Startup:"
 
 [Files]
@@ -106,10 +107,10 @@ Source: "{#StageDir}\LICENSE*"; DestDir: "{app}"; Flags: ignoreversion skipifsou
 Name: "{autoprograms}\Darpan Host"; Filename: "{app}\darpan-host.exe"; Parameters: "--tray"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DarpanHost"; ValueData: """{app}\darpan-host.exe"" --tray"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DarpanHost"; ValueData: """{app}\darpan-host.exe"" --tray --background"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Description: "Start Darpan Host in the system tray"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Description: "Open Darpan Host"; Flags: nowait postinstall skipifsilent
 
 #else
 
@@ -125,6 +126,7 @@ Name: "tailnet"; Description: "Built-in Tailscale networking"; Types: full viewe
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Components: viewer; Flags: unchecked
+Name: "service"; Description: "Enable Admin, UAC & Lock Screen access (recommended — installs Windows Service)"; GroupDescription: "Remote control:"; Components: host
 Name: "autostart"; Description: "Start Darpan Host automatically when I sign in"; GroupDescription: "Startup:"; Components: host; Flags: unchecked
 
 [Files]
@@ -140,13 +142,16 @@ Name: "{autodesktop}\Darpan"; Filename: "{app}\Darpan.exe"; Components: viewer; 
 Name: "{autoprograms}\Darpan Host"; Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Components: host and not viewer
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DarpanHost"; ValueData: """{app}\darpan-host.exe"" --tray"; Components: host; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DarpanHost"; ValueData: """{app}\darpan-host.exe"" --tray --background"; Components: host; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\Darpan.exe"; Description: "{cm:LaunchProgram,Darpan}"; Components: viewer; Flags: nowait postinstall skipifsilent
-Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Description: "Start Darpan Host in the system tray"; Components: host and not viewer; Flags: nowait postinstall skipifsilent
+Filename: "{app}\darpan-host.exe"; Parameters: "--tray"; Description: "Open Darpan Host"; Components: host and not viewer; Flags: nowait postinstall skipifsilent
+
+#endif
 
 [Code]
+#if MyEdition != "host"
 const
   WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2DownloadUrl = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
@@ -154,7 +159,43 @@ const
 var
   WebView2Prompted: Boolean;
   HostOnlyAutostartApplied: Boolean;
+#endif
 
+function IsDarpanServiceInstalled(): Boolean;
+begin
+  Result := RegKeyExists(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\DarpanHost');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  HostExe: string;
+  Params: string;
+  ErrCode: Integer;
+  ShouldInstallService: Boolean;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    HostExe := ExpandConstant('{app}\darpan-host.exe');
+    if FileExists(HostExe)
+#if MyEdition != "host"
+       and WizardIsComponentSelected('host')
+#endif
+    then
+    begin
+      ShouldInstallService := IsDarpanServiceInstalled()
+        or ((not WizardSilent()) and WizardIsTaskSelected('service'));
+      if ShouldInstallService then
+      begin
+        Params := ExpandConstant('--install-service --migrate-from "{localappdata}\Darpan"');
+        // Elevate once to install/upgrade the LocalSystem Windows Service (Admin/UAC/Lock Screen).
+        // If the user cancels UAC, fall back cleanly to per-user tray mode with no error dialog.
+        ShellExec('runas', HostExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      end;
+    end;
+  end;
+end;
+
+#if MyEdition != "host"
 function HasWebView2At(RootKey: Integer; const SubKey: string): Boolean;
 var
   Ver: string;
@@ -210,5 +251,4 @@ begin
     end;
   end;
 end;
-
 #endif
