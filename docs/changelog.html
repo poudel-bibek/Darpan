@@ -21,6 +21,15 @@
     <h1>Changelog</h1>
     <p class="lede">What's new in Darpan. Desktop apps update themselves.</p>
   </header>
+  <article class="release" id="v2.2.1">
+    <h2>Mac Unicode &amp; Synthetic Text Input Fix</h2>
+    <p class="meta"><b>Version 2.2.1</b> · <time datetime="2026-12-19">December 19, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.2.1">Downloads</a></p>
+    <p class="intro">Fixes non-ASCII and synthetic macOS text injection (such as Devanagari/Nepali digits, dictation, and automation tools) turning into Latin <code>a</code> on remote Windows and Linux hosts.</p>
+    <ul>
+      <li><b>Mac Unicode &amp; synthetic <code>CGEvent</code> forwarding:</b> reads raw <code>CGEvent</code> Unicode text and forwards non-ASCII characters (like Nepali <code>३</code> U+0969), multi-scalar text, and layout-mismatched synthetic text injections over Darpan's Unicode <code>txt</code> path (injected via <code>KEYEVENTF_UNICODE</code> on Windows regardless of host keyboard layout) instead of falling back to virtual <code>keyCode 0</code> (<code>KeyA</code>).</li>
+      <li><b>Modifier &amp; IME hygiene:</b> cleanly releases held modifiers before <code>txt</code> injection (re-syncing Shift automatically on the next physical key), preserves non-ASCII IMEs and hardware shortcuts (<code>⌘</code>, <code>⌃</code>, <code>⌥</code>), and handles single-character non-ASCII IME commits without dropping to physical keycodes.</li>
+    </ul>
+  </article>
   <article class="release" id="v2.2.0">
     <h2>Windows Admin &amp; UAC Service Mode, 60&nbsp;fps Pacing &amp; Mac Menu Bar Icon</h2>
     <p class="meta"><b>Version 2.2.0</b> · <time datetime="2026-12-18">December 18, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.2.0">Downloads</a></p>
