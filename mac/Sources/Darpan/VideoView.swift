@@ -352,7 +352,9 @@ extension VideoView: NSTextInputClient {
         let s = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
         let composing = !markedText.isEmpty
         setMarked("")
-        if let e = interpreting, !composing, s == e.characters {
+        if let e = interpreting, !composing, s == e.characters,
+           KeyboardTranslator.directText(keyCode: e.keyCode, flags: e.modifierFlags.rawValue,
+                                         characters: s, layoutCharacters: nil, isSynthetic: false) == nil {
             interpreting = nil
             delegate?.videoView(self, rawKey: e)          // plain typing: send the key, not text
         } else if !s.isEmpty {

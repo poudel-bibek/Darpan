@@ -151,6 +151,50 @@ public final class KeyboardTranslator {
         return out
     }
 
+    /// Releases any held modifiers no longer present in `flags`, without pressing new ones.
+    /// Used before sending `txt` so stale modifiers never interfere with Unicode input.
+    public func releaseModifiers(matching flags: UInt) -> [KeyEvent] {
+        var out: [KeyEvent] = []
+        syncModifiers(flags: flags, eventKeyCode: nil, pressAllowed: false, into: &out)
+        return out
+    }
+
+    /// Text to send via `txt` instead of a physical `key` message, or `nil` to send the physical key.
+    ///
+    /// Covers synthetic Unicode key events (such as automation/dictation tools posting
+    /// `CGEventKeyboardSetUnicodeString` with dummy `keyCode = 0` (`kVK_ANSI_A`), which would
+    /// otherwise become `"KeyA"` / `"a"`), multi-scalar printable text, and non-ASCII printable
+    /// characters (e.g. Nepali `३` U+0969) when no shortcut modifier is held.
+    ///
+    /// Preserves physical keys for shortcuts (⌘/⌃/hardware ⌥), control/navigation/function keys
+    /// (Enter, Tab, Backspace, Escape, Arrows, F1–F24), and ordinary ASCII layout typing so remote
+    /// keyboard layouts work as specified in PROTOCOL.md §5.
+    public static func directText(
+        keyCode: UInt16,
+        flags: UInt,
+        characters: String?,
+        layoutCharacters: String?,
+        isSynthetic: Bool
+    ) -> String? {
+        guard !KeyCodes.modifiers.contains(keyCode),
+              let s = characters, !s.isEmpty else { return nil }
+        if flags & (ModifierBits.command | ModifierBits.control) != 0 { return nil }
+        for u in s.unicodeScalars {
+            if u.value < 0x20 || u.value == 0x7F || (0xF700...0xF8FF).contains(u.value) {
+                return nil
+            }
+        }
+        let optionHeld = flags & ModifierBits.option != 0
+        if optionHeld { return nil }
+        if isSynthetic, let expected = layoutCharacters, s != expected {
+            return s
+        }
+        if s.unicodeScalars.count > 1 || s.unicodeScalars.contains(where: { $0.value >= 0x80 }) {
+            return s
+        }
+        return nil
+    }
+
     /// Forget every pressed key (the caller sends `rel`). Returns true if anything was held.
     @discardableResult
     public func reset() -> Bool {

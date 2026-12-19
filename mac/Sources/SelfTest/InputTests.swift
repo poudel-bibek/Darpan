@@ -128,6 +128,48 @@ func inputTests() {
         eq(kb.keyDown(keyCode: 0x3F, isRepeat: false, flags: 0), [], "Fn ignored")
         eq(KeyboardTranslator.combo(["ControlLeft", "AltLeft", "KeyT"]).map(\.description),
            ["ControlLeft↓", "AltLeft↓", "KeyT↓", "KeyT↑", "AltLeft↑", "ControlLeft↑"], "combo order")
+
+        // Synthetic Unicode injection (e.g. CGEventKeyboardSetUnicodeString with keyCode 0 = kVK_ANSI_A)
+        // and non-ASCII text must go via `txt`, never as physical `KeyA` ("a").
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: 0, characters: "\u{0969}", layoutCharacters: "a", isSynthetic: true),
+           "\u{0969}", "synthetic Nepali digit three (U+0969) on keyCode 0 → txt, not KeyA")
+        eq(kb.keyUp(keyCode: 0x00, flags: 0), [], "matching keyUp for synthetic keyCode 0 ignored")
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: 0, characters: "3", layoutCharacters: "a", isSynthetic: true),
+           "3", "synthetic ASCII '3' on dummy keyCode 0 → txt, not KeyA")
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: 0, characters: "A", layoutCharacters: "a", isSynthetic: true),
+           "A", "synthetic uppercase 'A' without Shift on keyCode 0 → txt")
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: 0, characters: "a", layoutCharacters: "a", isSynthetic: true),
+           nil, "synthetic 'a' matching keyCode 0 layout stays physical KeyA")
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: 0, characters: "कक्षा ३", layoutCharacters: "a", isSynthetic: true),
+           "कक्षा ३", "multi-scalar Devanagari string → txt")
+        eq(KeyboardTranslator.directText(keyCode: 0x14, flags: 0, characters: "\u{0969}", layoutCharacters: "\u{0969}", isSynthetic: false),
+           "\u{0969}", "hardware non-ASCII layout key (Nepali 3) → txt")
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: 0, characters: "😀", layoutCharacters: "a", isSynthetic: false),
+           "😀", "supplementary plane emoji → txt")
+        // Physical ASCII keys, shortcuts (⌘/⌃/⌥), and control/navigation/function keys stay on physical key path.
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: 0, characters: "a", layoutCharacters: "a", isSynthetic: false),
+           nil, "hardware ASCII 'a' → physical key")
+        eq(KeyboardTranslator.directText(keyCode: 0x00, flags: F.shift, characters: "A", layoutCharacters: "A", isSynthetic: false),
+           nil, "hardware Shift+A → physical key")
+        eq(KeyboardTranslator.directText(keyCode: 0x03, flags: F.option | F.leftOption, characters: "ƒ", layoutCharacters: "ƒ", isSynthetic: false),
+           nil, "hardware Option+F → physical Alt+F shortcut, not ƒ")
+        eq(KeyboardTranslator.directText(keyCode: 0x08, flags: cmdL, characters: "c", layoutCharacters: "c", isSynthetic: false),
+           nil, "⌘C → physical shortcut")
+        eq(KeyboardTranslator.directText(keyCode: 0x08, flags: ctrlL, characters: "\u{03}", layoutCharacters: "c", isSynthetic: false),
+           nil, "⌃C → physical shortcut")
+        eq(KeyboardTranslator.directText(keyCode: 0x24, flags: 0, characters: "\r", layoutCharacters: "\r", isSynthetic: true),
+           nil, "Return stays physical key")
+        eq(KeyboardTranslator.directText(keyCode: 0x33, flags: 0, characters: "\u{7F}", layoutCharacters: "\u{7F}", isSynthetic: true),
+           nil, "Backspace stays physical key")
+        eq(KeyboardTranslator.directText(keyCode: 0x7B, flags: 0, characters: "\u{F702}", layoutCharacters: nil, isSynthetic: true),
+           nil, "ArrowLeft (AppKit PUA) stays physical key")
+        eq(KeyboardTranslator.directText(keyCode: 0x60, flags: 0, characters: "\u{F708}", layoutCharacters: nil, isSynthetic: false),
+           nil, "F5 (AppKit PUA) stays physical key")
+        // Stale modifier release before sending `txt` releases stuck modifiers without pressing new ones.
+        _ = kb.flagsChanged(keyCode: 0x38, flags: shiftL)
+        eq(kb.releaseModifiers(matching: 0), [KeyEvent("ShiftLeft", false)], "stale Shift released before txt")
+        eq(kb.releaseModifiers(matching: F.shift), [], "releaseModifiers never presses new modifiers")
+        check(kb.isIdle, "idle after directText modifier sync")
     }
 
     section("wheel sign and units") {
