@@ -64,6 +64,8 @@ final class Settings: ObservableObject {
     @Published var pauseWhenInactive: Bool { didSet { d.set(pauseWhenInactive, forKey: InactivePausePolicy.defaultsKey) } }
     /// Origins, most recent first.
     @Published private(set) var hosts: [String] { didSet { d.set(hosts, forKey: "hosts") } }
+    /// User-chosen display order of computers in the Connect list (origins).
+    @Published private(set) var computerOrder: [String] { didSet { d.set(computerOrder, forKey: ComputerOrder.defaultsKey) } }
     /// Names and emoji given to computers here (origin → value). Only this Mac shows them.
     @Published private(set) var names: [String: String] { didSet { d.set(names, forKey: "names") } }
     @Published private(set) var emoji: [String: String] { didSet { d.set(emoji, forKey: "emoji") } }
@@ -83,6 +85,7 @@ final class Settings: ObservableObject {
         keepInMenuBar = d.bool(forKey: MenuBarMode.defaultsKey)
         pauseWhenInactive = d.bool(forKey: InactivePausePolicy.defaultsKey)
         hosts = (d.stringArray(forKey: "hosts") ?? []).filter { (try? HostAddress(parsing: $0)) != nil }
+        computerOrder = ComputerOrder.normalize(d.stringArray(forKey: ComputerOrder.defaultsKey) ?? [])
         names = d.dictionary(forKey: "names") as? [String: String] ?? [:]
         emoji = d.dictionary(forKey: "emoji") as? [String: String] ?? [:]
         if d.object(forKey: "computers") == nil {   // up to 1.4.3 one set for all: it goes to every computer known
@@ -115,6 +118,7 @@ final class Settings: ObservableObject {
 
     func forgetHost(_ origin: String) {
         hosts.removeAll { $0 == origin }
+        computerOrder = ComputerOrder.remove(origin, from: computerOrder)
         label(origin, name: nil, emoji: nil)
         fitOff.remove(origin)
         let prefix = origin + "@"
@@ -149,6 +153,18 @@ final class Settings: ObservableObject {
     func label(_ origin: String, name: String?, emoji e: String?) {
         if names[origin] != name { names[origin] = name }
         if emoji[origin] != e { emoji[origin] = e }
+    }
+
+    /// Persists a drag-and-drop reorder of `origin` onto `target` in the visible computer list.
+    func moveComputer(_ origin: String, to target: String, visible: [String]) {
+        let next = ComputerOrder.move(origin, to: target, visible: visible, stored: computerOrder)
+        if next != computerOrder { computerOrder = next }
+    }
+
+    /// Moves a computer up (`-1`) or down (`+1`) by one slot in the visible computer list.
+    func stepComputer(_ origin: String, by delta: Int, visible: [String]) {
+        let next = ComputerOrder.step(origin, by: delta, visible: visible, stored: computerOrder)
+        if next != computerOrder { computerOrder = next }
     }
 
     /// The emoji and the name to show for a computer: the ones given here, else its own name.
