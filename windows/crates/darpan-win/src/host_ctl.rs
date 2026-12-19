@@ -725,7 +725,7 @@ fn write_autostart_enabled(enabled: bool, host_exe: &Path) -> Result<(), String>
     let res = if enabled {
         let raw_path = host_exe.to_string_lossy();
         let clean_path = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path);
-        let cmd = format!("\"{clean_path}\" --tray");
+        let cmd = format!("\"{clean_path}\" --tray --background");
         let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = unsafe {
             std::slice::from_raw_parts(

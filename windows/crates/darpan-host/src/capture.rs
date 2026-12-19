@@ -1152,6 +1152,7 @@ impl CaptureSource for DxgiCapture {
 pub struct GdiCapture {
     rect: Rect,
     target_hwnd: Option<usize>,
+    draw_cursor: bool,
     prev_bgra: Vec<u8>,
     has_prev: bool,
 }
@@ -1167,9 +1168,18 @@ impl GdiCapture {
                 h: rect.h.max(2),
             },
             target_hwnd: None,
+            draw_cursor: false,
             prev_bgra: Vec::new(),
             has_prev: false,
         })
+    }
+
+    /// Screen capture for the `Winlogon` secure desktop (UAC / Lock Screen) with the Win32
+    /// cursor composited into the frame so remote viewers can see and click UAC prompts.
+    pub fn new_secure_desktop(rect: Rect) -> Result<Self, CaptureError> {
+        let mut cap = Self::new_screen(rect)?;
+        cap.draw_cursor = true;
+        Ok(cap)
     }
 
     /// Captures a specific visible `HWND` via `PrintWindow(..., PW_RENDERFULLCONTENT)` (`#94 §1`).
@@ -1182,6 +1192,7 @@ impl GdiCapture {
                 h: (height as i32).max(2),
             },
             target_hwnd: Some(hwnd_raw),
+            draw_cursor: false,
             prev_bgra: Vec::new(),
             has_prev: false,
         })
@@ -1241,7 +1252,7 @@ impl GdiCapture {
                 )
                 .as_bool()
             } else {
-                BitBlt(
+                let blt_ok = BitBlt(
                     mem_dc,
                     0,
                     0,
@@ -1252,7 +1263,40 @@ impl GdiCapture {
                     self.rect.y,
                     SRCCOPY | CAPTUREBLT,
                 )
-                .is_ok()
+                .is_ok();
+                if blt_ok && self.draw_cursor {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING,
+                        DI_NORMAL, HICON, ICONINFO,
+                    };
+                    let mut ci = CURSORINFO {
+                        cbSize: core::mem::size_of::<CURSORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetCursorInfo(&mut ci).is_ok()
+                        && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+                        && !ci.hCursor.0.is_null()
+                    {
+                        let hicon = HICON(ci.hCursor.0);
+                        let mut hot_x = 0i32;
+                        let mut hot_y = 0i32;
+                        let mut ii = ICONINFO::default();
+                        if GetIconInfo(hicon, &mut ii).is_ok() {
+                            hot_x = ii.xHotspot as i32;
+                            hot_y = ii.yHotspot as i32;
+                            if !ii.hbmMask.0.is_null() {
+                                let _ = DeleteObject(ii.hbmMask.into());
+                            }
+                            if !ii.hbmColor.0.is_null() {
+                                let _ = DeleteObject(ii.hbmColor.into());
+                            }
+                        }
+                        let cx = ci.ptScreenPos.x - self.rect.x - hot_x;
+                        let cy = ci.ptScreenPos.y - self.rect.y - hot_y;
+                        let _ = DrawIconEx(mem_dc, cx, cy, hicon, 0, 0, 0, None, DI_NORMAL);
+                    }
+                }
+                blt_ok
             };
 
             let _ = GdiFlush();
@@ -1327,9 +1371,270 @@ impl CaptureSource for GdiCapture {
     fn backend_name(&self) -> &'static str {
         if self.target_hwnd.is_some() {
             "gdi-printwindow"
+        } else if self.draw_cursor {
+            "gdi-winlogon"
         } else {
             "gdi"
         }
+    }
+}
+
+/// Captures the Windows Secure Desktop (`Winlogon` — UAC prompts and Lock / Sign-in Screen)
+/// from a dedicated, completely windowless thread with zero prior COM / D3D11 / Media Foundation
+/// state.
+///
+/// Running on a fresh isolated thread guarantees `SetThreadDesktop(OpenInputDesktop(...))`
+/// attaches cleanly to `Winlogon` instead of failing with `ERROR_BUSY` on the encoder thread.
+/// Once attached to `Winlogon`, tries DXGI Desktop Duplication first (captures Windows 11 DWM /
+/// XAML `LogonUI` PIN screen & UAC prompts at full speed) and falls back automatically to GDI
+/// `BitBlt` + cursor compositing if DXGI is unavailable on `Winlogon`.
+#[cfg(windows)]
+pub struct SecureDesktopCapture {
+    rect: Rect,
+    state: Arc<(Mutex<SecureCapState>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+struct SecureCapState {
+    latest_pixels: Option<CapturedFrame>,
+    pending_cursors: std::collections::VecDeque<CursorUpdate>,
+    stopped: bool,
+}
+
+#[cfg(windows)]
+impl SecureCapState {
+    fn publish(&mut self, mut frame: CapturedFrame) {
+        if let Some(cur) = frame.cursor.take() {
+            // Preserve every CursorUpdate::Shape definition without clobbering pixel frames.
+            if self.pending_cursors.len() >= 32 {
+                self.pending_cursors.pop_front();
+            }
+            self.pending_cursors.push_back(cur);
+        }
+        if frame.changed {
+            self.latest_pixels = Some(frame);
+        }
+    }
+
+    fn take_next(&mut self, fallback_w: u32, fallback_h: u32) -> Option<CapturedFrame> {
+        if let Some(mut f) = self.latest_pixels.take() {
+            f.cursor = self.pending_cursors.pop_front();
+            return Some(f);
+        }
+        self.pending_cursors.pop_front().map(|cur| CapturedFrame {
+            width: fallback_w,
+            height: fallback_h,
+            stride: 0,
+            bgra: Vec::new(),
+            capture_us: now_us(),
+            changed: false,
+            cursor: Some(cur),
+        })
+    }
+
+    fn has_pending(&self) -> bool {
+        self.latest_pixels.is_some() || !self.pending_cursors.is_empty()
+    }
+}
+
+#[cfg(windows)]
+impl SecureDesktopCapture {
+    pub fn start(
+        monitor_name: String,
+        rect: Rect,
+        cursors: Arc<Mutex<CursorCache>>,
+    ) -> Self {
+        let clamped = Rect {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w.max(2),
+            h: rect.h.max(2),
+        };
+        let state = Arc::new((
+            Mutex::new(SecureCapState {
+                latest_pixels: None,
+                pending_cursors: std::collections::VecDeque::new(),
+                stopped: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let st_bg = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("darpan-winlogon-cap".into())
+            .spawn(move || {
+                // Attach this brand-new windowless thread to `Winlogon` BEFORE initializing DXGI or GDI.
+                let _ = crate::service::sync_thread_to_input_desktop();
+
+                // Prefer DXGI Desktop Duplication on `Winlogon` (captures Windows 11 XAML LogonUI
+                // PIN screen & DWM UAC prompts natively); fall back to GDI BitBlt + cursor.
+                let mut dxgi: Option<DxgiCapture> = if monitor_name != "all" {
+                    DxgiCapture::open_for_output(&monitor_name, Arc::clone(&cursors)).ok()
+                } else {
+                    None
+                };
+                let mut gdi = GdiCapture::new_secure_desktop(clamped).ok();
+                let mut empty_dxgi_polls: u32 = 0;
+                let mut has_sent_any = false;
+                let mut last_gen = crate::service::desktop_switch_gen();
+
+                loop {
+                    {
+                        let guard = st_bg.0.lock().unwrap();
+                        if guard.stopped {
+                            break;
+                        }
+                    }
+
+                    if let Some(ref mut d) = dxgi {
+                        match d.next_frame(33) {
+                            Ok(Some(f)) => {
+                                if f.changed || f.cursor.is_some() {
+                                    empty_dxgi_polls = 0;
+                                    if f.changed {
+                                        has_sent_any = true;
+                                    }
+                                    let mut guard = st_bg.0.lock().unwrap();
+                                    guard.publish(f);
+                                    st_bg.1.notify_all();
+                                }
+                                continue;
+                            }
+                            Ok(None) => {
+                                if !has_sent_any {
+                                    empty_dxgi_polls = empty_dxgi_polls.saturating_add(1);
+                                    if empty_dxgi_polls >= 3 {
+                                        // Static UAC / Lock screen right after switch: send a one-shot
+                                        // GDI snapshot on this Winlogon thread so the viewer sees it immediately.
+                                        empty_dxgi_polls = 0;
+                                        if let Some(ref mut g) = gdi {
+                                            if let Ok(bgra) = g.grab_once() {
+                                                let width = clamped.w as u32;
+                                                let height = clamped.h as u32;
+                                                has_sent_any = true;
+                                                let frame = CapturedFrame {
+                                                    width,
+                                                    height,
+                                                    stride: (width as usize) * 4,
+                                                    bgra,
+                                                    capture_us: now_us(),
+                                                    changed: true,
+                                                    cursor: None,
+                                                };
+                                                let mut guard = st_bg.0.lock().unwrap();
+                                                guard.publish(frame);
+                                                st_bg.1.notify_all();
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(_) => {
+                                // DXGI lost access or unsupported on Winlogon: drop DXGI and use GDI.
+                                dxgi = None;
+                            }
+                        }
+                    }
+
+                    // GDI fallback path on Winlogon (BitBlt + cursor compositing at ~30 fps).
+                    let cur_gen = crate::service::desktop_switch_gen();
+                    if cur_gen != last_gen {
+                        let _ = crate::service::sync_thread_to_input_desktop();
+                        last_gen = cur_gen;
+                    }
+                    if let Some(ref mut g) = gdi {
+                        match g.grab_once() {
+                            Ok(bgra) => {
+                                let capture_us = now_us();
+                                let changed = !has_sent_any
+                                    || !g.has_prev
+                                    || !frames_equal_u64(&g.prev_bgra, &bgra);
+                                if changed {
+                                    g.prev_bgra = bgra.clone();
+                                    g.has_prev = true;
+                                    has_sent_any = true;
+                                    let width = clamped.w as u32;
+                                    let height = clamped.h as u32;
+                                    let frame = CapturedFrame {
+                                        width,
+                                        height,
+                                        stride: (width as usize) * 4,
+                                        bgra,
+                                        capture_us,
+                                        changed: true,
+                                        cursor: None,
+                                    };
+                                    let mut guard = st_bg.0.lock().unwrap();
+                                    guard.publish(frame);
+                                    st_bg.1.notify_all();
+                                }
+                            }
+                            Err(_) => {
+                                let _ = crate::service::sync_thread_to_input_desktop();
+                            }
+                        }
+                    }
+
+                    let guard = st_bg.0.lock().unwrap();
+                    if guard.stopped {
+                        break;
+                    }
+                    let _ = st_bg
+                        .1
+                        .wait_timeout(guard, std::time::Duration::from_millis(33));
+                }
+            })
+            .ok();
+        Self {
+            rect: clamped,
+            state,
+            worker,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SecureDesktopCapture {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.0.lock().unwrap();
+            guard.stopped = true;
+            self.state.1.notify_all();
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl CaptureSource for SecureDesktopCapture {
+    fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>, CaptureError> {
+        let (w, h) = self.dimensions();
+        let mut guard = self.state.0.lock().unwrap();
+        if let Some(f) = guard.take_next(w, h) {
+            return Ok(Some(f));
+        }
+        if guard.stopped || timeout_ms == 0 {
+            return Ok(None);
+        }
+        let (mut guard, _) = self
+            .state
+            .1
+            .wait_timeout_while(guard, std::time::Duration::from_millis(timeout_ms as u64), |s| {
+                !s.stopped && !s.has_pending()
+            })
+            .unwrap();
+        Ok(guard.take_next(w, h))
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.rect.w as u32, self.rect.h as u32)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "winlogon"
     }
 }
 

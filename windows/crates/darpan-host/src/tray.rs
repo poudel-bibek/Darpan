@@ -6,10 +6,46 @@ use std::sync::Arc;
 
 use crate::session::HostHub;
 
+/// Checks whether another `darpan-host.exe` tray instance (per-user or Windows Service worker)
+/// is already running in this desktop session. When found and `show_window` is true, asks it to
+/// pop its status window to the foreground (allowed across UIPI via `ChangeWindowMessageFilterEx`).
+#[cfg(windows)]
+pub fn signal_existing_tray_instance(show_window: bool) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
+        RegisterWindowMessageW,
+    };
+    use windows_core::{w, PCWSTR};
+
+    unsafe {
+        let Ok(existing) = FindWindowW(w!("DarpanHostTrayWindow"), PCWSTR::null()) else {
+            return false;
+        };
+        if show_window {
+            let show_msg = RegisterWindowMessageW(w!("DarpanHostShowWindow"));
+            if show_msg != 0 {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(existing, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                let _ = PostMessageW(Some(existing), show_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn signal_existing_tray_instance(_show_window: bool) -> bool {
+    false
+}
+
 /// Runs the native Win32 tray icon, minimal setup/status window, and WTS/desktop-switch message
 /// loop (blocking at 0% idle CPU inside `GetMessageW`) until Quit or `hub.request_shutdown()`.
 #[cfg(windows)]
-pub fn run_tray_loop(hub: Arc<HostHub>) {
+pub fn run_tray_loop(hub: Arc<HostHub>, show_on_start: bool) {
     use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -97,6 +133,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
     static LOGIN_PENDING: AtomicBool = AtomicBool::new(false);
     static SERVICE_OP_PENDING: AtomicBool = AtomicBool::new(false);
     static WM_TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static WM_SHOW_STATUS_WINDOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     fn can_manage_host() -> bool {
         !crate::service::is_running_as_system() || crate::service::is_console_user_admin()
@@ -111,6 +148,8 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         pw_lbl: HWND,
         copy_pw_btn: HWND,
         gen_pw_btn: HWND,
+        service_lbl: HWND,
+        service_btn: HWND,
         quit_btn: HWND,
         viewers_lbl: HWND,
         font_body: HFONT,
@@ -422,6 +461,49 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         let _ = EnableWindow(ui.gen_pw_btn, admin_ok);
         let _ = EnableWindow(ui.quit_btn, admin_ok);
 
+        let running_as_svc = crate::service::is_running_as_system();
+        let svc_running = running_as_svc || crate::service::is_service_starting_or_running();
+        let svc_installed = svc_running || crate::service::is_service_installed();
+        let svc_pending = SERVICE_OP_PENDING.load(Ordering::Acquire);
+        let (svc_status, svc_btn_label, svc_btn_enabled) = if svc_pending {
+            (
+                "Updating Windows Service — approve UAC if shown…",
+                "Working…",
+                false,
+            )
+        } else if running_as_svc {
+            (
+                "Active (Windows Service) — Admin, UAC & Lock Screen enabled.",
+                if admin_ok {
+                    "Turn off Service"
+                } else {
+                    "Admin required"
+                },
+                admin_ok,
+            )
+        } else if svc_running {
+            (
+                "Windows Service is starting elevated host…",
+                "Turn off Service",
+                admin_ok,
+            )
+        } else if svc_installed {
+            (
+                "Service installed but stopped — running in standard mode.",
+                "Turn off Service",
+                admin_ok,
+            )
+        } else {
+            (
+                "Off (standard mode) — Admin & UAC prompts are blocked.",
+                "Enable Admin & UAC",
+                admin_ok,
+            )
+        };
+        set_text(ui.service_lbl, svc_status);
+        set_text(ui.service_btn, svc_btn_label);
+        let _ = EnableWindow(ui.service_btn, svc_btn_enabled);
+
         let count = state.hub.session_count();
         let viewers_text = if count == 0 {
             "Connected viewers: 0 · Closing this window keeps Darpan Host running in the tray."
@@ -477,7 +559,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             left: 0,
             top: 0,
             right: sc(464),
-            bottom: sc(356),
+            bottom: sc(442),
         };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, ex_style, dpi as u32);
         let win_w = rc.right - rc.left;
@@ -546,10 +628,11 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             let pad = sc(20);
             let inner_w = sc(424);
 
+            let title_str = to_wide(&format!("Darpan Host {}", crate::HOST_VERSION));
             let title = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
-                w!("Share this PC with Darpan"),
+                PCWSTR(title_str.as_ptr()),
                 WS_CHILD | WS_VISIBLE,
                 pad,
                 sc(16),
@@ -571,7 +654,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 pad,
                 sc(46),
                 inner_w,
-                sc(52),
+                sc(44),
                 Some(hwnd),
                 None,
                 Some(hinst.into()),
@@ -586,7 +669,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("Address"),
                 WS_CHILD | WS_VISIBLE,
                 pad,
-                sc(104),
+                sc(96),
                 inner_w,
                 sc(18),
                 Some(hwnd),
@@ -606,7 +689,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                     | WS_BORDER
                     | WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
                 pad,
-                sc(124),
+                sc(116),
                 sc(314),
                 sc(26),
                 Some(hwnd),
@@ -623,7 +706,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("Copy"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad + sc(322),
-                sc(123),
+                sc(115),
                 sc(102),
                 sc(28),
                 Some(hwnd),
@@ -640,7 +723,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("Sign in with Tailscale"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 pad,
-                sc(158),
+                sc(150),
                 inner_w,
                 sc(32),
                 Some(hwnd),
@@ -657,7 +740,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("Password (paste once when connecting from another device)"),
                 WS_CHILD | WS_VISIBLE,
                 pad,
-                sc(202),
+                sc(192),
                 inner_w,
                 sc(18),
                 Some(hwnd),
@@ -676,7 +759,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(0x0200), // SS_CENTERIMAGE
                 pad,
-                sc(222),
+                sc(212),
                 sc(216),
                 sc(26),
                 Some(hwnd),
@@ -693,7 +776,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("Copy password"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad + sc(224),
-                sc(221),
+                sc(211),
                 sc(106),
                 sc(28),
                 Some(hwnd),
@@ -710,7 +793,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("New"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad + sc(336),
-                sc(221),
+                sc(211),
                 sc(88),
                 sc(28),
                 Some(hwnd),
@@ -721,13 +804,64 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             .ok()?;
             apply_font(gen_pw_btn, font_body);
 
+            let service_hdr = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Admin, UAC & Lock Screen"),
+                WS_CHILD | WS_VISIBLE,
+                pad,
+                sc(250),
+                inner_w,
+                sc(18),
+                Some(hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .ok()?;
+            apply_font(service_hdr, font_body);
+
+            let service_lbl = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Checking service status…"),
+                WS_CHILD | WS_VISIBLE,
+                pad,
+                sc(270),
+                sc(266),
+                sc(44),
+                Some(hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .ok()?;
+            apply_font(service_lbl, font_body);
+
+            let service_btn = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Enable Admin & UAC"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                pad + sc(274),
+                sc(272),
+                sc(150),
+                sc(30),
+                Some(hwnd),
+                Some(HMENU(ID_SERVICE_MODE as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .ok()?;
+            apply_font(service_btn, font_body);
+
             let viewers_lbl = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
                 w!("Connected viewers: 0"),
                 WS_CHILD | WS_VISIBLE,
                 pad,
-                sc(260),
+                sc(326),
                 inner_w,
                 sc(36),
                 Some(hwnd),
@@ -744,7 +878,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("Hide to tray"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad,
-                sc(308),
+                sc(386),
                 sc(120),
                 sc(30),
                 Some(hwnd),
@@ -761,7 +895,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 w!("Quit Darpan Host"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 pad + sc(294),
-                sc(308),
+                sc(386),
                 sc(130),
                 sc(30),
                 Some(hwnd),
@@ -781,6 +915,8 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                 pw_lbl,
                 copy_pw_btn,
                 gen_pw_btn,
+                service_lbl,
+                service_btn,
                 quit_btn,
                 viewers_lbl,
                 font_body,
@@ -850,6 +986,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         _thread: u32,
         _time: u32,
     ) {
+        crate::service::notify_desktop_switched();
         let ptr = TRAY_HUB_PTR.load(Ordering::Acquire) as *const HostHub;
         if ptr.is_null() {
             return;
@@ -996,6 +1133,13 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
             }
             return LRESULT(0);
         }
+        let show_msg = WM_SHOW_STATUS_WINDOW.load(Ordering::Acquire);
+        if show_msg != 0 && msg == show_msg {
+            if !state_ptr.is_null() {
+                show_status_window(&*state_ptr);
+            }
+            return LRESULT(0);
+        }
         match msg {
             WM_TRAY_ICON => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
@@ -1112,6 +1256,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
                             let data_dir = hub.cfg.data_dir.clone();
                             let running_as_sys = crate::service::is_running_as_system();
                             let installed = running_as_sys || crate::service::is_service_installed();
+                            refresh_status_window(st);
                             let hub_c = Arc::clone(hub);
                             std::thread::spawn(move || {
                                 if running_as_sys {
@@ -1222,6 +1367,11 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         if tb_created != 0 {
             let _ = ChangeWindowMessageFilterEx(hwnd, tb_created, MSGFLT_ALLOW, None);
         }
+        let show_win_msg = RegisterWindowMessageW(w!("DarpanHostShowWindow"));
+        WM_SHOW_STATUS_WINDOW.store(show_win_msg, Ordering::Release);
+        if show_win_msg != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, show_win_msg, MSGFLT_ALLOW, None);
+        }
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_ICON, MSGFLT_ALLOW, None);
 
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
@@ -1277,6 +1427,9 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
         refresh_status_window(&state);
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        if show_on_start {
+            show_status_window(&*state_ptr);
+        }
 
         // Zero-Hz idle bridge: forward shutdown & ctl state changes to the Win32 message loop,
         // and show the onboarding window once after 4 s if still not signed into Tailscale.
@@ -1343,7 +1496,7 @@ pub fn run_tray_loop(hub: Arc<HostHub>) {
 }
 
 #[cfg(not(windows))]
-pub fn run_tray_loop(hub: Arc<HostHub>) {
+pub fn run_tray_loop(hub: Arc<HostHub>, _show_on_start: bool) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();

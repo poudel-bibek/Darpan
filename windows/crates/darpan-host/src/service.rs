@@ -35,7 +35,20 @@ pub const SERVICE_DESCRIPTION: &str =
 #[cfg(windows)]
 const EXPECTED_NET_SHA256: Option<&str> = option_env!("DARPAN_EXPECTED_NET_SHA256");
 
-/// Active Win32 input desktop state returned by [`sync_thread_to_input_desktop`].
+/// Monotonic counter incremented whenever a Win32 desktop switch (`Default` <-> `Winlogon`)
+/// is observed, letting windowless capture/input workers re-sync without per-event syscalls.
+static DESKTOP_SWITCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn notify_desktop_switched() {
+    DESKTOP_SWITCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+pub fn desktop_switch_gen() -> u64 {
+    DESKTOP_SWITCH_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Active Win32 input desktop state returned by [`query_input_desktop`] and
+/// [`sync_thread_to_input_desktop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputDesktop {
     Default,
@@ -490,8 +503,18 @@ pub fn is_service_running() -> bool {
 }
 
 #[cfg(not(windows))]
+pub fn is_service_starting_or_running() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub fn is_foreground_window_elevated() -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn query_input_desktop() -> InputDesktop {
+    InputDesktop::Default
 }
 
 #[cfg(not(windows))]
@@ -1368,6 +1391,13 @@ mod win_impl {
         query_service_state() == Some(SERVICE_RUNNING.0)
     }
 
+    pub fn is_service_starting_or_running() -> bool {
+        matches!(
+            query_service_state(),
+            Some(s) if s == SERVICE_START_PENDING.0 || s == SERVICE_RUNNING.0
+        )
+    }
+
     /// Detects whether the current foreground window belongs to an elevated (or higher-integrity
     /// protected) process, which triggers Windows UIPI input blocking for per-user hosts.
     pub fn is_foreground_window_elevated() -> bool {
@@ -1451,15 +1481,46 @@ mod win_impl {
         };
     }
 
+    /// Opens the currently active input desktop with the highest available access rights
+    /// (`MAXIMUM_ALLOWED`, falling back to full desktop rights and minimal switch/IO rights)
+    /// so `SetThreadDesktop`, `BitBlt`, and `SendInput` work reliably on both `Default` and
+    /// `Winlogon` (UAC / Lock Screen).
+    unsafe fn open_active_input_desktop() -> Option<HDESK> {
+        // MAXIMUM_ALLOWED (0x0200_0000), DESKTOP_ALL_ACCESS (0x000F_01FF), READ|WRITE|SWITCH (0x0181).
+        for mask in [0x0200_0000u32, 0x000F_01FFu32, 0x0181u32] {
+            if let Ok(h) = OpenInputDesktop(Default::default(), false, DESKTOP_ACCESS_FLAGS(mask)) {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    /// Read-only probe of the active Win32 input desktop (`Default` vs `Secure`/`Winlogon`).
+    /// Does NOT call `SetThreadDesktop`, so it is safe to call from any thread (including
+    /// threads owning DXGI / COM / Media Foundation encoder objects).
+    pub fn query_input_desktop() -> InputDesktop {
+        unsafe {
+            let Some(h_in) = open_active_input_desktop() else {
+                return InputDesktop::Unavailable;
+            };
+            let name = desktop_name(h_in).filter(|n| !n.is_empty());
+            let _ = CloseDesktop(h_in);
+            match name {
+                Some(n) if n.eq_ignore_ascii_case("Default") => InputDesktop::Default,
+                Some(_) => InputDesktop::Secure,
+                None => InputDesktop::Unavailable,
+            }
+        }
+    }
+
     /// Attaches the current windowless worker thread to the active Win32 input desktop
     /// (`Default` vs `Winlogon` for UAC / Lock Screen) without leaking `HDESK` handles.
     ///
-    /// SAFETY: Must ONLY be called on dedicated worker threads that own zero HWNDs or hooks.
+    /// SAFETY: Must ONLY be called on dedicated worker threads that own zero HWNDs, hooks,
+    /// or COM/D3D/Media Foundation objects (otherwise `SetThreadDesktop` fails with `ERROR_BUSY`).
     pub fn sync_thread_to_input_desktop() -> InputDesktop {
-        // DESKTOP_READOBJECTS (0x0001) | DESKTOP_WRITEOBJECTS (0x0080) | DESKTOP_SWITCHDESKTOP (0x0100)
-        const ACCESS: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(0x0181);
         unsafe {
-            let Ok(h_in) = OpenInputDesktop(Default::default(), false, ACCESS) else {
+            let Some(h_in) = open_active_input_desktop() else {
                 return InputDesktop::Unavailable;
             };
             let Some(in_name) = desktop_name(h_in).filter(|n| !n.is_empty()) else {
@@ -2413,7 +2474,8 @@ mod win_impl {
 pub use win_impl::{
     active_console_user_desktop, active_console_user_home, install_service,
     is_console_user_admin, is_foreground_window_elevated, is_running_as_admin,
-    is_running_as_system, is_service_installed, is_service_running, open_url_as_console_user,
+    is_running_as_system, is_service_installed, is_service_running,
+    is_service_starting_or_running, open_url_as_console_user, query_input_desktop,
     request_elevated_service_install, request_elevated_service_uninstall, run_service_dispatcher,
     send_sas_if_system, signal_service_stop, stop_service_if_running,
     sync_thread_to_input_desktop, uninstall_service,
