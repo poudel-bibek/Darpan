@@ -21,6 +21,17 @@
     <h1>Changelog</h1>
     <p class="lede">What's new in Darpan. Desktop apps update themselves.</p>
   </header>
+  <article class="release" id="v2.2.0">
+    <h2>Windows Admin &amp; UAC Service Mode, 60&nbsp;fps Pacing &amp; Mac Menu Bar Icon</h2>
+    <p class="meta"><b>Version 2.2.0</b> · <time datetime="2026-12-18">December 18, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.2.0">Downloads</a></p>
+    <p class="intro">Adds optional Windows Service mode so remote viewers can control Administrator windows, UAC prompts, and the Windows lock/sign-in screen without ever getting locked out, fixes Windows 60&nbsp;fps frame pacing, and refines the Mac menu bar icon.</p>
+    <ul>
+      <li><b>Optional Windows Service mode (Admin, UAC &amp; Lock Screen):</b> toggle <em>Admin &amp; UAC access (Windows Service)</em> directly from the Darpan Host system tray to run Darpan Host as a hardened <code>LocalSystem</code> service installed under <code>Program Files\Darpan\service</code> — enabling full mouse/keyboard control over elevated Administrator apps (Task Manager, Windows Features, installers), UAC Secure Desktop prompts, and the Windows lock/sign-in screen (including remote Ctrl+Alt+Del via <code>SendSAS</code>), while running file transfers strictly under the signed-in console user's account.</li>
+      <li><b>Instant UIPI notice in per-user mode:</b> if you run Darpan Host without Windows Service mode and an Administrator window takes focus, connected viewers immediately see a clear warning instead of silent dropped clicks.</li>
+      <li><b>True 60&nbsp;fps Windows pacing &amp; display wake:</b> measures frame cadence before capture+encode with 1&nbsp;ms timer resolution while streaming (released at 0&nbsp;% idle when paused/disconnected), keeps the Windows monitor awake during active sessions, and fixes a rapid pause/resume stream-ID announcement race.</li>
+      <li><b>Mac minimal menu bar icon:</b> replaces the generic icon with a crisp lotus-mirror template silhouette tailored for macOS light and dark menu bars.</li>
+    </ul>
+  </article>
   <article class="release" id="v2.1.2">
     <h2>Rock-solid Mac → Windows, Mac Menu Bar mode &amp; Background Pause</h2>
     <p class="meta"><b>Version 2.1.2</b> · <time datetime="2026-12-18">December 18, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.1.2">Downloads</a></p>
