@@ -20,7 +20,7 @@
   #error "MyEdition must be 'full' or 'host'"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.2"
+  #define MyAppVersion "2.2.3"
 #endif
 #ifndef MyArch
   #define MyArch "x64"

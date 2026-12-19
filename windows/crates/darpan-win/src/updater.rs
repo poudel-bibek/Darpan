@@ -29,7 +29,7 @@ pub fn current_version() -> &'static str {
 pub fn current_build() -> u64 {
     option_env!("DARPAN_BUILD")
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(18)
+        .unwrap_or(19)
 }
 
 pub fn expected_installer_asset() -> &'static str {

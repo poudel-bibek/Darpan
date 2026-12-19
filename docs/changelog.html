@@ -21,6 +21,16 @@
     <h1>Changelog</h1>
     <p class="lede">What's new in Darpan. Desktop apps update themselves.</p>
   </header>
+  <article class="release" id="v2.2.3">
+    <h2>Seamless Windows UAC, Lock Screen &amp; Host UX</h2>
+    <p class="meta"><b>Version 2.2.3</b> · <time datetime="2026-12-19">December 19, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.2.3">Downloads</a></p>
+    <p class="intro">Fixes Windows UAC prompt and post-restart PIN / Lock Screen streaming, eliminates dropped clicks under fast mouse motion in Windows Service mode, and makes enabling Admin &amp; UAC access one click.</p>
+    <ul>
+      <li><b>Reliable UAC &amp; Windows 11 Sign-In Screen streaming (Windows Host):</b> captures the <code>Winlogon</code> secure desktop from a dedicated windowless thread (DXGI Desktop Duplication first with automatic GDI + cursor fallback) so UAC prompts and post-restart PIN / Lock screens stream cleanly and upgrade right back to 60 fps DXGI when dismissed.</li>
+      <li><b>Never drop clicks in Windows Service mode:</b> coalesces rapid mouse moves in the <code>LocalSystem</code> input worker so clicks, keys, and scrolls stay strictly ordered and lightweight even on older laptops.</li>
+      <li><b>One-click Admin &amp; UAC UX:</b> clicking <em>Darpan Host</em> in the Start Menu now always brings up the Host window (even when already running as a Windows Service) with a visible <em>Enable Admin &amp; UAC</em> button inside. The Host-Only installer now enables Windows Service mode by default, upgrades existing services cleanly, and removes the service on uninstall.</li>
+    </ul>
+  </article>
   <article class="release" id="v2.2.2">
     <h2>Drag-to-Reorder Computers on Mac</h2>
     <p class="meta"><b>Version 2.2.2</b> · <time datetime="2026-12-19">December 19, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.2.2">Downloads</a></p>
