@@ -167,6 +167,18 @@ final class Settings: ObservableObject {
         if next != computerOrder { computerOrder = next }
     }
 
+    /// Once the user has established a custom order, appends newly encountered origins in first-seen
+    /// order so later discovery scans never jump them around.
+    func rememberDiscoveredOrder(_ origins: [String]) {
+        guard !computerOrder.isEmpty else { return }
+        var next = computerOrder
+        var seen = Set(next)
+        for origin in origins where !origin.isEmpty && seen.insert(origin).inserted {
+            next.append(origin)
+        }
+        if next != computerOrder { computerOrder = next }
+    }
+
     /// The emoji and the name to show for a computer: the ones given here, else its own name.
     func title(_ origin: String, original: String) -> String {
         ComputerLabel.title(name: names[origin], emoji: emoji[origin], original: original)

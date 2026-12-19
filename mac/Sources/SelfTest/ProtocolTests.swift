@@ -420,16 +420,20 @@ func protocolTests() {
         eq(ComputerOrder.apply([a, b, c, d], id: { $0 }, order: [c, a]), [c, a, b, d],
            "ordered origins come first, newly discovered append in original order")
 
-        // Moving bottom item to top persists full visible order.
+        // Moving bottom item to top and top item downward both persist full visible order.
         let moved = ComputerOrder.move(d, to: a, visible: [a, b, c, d], stored: [])
         eq(moved, [d, a, b, c], "move delta to top")
         eq(ComputerOrder.apply([a, b, c, d], id: { $0 }, order: moved), [d, a, b, c], "apply persisted order")
+        eq(ComputerOrder.move(a, to: c, visible: [a, b, c, d], stored: [a, b, c, d]), [b, c, a, d], "move downward (from < to)")
 
         // Moving when an offline computer (b) is temporarily absent preserves b's relative slot.
         let withHidden = ComputerOrder.move(c, to: d, visible: [d, a, c], stored: [d, b, a, c])
         eq(withHidden, [c, b, d, a], "hidden computer keeps its slot while visible ones reorder")
         eq(ComputerOrder.apply([a, b, c, d], id: { $0 }, order: withHidden), [c, b, d, a],
            "returning offline computer lands back in its slot")
+        let e = "https://echo.example.ts.net"
+        eq(ComputerOrder.move(e, to: a, visible: [a, c, e], stored: [a, b, c]), [e, b, a, c],
+           "moving newly discovered computer ahead of hidden computer preserves hidden slot")
 
         // Context-menu step up/down and boundary clamping.
         eq(ComputerOrder.step(b, by: -1, visible: [a, b, c], stored: [a, b, c]), [b, a, c], "step up")

@@ -116,14 +116,16 @@ final class Discovery: ObservableObject {
     func move(_ origin: String, to target: String) {
         let visible = computers.map(\.origin)
         settings.moveComputer(origin, to: target, visible: visible)
-        computers = ComputerOrder.apply(computers, id: \.origin, order: settings.computerOrder)
+        let next = ComputerOrder.apply(computers, id: \.origin, order: settings.computerOrder)
+        if next != computers { computers = next }
     }
 
     /// Moves `origin` up (`-1`) or down (`+1`) one slot synchronously and persists it.
     func step(_ origin: String, by delta: Int) {
         let visible = computers.map(\.origin)
         settings.stepComputer(origin, by: delta, visible: visible)
-        computers = ComputerOrder.apply(computers, id: \.origin, order: settings.computerOrder)
+        let next = ComputerOrder.apply(computers, id: \.origin, order: settings.computerOrder)
+        if next != computers { computers = next }
     }
 
     /// Found hosts first (online), then remembered ones; each origin once, respecting saved order.
@@ -140,6 +142,7 @@ final class Discovery: ObservableObject {
             list.append(Computer(origin: origin, name: name, online: online.contains(origin)))
         }
         list = ComputerOrder.apply(list, id: \.origin, order: settings.computerOrder)
+        settings.rememberDiscoveredOrder(list.map(\.origin))
         if list != computers { computers = list }
     }
 }

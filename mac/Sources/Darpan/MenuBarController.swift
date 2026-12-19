@@ -75,6 +75,10 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
                 self?.closePopover()
                 self?.onQuit()
             }
+        }, onDraggingChanged: { [weak self] dragging in
+            // Keep the menu bar popover open while dragging to reorder rows; restore transient
+            // auto-dismiss as soon as the drag session ends or cancels.
+            self?.popover?.behavior = dragging ? .applicationDefined : .transient
         })
         let hostVC = NSHostingController(rootView: view)
         hostVC.sizingOptions = [.preferredContentSize]
