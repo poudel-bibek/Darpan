@@ -21,6 +21,15 @@
     <h1>Changelog</h1>
     <p class="lede">What's new in Darpan. Desktop apps update themselves.</p>
   </header>
+  <article class="release" id="v2.2.4">
+    <h2>Instant Space Resume &amp; Glitch-Free Linux Resizing</h2>
+    <p class="meta"><b>Version 2.2.4</b> · <time datetime="2026-12-20">December 20, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.2.4">Downloads</a></p>
+    <p class="intro">Eliminates the brief shrink-to-corner and resize jerk when switching back to a Linux session after stepping away from the viewer window.</p>
+    <ul>
+      <li><b>Keep fitted resolution while connected (Linux host):</b> pausing a connected viewer (e.g., switching macOS Spaces or focusing another app) no longer reverts the Linux display back to native resolution after 5 minutes; the display stays fitted until disconnect and resumes immediately without re-running <code>xrandr</code>.</li>
+      <li><b>Glitch-free GNOME rescaling:</b> pauses capture during live resolution/scale fits and waits briefly for GNOME Shell and windows to finish rescaling before streaming the first frame, preventing half-resized top-left frames and black margins.</li>
+    </ul>
+  </article>
   <article class="release" id="v2.2.3">
     <h2>Seamless Windows UAC, Lock Screen &amp; Host UX</h2>
     <p class="meta"><b>Version 2.2.3</b> · <time datetime="2026-12-19">December 19, 2026</time> · <a href="https://github.com/poudel-bibek/Darpan/releases/tag/v2.2.3">Downloads</a></p>
