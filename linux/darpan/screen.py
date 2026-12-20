@@ -368,9 +368,13 @@ class Screen:
         else:
             await _xrandr(self.display, "--output", name, "--mode", mode[0], "--scale-from", "%dx%d" % (w, h + 2 if step else h))
 
+    @staticmethod
+    def valid_fit(w, h, scale):
+        return scale in FIT_SCALES and 640 <= w <= 16384 and 480 <= h <= 16384
+
     def is_fitted_to(self, w, h, scale):
         """True when the desktop is already fitted to `(w, h, scale)` (after FIT_MAX/even clamping)."""
-        if scale not in FIT_SCALES or not (640 <= w <= 16384 and 480 <= h <= 16384):
+        if not self.valid_fit(w, h, scale):
             return False
         k = min(1.0, FIT_MAX / max(w, h))
         return self.fitted == [int(w * k) // 2 * 2, int(h * k) // 2 * 2, scale]
