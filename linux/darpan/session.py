@@ -59,8 +59,8 @@ NEED_MIB = {"gpu": 512, "nvenc": 192, "444": 256}   # free GPU memory before Mor
                                                     # all, or 4:4:4 is tried again
 RECHECK_S = 30.0                            # how often, while one of them is off for lack of it
 RESTORE_AFTER_S = 10.0                      # the resolution goes back this long after the last viewer leaves
-PAUSED_RESTORE_S = 300.0                    # ... or stops watching (its window hidden or covered: a while elsewhere
-                                            # on the viewer's computer keeps it, as each switch rearranges the desktop)
+PAUSED_RESTORE_S = None                     # keep fitted resolution while a viewer stays connected (e.g. another Space);
+                                            # set to seconds to restore during long pauses instead
 
 
 class RateControl:
@@ -179,6 +179,7 @@ class Session:
         self.authed = False
         self.gone = False                 # closed (_close runs once)
         self.wants = False                # the viewer shows the picture: between its start and its stop
+        self.ever_watched = False         # started watching at least once (holds resolution while paused)
         # video
         self.cap = None
         self.stream_id = 0
@@ -189,6 +190,7 @@ class Session:
         self._start_gen = 0
         self.params = None
         self.paused_at = None
+        self._fit_paused = False          # temporarily muted while screen.fit() changes resolution/scale
         self.inflight = {}
         self.window = 4
         self.withhold = 0
@@ -488,6 +490,7 @@ class Session:
         restore_job = None
         if not self.wants:
             self.wants = True
+            self.ever_watched = True
             restore_job = self.hub.started_watching(self)
         if restore_job is not None and self.hub.needs_resolution_restore(self):
             # Sequence remembered/pending resolution restore before the first capture starts, so
@@ -628,6 +631,7 @@ class Session:
         self.inflight.clear()
         self.wd_after = 3.0
         self.paused_at = None
+        self._fit_paused = False
         mine = []
 
         def current(fn):            # a replaced capture's queued frames and events are stale
@@ -649,6 +653,7 @@ class Session:
             await self._stop_capture_locked()
 
     async def _stop_capture_locked(self):
+        self._fit_paused = False
         cap, self.cap = self.cap, None
         if cap:
             await cap.stop()
@@ -691,7 +696,7 @@ class Session:
                            "by itself when there's room.")
 
     def _cap_frame(self, flags, ts, cap_us, enc_us, data):
-        if self.paused_at is not None or self.ws.closed:
+        if self.paused_at is not None or self._fit_paused or self.ws.closed:
             return
         seq = self.seq
         self.seq = (seq + 1) & 0xFFFFFFFF
@@ -1137,6 +1142,7 @@ class Hub:
         self._restoring = None            # the pending put-it-back, after the last viewer left ...
         self._restore_at = 0.0            # ... at this time (each departure pushes it out)
         self._restore_wake = asyncio.Event()   # ... or brings it in: the waiting looks at the new time
+        self._force_restore = False       # shutdown restore bypasses connected-viewer hold
         self.unauthed_by = collections.Counter()
         self.audio_ok = audio.available()
         self.audio_pre_skip = None
@@ -1345,6 +1351,11 @@ class Hub:
     def watchers(self):
         return {s for s in self.sessions if s.watching}
 
+    def holders(self):
+        """Connected sessions that have watched at least once (a hidden background reconnect that
+        never started watching does not hold another viewer's resolution)."""
+        return {s for s in self.sessions if s.watching or getattr(s, "ever_watched", False)}
+
     def started_watching(self, session):
         """A viewer shows the picture (again): its resolution, if it's the only one watching."""
         return self.job(self.restore_resolution(session))
@@ -1353,18 +1364,27 @@ class Hub:
         """True when restore_resolution(session) may change the screen before the first capture should start."""
         if self.login_screen or self.watchers() != {session}:
             return False
-        if self._saved_resolutions().get(_kind(session)):
+        mode = self._saved_resolutions().get(_kind(session))
+        if mode:
+            if (isinstance(mode, dict) and isinstance(mode.get("fit"), list) and len(mode["fit"]) == 2
+                    and getattr(self.screen, "is_fitted_to", None)):
+                try:
+                    if self.screen.is_fitted_to(int(mode["fit"][0]), int(mode["fit"][1]), int(mode["scale"])):
+                        return False
+                except (ValueError, TypeError, KeyError):
+                    pass
             return True
         return bool(self._restoring and not self._restoring.done() and os.path.exists(self.screen.state_file))
 
     def stopped_watching(self):
-        """A viewer hid its window: once nobody watches for a while, the desktop goes back to its own resolution."""
-        if not self.watchers():
+        """A viewer hid its window: keep its fitted resolution while it stays connected unless
+        PAUSED_RESTORE_S is configured, so switching Spaces never triggers a resize jerk."""
+        if PAUSED_RESTORE_S is not None and not self.watchers():
             self._restore_soon(PAUSED_RESTORE_S)
 
     async def session_ended(self, now=False):
-        """A viewer left: with nobody left watching, the resolution goes back a little later, or with `now` (the host
-        is stopping and a pending restore would be cancelled with it), at once."""
+        """A viewer left: with nobody left holding the resolution, it goes back a little later, or
+        with `now` (the host is stopping and a pending restore would be cancelled with it), at once."""
         if not self.x:
             return
         if not self.sessions and self._repeat_off:
@@ -1374,13 +1394,14 @@ class Hub:
                 os.unlink(self.repeat_marker)
             except FileNotFoundError:
                 pass
-        if self.watchers():
+        if not now and (self.watchers() or (PAUSED_RESTORE_S is None and self.holders())):
             return
         self._restore_soon(0 if now else RESTORE_AFTER_S, now)
         if now:
             await self._restoring
 
     def _restore_soon(self, after, now=False):
+        self._force_restore = bool(now)
         self._restore_at = time.monotonic() + after
         self._restore_wake.set()              # a sooner time counts too: a pause's 5 min, then the window closed
         if now and self._restoring and not self._restoring.done():
@@ -1398,7 +1419,9 @@ class Hub:
             except asyncio.TimeoutError:
                 pass
         async with self._screen:
-            if self.watchers():           # someone watches (again) since
+            forced = getattr(self, "_force_restore", False)
+            self._force_restore = False
+            if not forced and (self.watchers() or (PAUSED_RESTORE_S is None and self.holders())):
                 return
             if not self.login_screen and os.path.exists(self.screen.state_file):
                 try:
@@ -1536,11 +1559,14 @@ class Hub:
             for s in self.sessions:
                 w, h = s._screen_size()
                 s.ws.send_json({"t": "screen", "w": w, "h": h})
+        restarted = set()
         for s in self.sessions:
             want = s._capture_size()
             if s.cap and s.cap.size != want:
+                restarted.add(s)
                 s._task(s._stop_capture() if s.paused_at is not None else s._start_capture(restart=True))
         self._on_cursor()
+        return restarted
 
     async def refresh_modes(self, send_to=None, broadcast=False):
         if self.login_screen:
@@ -1579,6 +1605,7 @@ class Hub:
         if self.login_screen:
             return
         watching = False
+        paused_for_fit = []
         try:
             if m.get("fit"):                # the desktop exactly the viewer's size, at its scale
                 choice = {"fit": [int(m["fit"][0]), int(m["fit"][1])], "scale": int(m.get("scale", 200))}
@@ -1591,6 +1618,16 @@ class Hub:
                 elif m.get("native"):
                     await self.screen.restore()
                 elif m.get("fit"):
+                    already = (getattr(self.screen, "is_fitted_to", None) and
+                               self.screen.is_fitted_to(*choice["fit"], choice["scale"]))
+                    if not already:
+                        # Mute active streams while xrandr/GNOME rescales so viewers never see
+                        # half-resized top-left quadrant / black-void frames.
+                        for s in list(self.sessions):
+                            if s.cap and s.paused_at is None and not s._fit_paused:
+                                s._fit_paused = True
+                                s.cap.pause()
+                                paused_for_fit.append((s, s.cap))
                     await self.screen.fit(*choice["fit"], choice["scale"])
                 else:
                     out = None if session.monitor in (None, "all") else session.monitor
@@ -1604,8 +1641,18 @@ class Hub:
         except (ValueError, KeyError, TypeError, IndexError, RuntimeError) as e:
             log.warning("resolution change for %s failed: %s", _kind(session), e)
             session.ws.send_json({"t": "notice", "level": "error", "text": "resolution change failed: %s" % e})
-        if watching or not session.gone:    # (a viewer gone before its change began: only its choice is saved)
-            self._rescale()
+        finally:
+            restarted = set()
+            if watching or not session.gone:    # (a viewer gone before its change began: only its choice is saved)
+                restarted = self._rescale() or set()
+            for s, old_cap in paused_for_fit:
+                if s in restarted:
+                    continue
+                if s._fit_paused:
+                    s._fit_paused = False
+                    if s.cap is old_cap and s.wants and not s.gone and s.paused_at is None:
+                        s._resume()
+        if watching or not session.gone:
             await self.refresh_modes(broadcast=True)
 
     def _saved_resolutions(self):
@@ -1634,7 +1681,10 @@ class Hub:
                 if self.watchers() != {session}:
                     return
                 if isinstance(mode, dict):
-                    await self.screen.fit(int(mode["fit"][0]), int(mode["fit"][1]), int(mode["scale"]))
+                    w, h, sc = int(mode["fit"][0]), int(mode["fit"][1]), int(mode["scale"])
+                    if getattr(self.screen, "is_fitted_to", None) and self.screen.is_fitted_to(w, h, sc):
+                        return
+                    await self.screen.fit(w, h, sc)
                 else:
                     out = None if session.monitor in (None, "all") else session.monitor
                     await self.screen.set_mode(int(mode[0]), int(mode[1]), output=out)
