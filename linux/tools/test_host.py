@@ -1509,8 +1509,11 @@ async def run(args, tmp, probe_log):
     hub.watchers = lambda: session_mod.Hub.watchers(hub)
 
     class Viewer:
-        def __init__(self, watching):
+        def __init__(self, watching, ever_watched=None):
             self.watching = watching
+            self.ever_watched = watching if ever_watched is None else ever_watched
+            self.gone = False
+    hub.holders = lambda: session_mod.Hub.holders(hub)
     hub._restore_soon = lambda after, now=False: session_mod.Hub._restore_soon(hub, after, now)
     marker = os.path.join(tmp, "screen-state.json")
     open(marker, "w").write("{}")
@@ -1518,7 +1521,7 @@ async def run(args, tmp, probe_log):
     async def fake_restore():
         restored.append(time.monotonic())
     hub.screen = types.SimpleNamespace(state_file=marker, restore=fake_restore)
-    hub._restore_later = lambda: session_mod.Hub._restore_later(hub)
+    hub._restore_later = lambda forced=False: session_mod.Hub._restore_later(hub, forced=forced)
     real_after, session_mod.RESTORE_AFTER_S = session_mod.RESTORE_AFTER_S, 0.3
     await session_mod.Hub.session_ended(hub)            # the last viewer leaves ...
     await asyncio.sleep(0.05)
@@ -1535,53 +1538,72 @@ async def run(args, tmp, probe_log):
        kept and len(restored) == 1 and restored[0] - left >= 0.29,
        "quick reconnect kept it: %s; restored %d time(s), %.2f s after the last departure" % (
            kept, len(restored), restored[0] - left if restored else -1))
-    restored.clear()                                    # the host stopping: at once, not cancelled with it
+    restored.clear()                                    # the host stopping: at once, even with a paused holder
     session_mod.RESTORE_AFTER_S = 0.3
-    await session_mod.Hub.session_ended(hub)            # a restore pending ...
+    hub.sessions = {Viewer(False, ever_watched=True)}
+    await session_mod.Hub.session_ended(hub)            # paused holder keeps resolution during normal disconnect ...
     stop_at = time.monotonic()
-    await session_mod.Hub.session_ended(hub, now=True)  # ... and the host stops
+    await session_mod.Hub.session_ended(hub, now=True)  # ... but host shutdown forces restore at once
+    hub.sessions = set()
     session_mod.RESTORE_AFTER_S = real_after
     ok("on shutdown the resolution goes back at once", len(restored) == 1 and restored[0] - stop_at < 0.1,
        "%d restore(s), %.2f s after the stop" % (len(restored), restored[0] - stop_at if restored else -1))
-    # a viewer still connected but not watching doesn't hold the resolution; one that pauses gives it back after a
-    # while, unless it shows the picture again first
+    # Default (PAUSED_RESTORE_S is None): a freshly connected viewer that never watched does not hold
+    # another viewer's resolution, whereas a viewer that watched and then paused (e.g. another Space)
+    # keeps its fitted resolution until it disconnects.
     restored.clear()
-    session_mod.RESTORE_AFTER_S, real_paused, session_mod.PAUSED_RESTORE_S = 0.2, session_mod.PAUSED_RESTORE_S, 0.3
-    viewer = Viewer(False)
-    hub.sessions = {viewer}
-    await session_mod.Hub.session_ended(hub)            # another viewer leaves; this one is only connected
+    session_mod.RESTORE_AFTER_S, real_paused = 0.2, session_mod.PAUSED_RESTORE_S
+    session_mod.PAUSED_RESTORE_S = None
+    never_watched = Viewer(False, ever_watched=False)
+    hub.sessions = {never_watched}
+    await session_mod.Hub.session_ended(hub)            # another viewer leaves; this one never watched
     await asyncio.sleep(0.35)
     idle = len(restored)
-    viewer.watching = True
-    await asyncio.sleep(0.05)
+    paused_viewer = Viewer(False, ever_watched=True)
+    hub.sessions = {paused_viewer}
+    session_mod.Hub.stopped_watching(hub)               # watched earlier, now paused in another Space
+    await session_mod.Hub.session_ended(hub)            # another viewer leaves while paused_viewer still holds
+    await asyncio.sleep(0.35)
+    kept_while_paused = len(restored) == idle
+    hub.sessions = set()                                # now the paused viewer disconnects
+    closed_at = time.monotonic()
+    await session_mod.Hub.session_ended(hub)
+    await asyncio.sleep(0.35)
+    restored_on_close = len(restored) == idle + 1 and restored[-1] - closed_at >= 0.19
+    ok("default pause keeps fitted resolution while connected, restores on disconnect; never-watched doesn't hold",
+       idle == 1 and kept_while_paused and restored_on_close,
+       "never-watched: %d restore(s); kept while paused: %s; restored on disconnect: %s" % (
+           idle, kept_while_paused, restored_on_close))
+    # Opt-in PAUSED_RESTORE_S still restores after the configured delay, unless the viewer looks again
+    # or disconnects sooner.
+    restored.clear()
+    session_mod.RESTORE_AFTER_S, session_mod.PAUSED_RESTORE_S = 0.1, 0.3
+    viewer = Viewer(True)
+    hub.sessions = {viewer}
     viewer.watching = False
     session_mod.Hub.stopped_watching(hub)               # it pauses ...
     await asyncio.sleep(0.1)
     viewer.watching = True                              # ... looks again ...
     await asyncio.sleep(0.3)
-    kept = len(restored) == idle
+    kept = len(restored) == 0
     viewer.watching = False
     paused_at = time.monotonic()
     session_mod.Hub.stopped_watching(hub)               # ... and pauses for good
     await asyncio.sleep(0.45)
-    session_mod.RESTORE_AFTER_S, session_mod.PAUSED_RESTORE_S = real_after, real_paused
-    ok("a connected viewer that isn't watching doesn't hold the resolution; a paused one, a while",
-       idle == 1 and kept and len(restored) == 2 and restored[1] - paused_at >= 0.29,
-       "connected only: %d restore(s); looked again in time: %s; then %d restore(s), %.2f s after the pause" % (
-           idle, kept, len(restored), restored[-1] - paused_at if len(restored) == 2 else -1))
-    # a window that closes pauses first (it's hidden), then leaves: back 10 s after it leaves, not the pause's 5 min
+    opt_in_ok = kept and len(restored) == 1 and restored[0] - paused_at >= 0.29
+    # a window that pauses, then closes: back after the close's delay, not the pause's
     hub.sessions = set()
-    real_after, real_paused = session_mod.RESTORE_AFTER_S, session_mod.PAUSED_RESTORE_S
     session_mod.RESTORE_AFTER_S, session_mod.PAUSED_RESTORE_S = 0.1, 5.0
     session_mod.Hub.stopped_watching(hub)
     await asyncio.sleep(0.05)
     closed_at = time.monotonic()
     await session_mod.Hub.session_ended(hub)
     await asyncio.sleep(0.3)
-    closed = restored[2] - closed_at if len(restored) == 3 else -1
-    ok("a window that pauses, then closes: the resolution back after the close's delay, not the pause's",
-       0.09 <= closed < 0.25, "%d restore(s), %.2f s after the close" % (len(restored), closed))
+    closed = restored[1] - closed_at if len(restored) == 2 else -1
     session_mod.RESTORE_AFTER_S, session_mod.PAUSED_RESTORE_S = real_after, real_paused
+    ok("opt-in PAUSED_RESTORE_S restores after pause delay unless resumed or closed sooner",
+       opt_in_ok and 0.09 <= closed < 0.25,
+       "kept: %s, restores: %d, closed: %.2f s" % (kept, len(restored), closed))
     # a tool under way when its task is cancelled (the host stopping) finishes: an xrandr stopped half-way can
     # leave the monitor without a mode
     import darpan.screen as screen_mod
@@ -1810,13 +1832,21 @@ HDMI-1 disconnected (normal left inverted right x axis y axis)
                     "Sink Output crtcs: 4 outputs: 8 associated providers: 1 name:NVIDIA-G0"}.get(cmd[1], "")
         return ""
     real_run, screen_mod._run = screen_mod._run, laptop
+    real_settle, screen_mod.FIT_SETTLE_S = screen_mod.FIT_SETTLE_S, 0.15
     state_was = os.environ.get("XDG_STATE_HOME")
     os.environ["XDG_STATE_HOME"] = os.path.join(tmp, "randr-state")          # (its own screen.json)
     try:
         lap = screen_mod.Screen(":0")
         offered = (await lap.query()).get("fit_scales")
+        t0 = time.monotonic()
         await lap.fit(3158, 1322, 200)                          # the Mac's window: wider, but shorter than the panel
+        fit_change_dt = time.monotonic() - t0
         short = [c for c in ran if c.startswith(("xrandr --output", "gsettings set"))]
+        ran.clear()
+        t1 = time.monotonic()
+        await lap.fit(3158, 1322, 200)                          # already fitted: instant no-op, no settle sleep
+        fit_noop_dt = time.monotonic() - t1
+        noop_ran = list(ran)
         ran.clear()
         await lap.fit(3360, 2100, 200)                          # full screen: bigger than the panel both ways
         full = [c for c in ran if c.startswith("xrandr --output")]
@@ -1827,6 +1857,7 @@ HDMI-1 disconnected (normal left inverted right x axis y axis)
             tiny = str(e)
     finally:
         screen_mod._run = real_run
+        screen_mod.FIT_SETTLE_S = real_settle
         if state_was is None:
             os.environ.pop("XDG_STATE_HOME", None)
         else:
@@ -1836,6 +1867,87 @@ HDMI-1 disconnected (normal left inverted right x axis y axis)
        "xrandr --output eDP-2 --mode 0x4c --scale-from 3158x1322"] and full == ["xrandr --output eDP-2 --mode 0x47 --scale-from 3360x2100"]
        and lap.fitted == [3360, 2100, 200] and "no mode of eDP-2 fits inside 640x480" in tiny,
        "%s | %s | %s | %s" % (offered, short, full, tiny))
+    ok("screen.fit waits FIT_SETTLE_S on a real change and skips it when already fitted",
+       fit_change_dt >= 0.14 and fit_noop_dt < 0.05 and not noop_ran and lap.is_fitted_to(3360, 2100, 200)
+       and not lap.is_fitted_to(3158, 1322, 200),
+       "change=%.3fs, noop=%.3fs, noop_ran=%s" % (fit_change_dt, fit_noop_dt, noop_ran))
+    # needs_resolution_restore skips round-tripping xrandr when already fitted (unless _screen is busy)
+    fit_hub = types.SimpleNamespace(
+        login_screen=False,
+        sessions=set(),
+        screen=lap,
+        _screen=asyncio.Lock(),
+        _restoring=None,
+        _saved_resolutions=lambda: {"Darpan for Mac on macOS": {"fit": [3360, 2100], "scale": 200}},
+    )
+    fit_viewer = Viewer(True)
+    fit_viewer.client = "Darpan for Mac 2.2.3 on macOS"
+    fit_hub.sessions.add(fit_viewer)
+    fit_hub.watchers = lambda: session_mod.Hub.watchers(fit_hub)
+    skip_when_fitted = not session_mod.Hub.needs_resolution_restore(fit_hub, fit_viewer)
+    async with fit_hub._screen:
+        wait_when_busy = session_mod.Hub.needs_resolution_restore(fit_hub, fit_viewer)
+    fit_hub._saved_resolutions = lambda: {"Darpan for Mac on macOS": {"fit": [1920, 1080], "scale": 100}}
+    need_when_diff = session_mod.Hub.needs_resolution_restore(fit_hub, fit_viewer)
+    # is_fitted_to clamping parity (> FIT_MAX, odd dims, invalid scale)
+    clamp_scr = screen_mod.Screen(":0")
+    clamp_scr.fitted = [4096, 2458, 200]
+    clamp_ok = clamp_scr.is_fitted_to(5000, 3001, 200) and not clamp_scr.is_fitted_to(5000, 3001, 133)
+    ok("needs_resolution_restore skips xrandr when already fitted (respecting lock) and clamps like fit()",
+       skip_when_fitted and wait_when_busy and need_when_diff and clamp_ok,
+       "skip=%s, busy=%s, diff=%s, clamp=%s" % (skip_when_fitted, wait_when_busy, need_when_diff, clamp_ok))
+    # Live fit mutes capture across FIT_SETTLE_S even if darpan-capture exits on "resize" mid-fit
+    fit_events = []
+    class FakeFitCap:
+        def __init__(self, encoder="nvenc", size=None):
+            self.encoder = encoder
+            self.size = size
+        def pause(self):
+            fit_events.append("pause")
+    class FakeFitSess:
+        def __init__(self, cap):
+            self.cap = cap
+            self.paused_at = None
+            self._fit_paused = False
+            self.wants = True
+            self.watching = True
+            self.gone = False
+            self.w = 1920
+            self.h = 1080
+            self.client = "Darpan for Mac 2.2.3 on macOS"
+            self.ws = types.SimpleNamespace(closed=False, send_json=lambda m: None)
+            self.params = {"fps": 60, "bitrate": 15000, "gpu": False}
+        def _task(self, coro):
+            fit_events.append("restart")
+            coro.close()
+        async def _start_capture(self, restart=False):
+            pass
+        def _resume(self):
+            fit_events.append("resume")
+    live_cap = FakeFitCap("nvenc")
+    live_sess = FakeFitSess(live_cap)
+    async def fake_live_fit(w, h, sc):
+        # Simulate darpan-capture seeing ConfigureNotify and exiting mid-fit before FIT_SETTLE_S completes.
+        session_mod.Session._cap_exit(live_sess, "resize")
+        fit_events.append("after_resize_exit:" + str(live_sess.cap is None) + ":" + str(live_sess._fit_paused))
+    live_hub = types.SimpleNamespace(
+        login_screen=False,
+        _screen=asyncio.Lock(),
+        sessions={live_sess},
+        res_file=os.path.join(tmp, "live-fit-res.json"),
+        screen=types.SimpleNamespace(
+            valid_fit=screen_mod.Screen.valid_fit,
+            is_fitted_to=lambda w, h, sc: False,
+            fit=fake_live_fit,
+        ),
+        _saved_resolutions=lambda: {},
+        _rescale=lambda: set(),
+        refresh_modes=lambda broadcast=False: asyncio.sleep(0),
+    )
+    await session_mod.Hub.change_resolution(live_hub, live_sess, {"fit": [2560, 1600], "scale": 200})
+    ok("live fit mutes resize-exit until after settle, then restarts once cleanly",
+       fit_events == ["pause", "after_resize_exit:True:True", "restart"] and not live_sess._fit_paused,
+       "events=%s, fit_paused=%s" % (fit_events, live_sess._fit_paused))
     ok("fit at the size the desktop already is: a step to another size, so GNOME reads the scale",
        stepped and same and same.get("fitted") == [1920, 1080, 200] and rescaled and rescaled.get("fitted") == [1920, 1080, 100],
        "%s | %s | %s" % (steps, same and same.get("fitted"), rescaled and rescaled.get("fitted")))

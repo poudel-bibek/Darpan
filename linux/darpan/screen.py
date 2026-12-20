@@ -26,6 +26,7 @@ SCALE_KEY = ("org.gnome.desktop.interface", "scaling-factor")   # GNOME on X11: 
 FIT_SCALES = [100, 125, 150, 175, 200]  # 125-175: GNOME draws at 200 % on a desktop that much bigger,
                                         # and the capture scales it down to the window's size
 FIT_MAX = 4096                   # a side, at most: H.264 on NVENC goes no bigger
+FIT_SETTLE_S = 0.6               # let GNOME Shell & apps finish rescaling before streaming frames
 
 
 async def _run(display, *cmd):
@@ -367,6 +368,17 @@ class Screen:
         else:
             await _xrandr(self.display, "--output", name, "--mode", mode[0], "--scale-from", "%dx%d" % (w, h + 2 if step else h))
 
+    @staticmethod
+    def valid_fit(w, h, scale):
+        return scale in FIT_SCALES and 640 <= w <= 16384 and 480 <= h <= 16384
+
+    def is_fitted_to(self, w, h, scale):
+        """True when the desktop is already fitted to `(w, h, scale)` (after FIT_MAX/even clamping)."""
+        if not self.valid_fit(w, h, scale):
+            return False
+        k = min(1.0, FIT_MAX / max(w, h))
+        return self.fitted == [int(w * k) // 2 * 2, int(h * k) // 2 * 2, scale]
+
     async def fit(self, w, h, scale):
         """The desktop as seen exactly w×h, drawn at scale %: 100 and 200 one pixel for one, 125-175 at 200 % on a
         desktop 200/scale times bigger, which the capture scales down to w×h. The monitor keeps its own mode and
@@ -426,6 +438,8 @@ class Screen:
             raise
         if want != scaling:
             self._rescaled()
+        if FIT_SETTLE_S > 0:
+            await asyncio.sleep(FIT_SETTLE_S)
 
     async def _unscale(self, orig):
         """GNOME's own scale again, before a mode change makes it read it."""
