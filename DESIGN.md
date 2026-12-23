@@ -30,7 +30,9 @@ One hue does the work. It's the cobalt in the middle of the logo, and the app's 
 | Red | `#c23a44` | `#ff8c92` | Somebody refused |
 
 * Gold and pink belong to the logo and appear nowhere else.
-* The three desktops in the pictures are three shades of cobalt. You tell them apart by their bars.
+* Workstation looks like Ubuntu, so people see at once that it's Linux: aubergine to orange, an aubergine
+  terminal, and orange for what's running. We draw it ourselves and use none of Ubuntu's own artwork.
+* The Windows and Mac desktops are shades of cobalt. You tell them apart by their bars.
 * The site follows the visitor's light or dark setting. In dark, no large area is white: paper in a picture
   is `#dde2ee`.
 * Text has a contrast of at least 4.5 to 1 with what's behind it.

@@ -8,7 +8,7 @@
   --link: #2f5bd3; --button: #2f5bd3; --press: #274ec0; --on-button: #ffffff;
   /* the windows in the pictures, and the three desktops inside them */
   --w: #ffffff; --w2: #f3f5f9; --wi: #171c2e; --wm: #5f677d; --wl: rgb(18 23 43 / .10); --good: #1f9d5b; --bad: #c23a44;
-  --d1: #1d2a55; --d2: #3f68cf; --d3: #93abe6; --paper: #ffffff; --paper2: #f3f5f9;
+  --ubuntu: linear-gradient(118deg, #2c0a2b, #5c1d52 38%, #a5354b 72%, #e4572a); --d2: #3f68cf; --d3: #93abe6; --paper: #ffffff; --paper2: #f3f5f9;
   --shade: 0 .1em .2em rgb(18 28 66 / .08), 0 1.2em 3em rgb(18 28 66 / .14);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light dark;
@@ -19,7 +19,7 @@
     --ink: #e6e9f1; --text: #b5bbca; --muted: #939bae; --line: rgb(230 233 241 / .12);
     --link: #8dabff; --button: #6b93ff; --press: #7ea1ff; --on-button: #081126;
     --w: #1d212c; --w2: #262b38; --wi: #e6e9f1; --wm: #9ba3b6; --wl: rgb(230 233 241 / .11); --good: #46c07f; --bad: #ff8c92;
-    --d1: #18224a; --d2: #345ab8; --d3: #6f86bf; --paper: #dde2ee; --paper2: #ced5e5;
+    --ubuntu: linear-gradient(118deg, #240823, #4d1845 38%, #8a2c40 72%, #c04a25); --d2: #345ab8; --d3: #6f86bf; --paper: #dde2ee; --paper2: #ced5e5;
     --shade: 0 .1em .2em rgb(0 0 0 / .25), 0 1.2em 3em rgb(0 0 0 / .32);
   }
 }
@@ -147,25 +147,30 @@ html:not(.js) .under { visibility: hidden; }
 .tray svg { width: 1.2em; height: 1.2em; stroke-width: 2.25; }
 .lw, .ww, .mw { position: absolute; overflow: hidden; border-radius: .8em; box-shadow: 0 .6em 1.8em rgb(8 12 30 / .28); }
 
-.linux { background: var(--d1); }
+/* Workstation runs Ubuntu */
+.linux { background: var(--ubuntu); }
+.desk.linux .bar { background: #1d111c; }
 .linux .bar b { position: absolute; inset: 0; display: grid; place-content: center; }
 .act { width: 2.2em; height: .7em; border-radius: 1em; background: var(--paper); }
-.dock { position: absolute; left: 0; top: 2.1em; bottom: 0; width: 4.4em; padding: .9em 0; display: grid; gap: .8em; justify-items: center; align-content: start; background: rgb(8 12 30 / .28); }
+.dock { position: absolute; left: 0; top: 2.1em; bottom: 0; width: 4.4em; padding: .9em 0; display: grid; gap: .8em; justify-items: center; align-content: start; background: rgb(24 8 22 / .55); }
+.dock .on { position: relative; }
+.dock .on::before { content: ""; position: absolute; left: -.62em; top: 50%; translate: 0 -50%; width: .4em; height: .4em; border-radius: 50%; background: #e95420; }
+.dock b { position: absolute; bottom: 1.2em; width: 1.7em; height: 1.7em; background: radial-gradient(circle, #fff 34%, #0000 38%) 0 0 / .5667em .5667em; opacity: .85; }
 .dock i, .mdock i, .task i:not(.start) { width: 2.7em; height: 2.7em; border-radius: .7em; background: rgb(255 255 255 / .3); }
 .dock .on, .mdock .on { background: var(--paper); }
-.lbar { height: 2.2em; display: grid; place-content: center; font-size: 1.1em; font-weight: 500; background: #2a3049; color: #dfe3f0; }
-.plot { right: 5%; top: 14%; width: 43%; height: 45%; background: linear-gradient(#2a3049 1.5em, var(--paper) 0); }
+.lbar { height: 2.2em; display: grid; place-content: center; font-size: 1.1em; font-weight: 500; background: #2f2a2e; color: #eee6ec; }
+.plot { right: 5%; top: 14%; width: 43%; height: 45%; background: linear-gradient(#2f2a2e 1.5em, var(--paper) 0); }
 .plot svg { width: 100%; height: calc(100% - 2.4em); }
 .grid { stroke: rgb(120 130 160 / .22); stroke-width: 1; vector-effect: non-scaling-stroke; fill: none; }
 .curve { fill: none; stroke: #2f5bd3; stroke-width: .2em; vector-effect: non-scaling-stroke; stroke-linejoin: round; clip-path: inset(-10% 0 -10% 0); }
-.term { left: 11%; bottom: 8%; width: 58%; height: 56%; background: #12172b; }
-.lines { padding: 1.1em 1.3em; font: 1.35em/1.75 var(--mono); color: #d8ddec; }
+.term { left: 11%; bottom: 8%; width: 58%; height: 56%; background: #300a24; }
+.lines { padding: 1.1em 1.3em; font: 1.35em/1.75 var(--mono); color: #f1e9ef; }
 .lines p { white-space: nowrap; }
-.ps { color: #8dabff; }
+.ps { color: #8fb8ea; }
 .typed { display: inline-block; overflow: hidden; vertical-align: bottom; width: 15ch; }
 .o3 { display: flex; align-items: center; gap: .9em; }
-.lines .meter { flex: 1; max-width: 13em; height: .55em; border-radius: 1em; background: #2a3049; overflow: hidden; }
-.lines .meter i { display: block; height: 100%; border-radius: 1em; background: #8dabff; transform-origin: 0 0; }
+.lines .meter { flex: 1; max-width: 13em; height: .55em; border-radius: 1em; background: #5a3350; overflow: hidden; }
+.lines .meter i { display: block; height: 100%; border-radius: 1em; background: #e95420; transform-origin: 0 0; }
 
 .windows { background: var(--d2); }
 .task { position: absolute; z-index: 3; inset: auto 0 0; height: 3.5em; display: grid; place-content: center; background: var(--paper2); color: #171c2e; }
@@ -287,7 +292,7 @@ html:not(.js) .under { visibility: hidden; }
 .uac .yn { display: grid; grid-template-columns: 1fr 1fr; gap: .6em; font-size: 1.3em; text-align: center; }
 .yn b { padding: .5em 0; border-radius: .4em; background: color-mix(in srgb, #171c2e, var(--paper) 90%); font-weight: 500; }
 .yn b:first-child { background: #2f5bd3; color: #fff; }
-.lockscreen { color: #fff; background: color-mix(in srgb, var(--d2), var(--d1) 45%); }
+.lockscreen { color: #fff; background: color-mix(in srgb, var(--d2), #0c1533 40%); }
 .open .lockscreen { transform: translateY(-101%); }
 .live.open .lockscreen { transition: transform .5s cubic-bezier(.6, 0, .3, 1); }
 .clock { position: absolute; left: 0; right: 0; top: 13%; text-align: center; font-size: 6em; font-weight: 600; line-height: 1; letter-spacing: -.03em; }
@@ -340,7 +345,7 @@ html:not(.js) .under { visibility: hidden; }
 .live.done .fly { opacity: 0; transition: opacity .2s; }
 .snip { width: 18.5em; padding: 1.4em 1.6em; font-size: 1em; }
 .snip p { font-size: 1.45em; line-height: 1.8; }
-.snip.dark { left: 2.5em; top: 2.6em; background: #12172b; color: #d8ddec; font-family: var(--mono); }
+.snip.dark { left: 2.5em; top: 2.6em; background: #300a24; color: #f1e9ef; font-family: var(--mono); }
 .snip:nth-child(2) { right: 2.5em; bottom: 2.6em; min-height: 10em; }
 .snip:nth-child(2) p:first-child { font-weight: 600; }
 .snip mark { color: inherit; background: linear-gradient(#2f5bd3 0 0) 0 0 / 0 100% no-repeat; }
