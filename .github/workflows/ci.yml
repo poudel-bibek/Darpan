@@ -2,6 +2,7 @@
 #
 # Jobs:
 #   privacy       - verifies no personal data, IPs, emails, or home paths appear in tracked files.
+#   website       - builds docs/ the way GitHub Pages does, and checks release notes, links and downloads.
 #   linux         - builds darpan-capture and runs host (Xvfb), browser CDP, APT, and fake_host tests.
 #   mac           - builds libtailscale + Darpan for Mac and runs SelfTest on macOS.
 #   windows-core  - tests darpan-core + darpan-host (Rust workspace), darpan-net (Go), cross-builds
@@ -41,6 +42,25 @@ jobs:
 
       - name: Check for private data
         run: bash scripts/check-private-data.sh
+
+  website:
+    name: Website
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build it the way GitHub Pages does
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./docs
+          destination: ./_site
+
+      - name: Check release notes, links and downloads
+        run: python3 scripts/check-site.py _site
 
   linux:
     name: Linux host & web client

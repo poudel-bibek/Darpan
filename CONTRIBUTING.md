@@ -42,8 +42,9 @@ linux/              Linux Full App & Host Only (Python + C):
                       tools/                 host, viewer, browser, APT, capture-exit, and PSNR tests
 tools/              cross-platform mock protocol host (fake_host.py) for client tests
 PROTOCOL.md         wire protocol: the contract every host and viewer implements
-docs/               GitHub Pages site (index.html, changelog.html, site.css) and SVG/WebP generators
-scripts/            privacy check, Ed25519 manifest scripts, and local release signing (sign-release.sh)
+docs/               website; GitHub builds it on every push to main (Jekyll, nothing to run)
+                      _releases/             release notes, one short file per version
+scripts/            privacy check, website check, Ed25519 manifest scripts, and local release signing (sign-release.sh)
 .github/workflows/  CI (ci.yml) and draft-first 3-OS × 2-mode release builds (release.yml)
 ```
 
@@ -68,6 +69,19 @@ scripts/            privacy check, Ed25519 manifest scripts, and local release s
 * **Cross-platform mock host & release signing:** `python3 tools/fake_host.py --self-check` and
   `bash scripts/sign-release.sh --self-test` (offline, ephemeral keys).
 * **Browser client:** `linux/web/`, covered by `node linux/tools/webclient_test.mjs`.
+
+## Release notes
+
+Each version has one file, `docs/_releases/<version>.md`. Copy the newest one and change it. The
+changelog, the version number, and the list of recent releases on the website all come from these files,
+and CI fails if the app's version has none.
+
+Write for someone who uses Darpan: what they can do now, or what no longer goes wrong. Leave out class
+names, protocols, and test results. End a point with `*Mac*`, `*Windows*`, `*Linux*`, or `*Browser*` if it
+concerns only that one.
+
+The mountains on the website are drawn from open elevation data
+([Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), from SRTM and other public sources).
 
 ## Pull requests
 
