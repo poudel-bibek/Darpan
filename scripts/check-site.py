@@ -44,6 +44,8 @@ need(pages["changelog.html"].count('class="release"') == len(notes), "some relea
 # every link, picture and download leads somewhere
 made = (ROOT / ".github/workflows/release.yml").read_text()
 for name, html in pages.items():
+    for icon in ("favicon.ico", "logo.svg", "apple-touch-icon.png"):
+        need(re.search(rf'<link rel="[^"]*icon" href="{icon}"', html), f"{name}: no link to {icon}, so some browsers show another site's icon")
     need("{{" not in html and "{%" not in html, f"{name}: a template tag was left unfilled")
     for link in re.findall(r'(?:href|src)="([^"]+)"|url\(([^)]+)\)', html):
         link = (link[0] or link[1]).split("?")[0]

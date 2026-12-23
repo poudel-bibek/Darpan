@@ -13,7 +13,10 @@
 <meta property="og:type" content="website">
 <meta property="og:image" content="{{ site.home }}img/share.jpg">
 <meta name="twitter:card" content="summary_large_image">
+{%- comment %} all three, because a browser that finds none it can use takes the icon at the top of the domain, which is another site's {% endcomment %}
+<link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="site.css?v={{ site.time | date: '%s' }}">
 <script src="site.js?v={{ site.time | date: '%s' }}" defer></script>
