@@ -73,15 +73,17 @@ scripts/            privacy check, website check, Ed25519 manifest scripts, and 
 ## Release notes
 
 Each version has one file, `docs/_releases/<version>.md`. Copy the newest one and change it. The
-changelog, the version number, and the list of recent releases on the website all come from these files,
-and CI fails if the app's version has none.
+changelog and the version number on the website come from these files, and CI fails if the app's version
+has none.
 
 Write for someone who uses Darpan: what they can do now, or what no longer goes wrong. Leave out class
 names, protocols, and test results. End a point with `*Mac*`, `*Windows*`, `*Linux*`, or `*Browser*` if it
 concerns only that one.
 
-The mountains on the website are drawn from open elevation data
-([Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), from SRTM and other public sources).
+## Design
+
+[DESIGN.md](DESIGN.md) says how Darpan looks, moves, and talks: type, color, icons, pictures, and words. Read
+it before you change the website or make a picture of Darpan.
 
 ## Pull requests
 

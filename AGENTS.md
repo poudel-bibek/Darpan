@@ -68,6 +68,8 @@ When your changes create orphans:
   names, IP addresses, home paths. The repository's own addresses, on GitHub and its Pages site, are
   fine. Run `scripts/check-private-data.sh` before every commit. Commit
   as the GitHub no-reply address.
+* **Design.** [DESIGN.md](DESIGN.md) says how the website and every picture of Darpan look, move, and talk.
+  Follow it, and change it before you change the look.
 * **Efficiency.** Zero work while nobody is connected. Measure before claiming a number.
 * **Tests.** Host: `python3 linux/tools/test_host.py` and `node linux/tools/webclient_test.mjs`. They
   run on a private Xvfb display, never on the real desktop. Mac: `swift run SelfTest` in `mac/`.

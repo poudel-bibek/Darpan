@@ -6,15 +6,15 @@
 <title>{{ page.title }}</title>
 <meta name="description" content="{{ page.description | default: site.description }}">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f8f9fb" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#101219" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111319" media="(prefers-color-scheme: dark)">
 <meta property="og:title" content="{{ page.title }}">
 <meta property="og:description" content="{{ page.description | default: site.description }}">
 <meta property="og:type" content="website">
 <meta property="og:image" content="{{ site.home }}img/share.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
-<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="site.css?v={{ site.time | date: '%s' }}">
 <script src="site.js?v={{ site.time | date: '%s' }}" defer></script>
 </head>
@@ -29,7 +29,7 @@
       <a href="changelog.html"{% if page.name == "changelog.html" %} aria-current="page"{% endif %}>Changelog</a>
       <a class="wide" href="{{ site.code }}">GitHub</a>
     </nav>
-    <a class="btn dark small" href="./#download">Download</a>
+    <a class="btn main small" href="./#download">Download</a>
   </div>
 </header>
 <main id="main">
@@ -39,7 +39,7 @@
   <div class="wrap">
     <div class="about">
       <img src="logo.svg" alt="" width="36" height="36" loading="lazy">
-      <p>Darpan means mirror in Nepali.</p>
+      <p>Free and open source.</p>
     </div>
     <div>
       <h2>Darpan</h2>
