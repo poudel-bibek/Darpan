@@ -344,8 +344,8 @@ html:not(.js) .under { visibility: hidden; }
 .pane p svg, .fly svg { width: 1.35em; height: 1.35em; }
 .pane .src svg, .pane .dst svg, .fly svg { color: var(--wa); }
 .dst { opacity: 0; } .done .dst { opacity: 1; }
-.fly { position: absolute; left: 1.9em; top: 9.95em; padding: 0 .7em 0 .5em; margin-left: -.5em; border-radius: .5em; background: var(--w); box-shadow: 0 .3em 1em rgb(20 26 50 / .25); opacity: 0; }
-.live.go .fly { opacity: 1; translate: 13em 0; transition: translate 1.5s cubic-bezier(.5, 0, .2, 1) .2s, opacity .2s; }
+.fly { position: absolute; left: 2.74em; top: 9.335em; padding: 0 .7em 0 .5em; margin-left: -.5em; border-radius: .5em; background: var(--w); box-shadow: 0 .3em 1em rgb(20 26 50 / .25); opacity: 0; }
+.live.go .fly { opacity: 1; translate: 12.96em 0; transition: translate 1.5s cubic-bezier(.5, 0, .2, 1) .2s, opacity .2s; }
 .live.done .fly { opacity: 0; transition: opacity .2s; }
 .snip { width: 18.5em; padding: 1.4em 1.6em; font-size: 1em; }
 .snip p { font-size: 1.4em; line-height: 1.8; }
