@@ -93,6 +93,7 @@ One set, in `docs/_includes/icons.html`.
 ## Before you publish
 
 1. Look at every page in light and dark, on a phone and on a wide screen.
-2. Turn on reduced motion and check that each picture still makes sense.
-3. Measure what should line up. Don't judge it by eye.
-4. Build the site and run `python3 scripts/check-site.py <built site>`.
+2. Open the homepage as a visitor on Mac, Windows, and Linux. The download section changes for each.
+3. Turn on reduced motion and check that each picture still makes sense.
+4. Measure what should line up. Don't judge it by eye.
+5. Build the site and run `python3 scripts/check-site.py <built site>`.
