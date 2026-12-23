@@ -23,21 +23,14 @@ Every desktop platform comes in two builds: **Full App** *(connect to other comp
 | Platform | Full App *(Connect & Share)* | Host Only *(Share this computer)* |
 |---|---|---|
 | **macOS**<br><sub>macOS 14+ · Apple Silicon & Intel</sub> | [**Download Full App**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-macOS-Full.dmg)<br><sub>`Darpan-macOS-Full.dmg`</sub> | [**Download Host Only**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-macOS-Host.dmg)<br><sub>`Darpan-macOS-Host.dmg`</sub> |
-| **Windows**<br><sub>Windows 10 (2004+) & 11 · no UAC</sub> | [**Download Full App (x64)**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-x64.exe)<br><sub>[ARM64 installer](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-arm64.exe) · [Portable x64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-x64.zip) · [Portable ARM64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-arm64.zip)</sub> | [**Download Host Only (x64)**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-x64.exe)<br><sub>[ARM64 installer](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-arm64.exe) · [Portable x64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-x64.zip) · [Portable ARM64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-arm64.zip)</sub> |
+| **Windows**<br><sub>Windows 10 (2004+) & 11</sub> | [**Download Full App (x64)**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-x64.exe)<br><sub>[ARM64 installer](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-arm64.exe) · [Portable x64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-x64.zip) · [Portable ARM64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-arm64.zip)</sub> | [**Download Host Only (x64)**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-x64.exe)<br><sub>[ARM64 installer](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-arm64.exe) · [Portable x64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-x64.zip) · [Portable ARM64 .zip](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-arm64.zip)</sub> |
 | **Linux**<br><sub>Debian / Ubuntu x64</sub> | [**Download Full App (.deb)**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Linux-Full-amd64.deb)<br><sub>`sudo apt install ./Darpan-Linux-Full-amd64.deb` · APT: `darpan`</sub> | [**Download Host Only (.deb)**](https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Linux-Host-amd64.deb)<br><sub>`sudo apt install ./Darpan-Linux-Host-amd64.deb` · APT: `darpan-host`</sub> |
 
 Or open any host in **Chrome, Safari, Edge, or Firefox** — nothing to install. Checksums: [SHA256SUMS.txt](https://github.com/poudel-bibek/Darpan/releases/latest/download/SHA256SUMS.txt) · [All releases](https://github.com/poudel-bibek/Darpan/releases).
 
-<p align="center"><img src="docs/demo.svg" width="880" alt="Connecting to a remote desktop in Darpan, starting a training run, and switching to full screen"></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/readme-dark.webp"><img src="docs/img/readme-light.webp" width="880" alt="Darpan's list of computers beside the open desktops of a workstation, an office PC and a home Mac"></picture></p>
 
 ## Get started
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/onboarding-linux-still.webp"><img src="docs/onboarding-linux.webp" width="420" alt="Setting up a Darpan host: signing in through the browser, enabling secure addresses, and reading the access password"></picture><br><sub>On the host</sub></td>
-<td width="50%" align="center" valign="top"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/onboarding-mac-still.webp"><img src="docs/onboarding-mac.webp" width="420" alt="Connecting from a Darpan viewer: signing in, choosing a computer, entering its password, and using the toolbar"></picture><br><sub>On the viewer</sub></td>
-</tr>
-</table>
 
 You sign in with the Google, Apple, GitHub, or Microsoft account you already have, through
 [Tailscale](https://tailscale.com)'s free private network, which is built in. There is no Darpan
@@ -49,7 +42,8 @@ account, no port forwarding, and nothing to change on your router.
    * **macOS:** drag Darpan (or Darpan Host) to Applications and open it. The first time, because
      Darpan isn't notarized by Apple, click **Done**, then **Open Anyway** under System Settings →
      Privacy & Security. When you turn on sharing, grant **Screen Recording** and **Accessibility**.
-   * **Windows:** run the per-user installer (no UAC prompt) or extract the portable `.zip`. Host Only
+   * **Windows:** run the installer or extract the portable `.zip`. The installer asks for an administrator
+     once if you want to reach the lock screen and UAC prompts from your other computers. Host Only
      runs in the system tray with zero WebView2 dependency and upgrades cleanly in-place to the Full
      App.
    * **Linux:** double-click the `.deb` or run `sudo apt install ./Darpan-Linux-Full-amd64.deb` (or
@@ -63,64 +57,16 @@ with the same account, and open the host's address in Chrome, Safari, Edge, or F
 
 ## Why Darpan
 
-### Fast, light, and private
-
-<table>
-<tr>
-<td width="33%" valign="top">
-<p><img src="docs/feature-local.svg" width="100%" alt="Typing on the viewer shows up on the host desktop at once"></p>
-<p><b>Feels local</b><br>About 20–30 ms screen to screen, with exact-weight GPU scaling at 125–175 % for crisp 1 px lines.</p>
-</td>
-<td width="33%" valign="top">
-<p><img src="docs/feature-light.svg" width="100%" alt="Darpan's CPU use drops to zero when nobody is connected"></p>
-<p><b>Lightweight</b><br>0 % CPU when idle, ~40 MB GPU memory on Linux Vulkan Video, and 6 % CPU during full-screen video.</p>
-</td>
-<td width="33%" valign="top">
-<p><img src="docs/feature-private.svg" width="100%" alt="An unauthorized device trying to reach the host is refused"></p>
-<p><b>Private</b><br>Only your devices get in, end-to-end encrypted, with no open ports.</p>
-</td>
-</tr>
-</table>
-
-### Works like your desktop
-
-<table>
-<tr>
-<td width="33%" valign="top">
-<p><img src="docs/feature-sound.svg" width="100%" alt="Audio playing on the host comes out cleanly on the viewer"></p>
-<p><b>Sound</b><br>Whatever plays on the host plays on your viewer, dropping to 0 % CPU when silent.</p>
-</td>
-<td width="33%" valign="top">
-<p><img src="docs/feature-clipboard.svg" width="100%" alt="Copying in a remote terminal and pasting locally, then back"></p>
-<p><b>Copy and paste</b><br>Copy and paste work both ways, including ⌘C and ⌘V in Linux terminals from macOS.</p>
-</td>
-<td width="33%" valign="top">
-<p><img src="docs/feature-dictation.svg" width="100%" alt="Dictating on the viewer lands text at the host cursor"></p>
-<p><b>Dictation</b><br>Talk, and the words land straight at the remote cursor.</p>
-</td>
-</tr>
-</table>
-
-### Everything in reach
-
-<table>
-<tr>
-<td width="33%" valign="top">
-<p><img src="docs/feature-files.svg" width="100%" alt="The Files window sending and receiving files between host and viewer"></p>
-<p><b>Files</b><br>Send and receive files or folders in both directions, or drop them straight onto the window.</p>
-</td>
-<td width="33%" valign="top">
-<p><img src="docs/feature-computers.svg" width="100%" alt="Picking a host from your list of computers"></p>
-<p><b>Your computers &amp; displays</b><br>Open several hosts at once, fit “This window” at 100–200 %, and pick any monitor.</p>
-</td>
-<td width="33%" valign="top">
-<p><img src="docs/feature-browser.svg" width="100%" alt="Viewing a remote desktop in a web browser"></p>
-<p><b>Also in a browser</b><br>Away from the desktop app? Open any host in Chrome, Safari, Edge, or Firefox.</p>
-</td>
-</tr>
-</table>
-
-Plus full screen, exact-window resolutions, multi-monitor selection, and a toolbar that tucks away.
+* **Feels local.** The picture reaches you about 27 ms after it changes, over ordinary Wi-Fi.
+* **Private.** Only your devices get in, over an encrypted network that's built in, with no open ports.
+* **Never locked out.** Sign in after a restart, unlock the screen, and approve what Windows asks, with
+  nobody at the other computer. Turn it on once, on Windows or Linux.
+* **Light.** 0 % CPU while nobody is connected, and about 3 % of one core in everyday use.
+* **Everything comes across.** Files and folders, copy and paste, sound, and dictation. From a Mac, ⌘C
+  and ⌘V work in Linux terminals too.
+* **Fits your window.** A Linux desktop can take the exact size of your window, so text stays sharp.
+  Open several computers at once, and pick any monitor.
+* **Any browser.** Without the app, open your computer in Chrome, Safari, Edge, or Firefox.
 
 ## Performance
 
@@ -220,9 +166,11 @@ one core.
   updates; locally re-signed or ad-hoc builds may prompt macOS Keychain once (**Always Allow**).
 * **Windows (Full App & Host Only):** Windows 10 (2004 / build 19041) or Windows 11 on x64 and ARM64.
   Host Only requires no WebView2 runtime; Full App uses Windows' built-in Evergreen WebView2 for
-  Connect and Files dialogs only. `darpan-host.exe` runs per-user in your interactive desktop session:
-  when Windows switches to the lock screen (`Win+L`) or a UAC secure desktop, capture pauses cleanly
-  and resumes automatically once unlocked locally.
+  Connect and Files dialogs only. To control the lock screen, the sign-in screen after a restart, UAC
+  prompts, and apps that run as an administrator, turn on **Enable Admin & UAC** in Darpan Host (the
+  Host Only installer offers it by default). It installs a Windows service, which an administrator
+  approves once. Without it, `darpan-host.exe` runs per-user, and the picture pauses at the lock screen
+  or a UAC prompt until someone unlocks it there.
 * **Linux (Full App & Host Only):** Ubuntu 24.04 (or similar Debian-based x64 distro). Hosting uses an
   **X11 session** (choose *Ubuntu on Xorg* on the login screen; Wayland host capture isn't supported
   yet) and PipeWire for sound. With an NVIDIA GPU, video is encoded in hardware; without one, Darpan

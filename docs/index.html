@@ -1,254 +1,158 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Darpan</title>
-<meta name="description" content="Darpan is a free, open-source remote desktop for macOS, Windows, Linux, and any browser. Fast, private, and built to feel local.">
-<link rel="icon" href="logo.svg" type="image/svg+xml">
-<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="site.css">
-</head>
-<body>
-<header class="top">
-  <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">Darpan</a>
-  <nav><a href="./" aria-current="page">Home</a><a href="changelog.html">Changelog</a><a class="gh" aria-label="GitHub" href="https://github.com/poudel-bibek/Darpan"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385 .6 .113 .82-.258 .82-.577 0-.285-.01-1.04-.015-2.04-3.338 .724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744 .084-.729 .084-.729 1.205 .084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495 .998 .108-.776 .417-1.305 .76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31 .465-2.38 1.235-3.22-.135-.303-.54-1.523 .105-3.176 0 0 1.005-.322 3.3 1.23 .96-.267 1.98-.399 3-.405 1.02 .006 2.04 .138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23 .645 1.653 .24 2.873 .12 3.176 .765 .84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92 .42 .36 .81 1.096 .81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315 .21 .69 .825 .57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span>GitHub</span></a></nav>
-</header>
+---
+layout: default
+title: Darpan, a free remote desktop for Mac, Windows, and Linux
+---
+{% assign releases = site.releases | reverse %}{% assign latest = releases | first %}{% assign get = site.code | append: "/releases/latest/download/" %}
+<section class="hero wrap">
+  <div>
+    <h1>All your computers, <span>on the one in front of you.</span></h1>
+    <p class="cta"><a class="btn dark" href="#download">Download<span class="for-os"></span></a><a class="btn" href="{{ site.code }}">View on GitHub</a></p>
+  </div>
+  <div class="aside">
+    <p class="lede"><b>Darpan is a free remote desktop for Mac, Windows, and Linux.</b> It feels local, stays private, and uses no processor time while nobody is connected.</p>
+    <p><a href="changelog.html#v{{ latest.version }}">See what’s new in {{ latest.version }}</a></p>
+  </div>
+</section>
 
-<main>
-  <section class="hero">
-    <img class="mark" src="logo.svg" alt="" width="84" height="84">
-    <h1>Darpan</h1>
-    <p class="tagline">Stop paying for remote desktop.</p>
-    <p class="lede">Connect between macOS, Windows, Linux, and any browser. Fast, private, and built to feel local.</p>
-    <div class="cta">
-      <a class="btn primary" href="#download">Download Darpan</a>
-    </div>
-    <p class="fine"><span>Free and open source</span> · <span>No account with us</span> · <span>No subscription</span></p>
-  </section>
-
-  <section class="demo">
-    <img src="demo.svg" width="960" height="600" alt="Connecting to a remote desktop in Darpan, starting a training run, and switching to full screen">
-  </section>
-
-  <section id="download" class="download">
-    <h2>Download</h2>
-    <p class="section-lede">Every platform comes in two builds. Pick the computer you are setting up and download directly.</p>
-
-    <div class="dl-picker">
-      <input class="dl-radio" type="radio" name="dl-os" id="os-macos" checked>
-      <input class="dl-radio" type="radio" name="dl-os" id="os-windows">
-      <input class="dl-radio" type="radio" name="dl-os" id="os-linux">
-
-      <div class="dl-tabs" role="group" aria-label="Operating system">
-        <label class="dl-tab" for="os-macos">macOS</label>
-        <label class="dl-tab" for="os-windows">Windows</label>
-        <label class="dl-tab" for="os-linux">Linux</label>
+<div class="wrap">
+<div class="stage big lake" data-play=">r1 900 | press busy-1 200 | -press 700 | -busy-1 on-1 front-1 5200 | >r2 900 | press busy-2 200 | -press 700 | -busy-2 -front-1 on-2 front-2 4000 | >r3 900 | press busy-3 200 | -press 700 | -busy-3 -front-2 on-3 front-3 4800 | end 900" style="--day:url(img/hero-light.webp);--night:url(img/hero-dark.webp)">
+  <div class="set on-1 on-2 on-3 front-1" role="group" aria-label="Darpan, with a list of computers. Choose one to see its desktop.">
+    <div class="win connect">
+      <div class="tb"><i></i><i></i><i></i></div>
+      <img src="logo.svg" alt="" width="64" height="64">
+      <strong>Darpan</strong>
+      <div class="seg"><span>Connect</span><span>Share this Mac</span></div>
+      <p class="cap">Your computers</p>
+      <div class="rows">
+        <button type="button" data-pick="1" data-p="r1"><i class="dot"></i><span class="em">🐧</span><span class="nm">Workstation<small><span>Ready to connect</span><span>Connected</span></small></span><i class="spin"></i><svg viewBox="0 0 24 24"><use href="#i-chevron"/></svg></button>
+        <button type="button" data-pick="2" data-p="r2"><i class="dot"></i><span class="em">🏢</span><span class="nm">Office PC<small><span>Ready to connect</span><span>Connected</span></small></span><i class="spin"></i><svg viewBox="0 0 24 24"><use href="#i-chevron"/></svg></button>
+        <button type="button" data-pick="3" data-p="r3"><i class="dot"></i><span class="em">🏠</span><span class="nm">Home Mac<small><span>Ready to connect</span><span>Connected</span></small></span><i class="spin"></i><svg viewBox="0 0 24 24"><use href="#i-chevron"/></svg></button>
       </div>
-
-      <div class="dl-panels">
-        <div class="dl-panel" data-os="macos">
-          <article class="dl-card featured">
-            <h3>Full App</h3>
-            <p class="dl-desc">Connect to other computers and let others connect to this Mac.</p>
-            <p class="dl-detail">Native viewer plus built-in ScreenCaptureKit and VideoToolbox sharing. Universal build for Apple Silicon and Intel.</p>
-            <div class="dl-actions">
-              <a class="btn primary" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-macOS-Full.dmg">Download Full App</a>
-            </div>
-            <p class="dl-sub"><code>Darpan-macOS-Full.dmg</code> · macOS 14 or later</p>
-          </article>
-          <article class="dl-card">
-            <h3>Host Only</h3>
-            <p class="dl-desc">Lightweight background agent. Only let others connect to this Mac.</p>
-            <p class="dl-detail">Quiet menu-bar app with built-in Tailscale HTTPS serving and zero viewer windows. Uses 0&nbsp;% CPU when nobody is connected.</p>
-            <div class="dl-actions">
-              <a class="btn" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-macOS-Host.dmg">Download Host Only</a>
-            </div>
-            <p class="dl-sub"><code>Darpan-macOS-Host.dmg</code> · macOS 14 or later</p>
-          </article>
-        </div>
-
-        <div class="dl-panel" data-os="windows">
-          <article class="dl-card featured">
-            <h3>Full App</h3>
-            <p class="dl-desc">Connect to other computers and let others connect to this PC.</p>
-            <p class="dl-detail">Native Direct3D&nbsp;11 and Media Foundation viewer plus built-in sharing and on-demand Windows&nbsp;11 Connect and Files dialogs.</p>
-            <div class="dl-actions">
-              <a class="btn primary" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-x64.exe">Download Full App</a>
-            </div>
-            <p class="dl-sub">x64 installer (no UAC) · <a href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-arm64.exe">ARM64</a> · <a href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-x64.zip">Portable .zip</a> (<a href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Full-arm64.zip">ARM64</a>)</p>
-          </article>
-          <article class="dl-card">
-            <h3>Host Only</h3>
-            <p class="dl-desc">Lightweight background agent. Only let others connect to this PC.</p>
-            <p class="dl-detail">System-tray daemon with DXGI and Media Foundation sharing, built-in Tailscale HTTPS, and no WebView2 dependency.</p>
-            <div class="dl-actions">
-              <a class="btn" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-x64.exe">Download Host Only</a>
-            </div>
-            <p class="dl-sub">x64 installer (no UAC) · <a href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-arm64.exe">ARM64</a> · <a href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-x64.zip">Portable .zip</a> (<a href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Windows-Host-arm64.zip">ARM64</a>)</p>
-          </article>
-        </div>
-
-        <div class="dl-panel" data-os="linux">
-          <article class="dl-card featured">
-            <h3>Full App</h3>
-            <p class="dl-desc">Connect to other computers and let others connect to this PC.</p>
-            <p class="dl-detail">Native GTK&nbsp;4 viewer and hardware-accelerated host in one Debian/Ubuntu package. Adds signed automatic updates via APT (<code>darpan</code>).</p>
-            <div class="dl-actions">
-              <a class="btn primary" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Linux-Full-amd64.deb">Download Full App</a>
-            </div>
-            <p class="dl-sub">Debian / Ubuntu x64 · APT package <code>darpan</code></p>
-            <div class="dl-cmd-row">
-              <code class="dl-cmd">sudo apt install ./Darpan-Linux-Full-amd64.deb</code>
-              <button class="dl-copy" type="button" hidden data-copy="sudo apt install ./Darpan-Linux-Full-amd64.deb">Copy</button>
-            </div>
-          </article>
-          <article class="dl-card">
-            <h3>Host Only</h3>
-            <p class="dl-desc">Lightweight background agent. Only let others connect to this PC.</p>
-            <p class="dl-detail">Headless-friendly host package with Vulkan Video and CUDA encoding, zero viewer dependencies, and signed APT updates (<code>darpan-host</code>).</p>
-            <div class="dl-actions">
-              <a class="btn" href="https://github.com/poudel-bibek/Darpan/releases/latest/download/Darpan-Linux-Host-amd64.deb">Download Host Only</a>
-            </div>
-            <p class="dl-sub">Debian / Ubuntu x64 · APT package <code>darpan-host</code></p>
-            <div class="dl-cmd-row">
-              <code class="dl-cmd">sudo apt install ./Darpan-Linux-Host-amd64.deb</code>
-              <button class="dl-copy" type="button" hidden data-copy="sudo apt install ./Darpan-Linux-Host-amd64.deb">Copy</button>
-            </div>
-          </article>
-        </div>
-      </div>
+      <p class="ft"><span>Other address…</span><svg viewBox="0 0 24 24"><use href="#i-gear"/></svg></p>
     </div>
+    <div class="win viewer v1"><div class="tb"><i></i><i></i><i></i><b>Workstation</b></div><div class="screen">{% include desk-linux.html %}<span class="pill"></span></div></div>
+    <div class="win viewer v2"><div class="tb"><i></i><i></i><i></i><b>Office PC</b></div><div class="screen">{% include desk-windows.html %}<span class="pill"></span></div></div>
+    <div class="win viewer v3"><div class="tb"><i></i><i></i><i></i><b>Home Mac</b></div><div class="screen">{% include desk-mac.html %}<span class="pill"></span></div></div>
+    <svg class="pointer" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-pointer"/></svg>
+  </div>
+</div>
+<p class="under">Click a computer to open it.</p>
+</div>
 
-    <script>
-    (function () {
-      function selectFromHash(fallbackToOs) {
-        var hash = (location.hash || "").toLowerCase();
-        var hashId = hash === "#macos" ? "os-macos"
-          : hash === "#windows" ? "os-windows"
-          : hash === "#linux" ? "os-linux" : "";
-        var id = hashId;
-        if (!id && fallbackToOs) {
-          var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "").toLowerCase();
-          id = plat.indexOf("win") >= 0 ? "os-windows"
-            : (plat.indexOf("linux") >= 0 && plat.indexOf("android") < 0) ? "os-linux"
-            : "os-macos";
-        }
-        var el = id && document.getElementById(id);
-        if (el) el.checked = true;
-        if (hashId) {
-          var dl = document.getElementById("download");
-          if (dl && dl.scrollIntoView) dl.scrollIntoView();
-        }
-      }
-      selectFromHash(true);
-      window.addEventListener("hashchange", function () { selectFromHash(false); });
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        document.querySelectorAll(".dl-copy").forEach(function (btn) {
-          var label = btn.textContent;
-          var timer = 0;
-          btn.hidden = false;
-          btn.addEventListener("click", function () {
-            navigator.clipboard.writeText(btn.dataset.copy || "").then(function () {
-              btn.textContent = "Copied";
-              clearTimeout(timer);
-              timer = setTimeout(function () { btn.textContent = label; }, 1400);
-            }).catch(function () {});
-          });
-        });
-      }
-    })();
-    </script>
-
-    <p class="dl-browser">Or open any host in Chrome, Safari, Edge, or Firefox. Nothing to install.</p>
-    <p class="dl-footnote"><a href="https://github.com/poudel-bibek/Darpan/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · <a href="https://github.com/poudel-bibek/Darpan/releases">All releases</a></p>
-  </section>
-
-  <section class="start">
-    <h2>Get started</h2>
-    <p class="section-lede">You sign in with the Google, Apple, GitHub, or Microsoft account you already have, through
-      Tailscale's free private network, which is built in. No Darpan account, no port forwarding, and nothing to change on
-      your router.</p>
-    <div class="sides">
-      <figure>
-        <picture><source media="(prefers-reduced-motion: reduce)" srcset="onboarding-linux-still.webp">
-          <img src="onboarding-linux.webp" width="1040" height="720" alt="Setting up a Darpan host: signing in through the browser, enabling secure addresses, and reading the access password"></picture>
-        <figcaption>On the host</figcaption>
-      </figure>
-      <figure>
-        <picture><source media="(prefers-reduced-motion: reduce)" srcset="onboarding-mac-still.webp">
-          <img src="onboarding-mac.webp" width="1040" height="720" alt="Connecting from a Darpan viewer: signing in, choosing a computer, entering its password, and using the toolbar"></picture>
-        <figcaption>On the viewer</figcaption>
-      </figure>
-    </div>
-    <ol class="steps">
-      <li><b>On the host</b> (the computer you want to reach): install <b>Full App</b> or <b>Host Only</b>, sign in, and turn on sharing. Darpan shows the host's address and access password.</li>
-      <li><b>On the viewer</b> (the computer you are on): install the <b>Full App</b> and open it. On macOS, the first launch requires clicking <b>Done</b>, then <b>Open Anyway</b> under System Settings → Privacy &amp; Security, because Darpan is not notarized by Apple.</li>
-      <li><b>Connect:</b> sign in with the same account, pick your host from the list, and enter its password.</li>
-    </ol>
-    <p class="note"><b>In a browser instead:</b> install Tailscale on any device, sign in with the same account, and open the host's address in Chrome, Safari, Edge, or Firefox.</p>
-    <p class="note"><b>Requirements:</b> macOS 14 or later (Apple Silicon &amp; Intel); Windows 10 (2004+) or Windows 11 on x64 &amp; ARM64 (per-user host pauses cleanly at the lock screen or UAC until unlocked locally); Linux (Debian/Ubuntu x64; X11 session for hosting).</p>
-  </section>
-
-  <section class="features">
-    <h2>Why Darpan</h2>
-    <div class="group">
-      <h3>Fast, light, and private</h3>
-      <div class="cards">
-        <figure class="card"><img src="feature-local.svg" width="300" height="146" alt="Typing on the viewer shows up on the host desktop at once">
-          <figcaption><b>Feels local</b>About 20–30&nbsp;ms screen to screen, with exact-weight GPU scaling at 125–175&nbsp;% for crisp 1&nbsp;px lines and carets.</figcaption></figure>
-        <figure class="card"><img src="feature-light.svg" width="300" height="146" alt="Darpan's CPU use drops to zero when nobody is connected">
-          <figcaption><b>Lightweight</b>0&nbsp;% CPU when nobody is connected, ~40&nbsp;MB GPU memory on Linux Vulkan Video, and 6&nbsp;% CPU during full-screen video.</figcaption></figure>
-        <figure class="card"><img src="feature-private.svg" width="300" height="146" alt="An unauthorized device trying to reach the host is refused">
-          <figcaption><b>Private</b>Only your devices get in, end-to-end encrypted, with no open ports.</figcaption></figure>
-      </div>
-    </div>
-    <div class="group">
-      <h3>Works like your desktop</h3>
-      <div class="cards">
-        <figure class="card"><img src="feature-sound.svg" width="300" height="146" alt="Audio playing on the host comes out cleanly on the viewer">
-          <figcaption><b>Sound</b>Whatever plays on the host plays on your viewer, dropping to 0&nbsp;% CPU when silent.</figcaption></figure>
-        <figure class="card"><img src="feature-clipboard.svg" width="300" height="146" alt="Copying in a remote terminal and pasting locally, then back">
-          <figcaption><b>Copy and paste</b>Copy and paste work in both directions, including ⌘C and ⌘V in Linux terminals from macOS.</figcaption></figure>
-        <figure class="card"><img src="feature-dictation.svg" width="300" height="146" alt="Dictating on the viewer lands text at the host cursor">
-          <figcaption><b>Dictation</b>Talk, and the words land straight at the remote cursor.</figcaption></figure>
-      </div>
-    </div>
-    <div class="group">
-      <h3>Everything in reach</h3>
-      <div class="cards">
-        <figure class="card"><img src="feature-files.svg" width="300" height="146" alt="The Files window sending and receiving files between host and viewer">
-          <figcaption><b>Files</b>Send and receive files or folders in both directions, or drop them straight onto the window.</figcaption></figure>
-        <figure class="card"><img src="feature-computers.svg" width="300" height="146" alt="Picking a host from your list of computers">
-          <figcaption><b>Your computers &amp; displays</b>Open several hosts at once, fit “This window” at 100–200&nbsp;%, and pick any monitor.</figcaption></figure>
-        <figure class="card"><img src="feature-browser.svg" width="300" height="146" alt="Viewing a remote desktop in a web browser">
-          <figcaption><b>Also in a browser</b>Away from the desktop app? Open any host in Chrome, Safari, Edge, or Firefox (WebCodecs + WebGL2).</figcaption></figure>
+<div id="features" class="wrap panels">
+  <section class="panel">
+    <div class="say"><h2>It feels like you’re sitting there.</h2><p>The picture reaches you about 27 milliseconds after it changes, over ordinary Wi-Fi. That’s quick enough to draw with.</p></div>
+    <div class="stage lake" data-draw style="--day:url(img/draw-light.webp);--night:url(img/draw-dark.webp)" role="img" aria-label="A lotus being drawn on a laptop appears on another computer at the same moment.">
+      <div class="set">
+        <div class="device monitor"><div class="glass">{% include lotus.html %}</div><i class="neck"></i><i class="base"></i></div>
+        <div class="device laptop"><div class="glass">{% include lotus.html %}</div><i class="deck"></i></div>
       </div>
     </div>
   </section>
 
-  <section class="perf">
-    <h2>Light on both computers</h2>
-    <p class="section-lede">Measured between a Linux host (RTX 4090, 2560×1440) and a macOS viewer over Wi-Fi. Windows Media Foundation host and viewer pipelines are verified on x64 and ARM64 CI.</p>
-    <table>
-      <thead><tr><th></th><th>Host</th><th>Viewer</th></tr></thead>
-      <tbody>
-        <tr class="zero"><th>Nobody connected</th><td>0&nbsp;%&nbsp;CPU<sup>*</sup>, 0&nbsp;MB GPU</td><td>—</td></tr>
-        <tr><th>Memory while connected</th><td>~40&nbsp;MB GPU (Vulkan Video)</td><td>50&#8288;–&#8288;90&nbsp;MB RAM</td></tr>
-        <tr><th>Everyday use</th><td>3&nbsp;%&nbsp;CPU<sup>*</sup></td><td>8&#8288;–&#8288;10&nbsp;%&nbsp;CPU<sup>*</sup></td></tr>
-        <tr><th>Full-screen video with sound</th><td>6&nbsp;%&nbsp;CPU<sup>*</sup></td><td>32&nbsp;%&nbsp;CPU<sup>*</sup></td></tr>
-        <tr><th>Scaled 125–175&nbsp;% (Linux)</th><td colspan="2">31&nbsp;% faster (2.38&nbsp;ms, ~42&nbsp;MiB) · 1&nbsp;px Δ&nbsp;≤&nbsp;0.008</td></tr>
-        <tr><th>Windows MF (CI)</th><td colspan="2">49.3–49.9&nbsp;dB host · 39.9&nbsp;dB viewer (x64 &amp; ARM64)</td></tr>
-        <tr><th>Screen to screen</th><td colspan="2">about 27&nbsp;ms over Wi-Fi</td></tr>
-      </tbody>
-    </table>
-    <p class="table-note">* A share of one CPU core: 100&nbsp;% would be one core, fully busy. Per-column host and viewer figures are from the Linux-to-macOS Wi-Fi benchmark.</p>
+  <section class="panel flip">
+    <div class="say"><h2>Only your devices get in.</h2><p>Your computers reach each other over a private, encrypted network that comes built in. There are no open ports, no router settings, and no account with us.</p></div>
+    <div class="stage lake net" data-play="link 1500 | try 1300 | no 2600 | -try -no 900 | try 1300 | no 3000 | -link -try -no 900" style="--day:url(img/private-light.webp);--night:url(img/private-dark.webp)" role="img" aria-label="Three of your computers are linked in a private network. A stranger who tries to join is refused.">
+      <div class="set link try no">
+        <svg class="wires" viewBox="0 0 800 535" aria-hidden="true"><path class="w" pathLength="1" d="M215 150 400 345"/><path class="w" pathLength="1" d="M400 345 565 130"/><path class="w" pathLength="1" d="M215 150 565 130"/><path class="d" d="M215 150 400 345"/><path class="d" d="M400 345 565 130"/><path class="d" d="M215 150 565 130"/><path class="t" pathLength="1" d="M640 432 478 374"/></svg>
+        <span class="lk" style="--x:30.7em;--y:24.7em"><svg viewBox="0 0 24 24"><use href="#i-lock"/></svg></span><span class="lk" style="--x:48.2em;--y:23.7em"><svg viewBox="0 0 24 24"><use href="#i-lock"/></svg></span><span class="lk" style="--x:39em;--y:14em"><svg viewBox="0 0 24 24"><use href="#i-lock"/></svg></span>
+        <span class="lk bad" style="--x:54.6em;--y:40em"><svg viewBox="0 0 24 24"><use href="#i-no"/></svg></span>
+        <div class="node" style="--x:21.5em;--y:15em"><svg viewBox="0 0 24 24"><use href="#i-laptop"/></svg>Your laptop</div>
+        <div class="node" style="--x:56.5em;--y:13em"><svg viewBox="0 0 24 24"><use href="#i-desktop"/></svg>Workstation</div>
+        <div class="node" style="--x:40em;--y:36em"><svg viewBox="0 0 24 24"><use href="#i-desktop"/></svg>Office PC</div>
+        <div class="node other" style="--x:69em;--y:44em"><svg viewBox="0 0 24 24"><use href="#i-person"/></svg><span><span>Someone else</span><span>Refused</span></span></div>
+      </div>
+    </div>
   </section>
-</main>
 
-<footer>
-  <p>Free and open source (MIT) · <a href="https://github.com/poudel-bibek/Darpan">GitHub</a> · <a href="https://github.com/poudel-bibek/Darpan/releases">Releases</a>
-    · <a href="changelog.html">Changelog</a> · <a href="https://github.com/poudel-bibek/Darpan/blob/main/PROTOCOL.md">Protocol</a> · <a href="https://github.com/poudel-bibek/Darpan/issues">Issues</a></p>
-</footer>
-</body>
-</html>
+  <section class="panel">
+    <div class="say"><h2>You’re never locked out.</h2><p>Sign in after a restart, unlock the screen, and approve what Windows asks, with nobody at the other computer. You turn it on once, on Windows or Linux.</p></div>
+    <div class="stage lake" data-play="700 | >pin 700 | d1 260 | d2 260 | d3 260 | d4 700 | open 1500 | ask 900 | >yes 1000 | press 200 | -press -ask done 3600 | end 600" style="--day:url(img/locked-light.webp);--night:url(img/locked-dark.webp)" role="img" aria-label="Signing in to a locked Windows computer from another one, then approving an administrator prompt.">
+      <div class="set ask open">
+        <div class="win viewer solo"><div class="tb"><i></i><i></i><i></i><b>Office PC</b></div><div class="screen">{% include desk-windows.html %}
+          <div class="uac"><div><p>Do you want to allow this app to make changes to your device?</p><div class="app"><svg viewBox="0 0 24 24"><use href="#i-shield"/></svg><span>Backup<small>Verified publisher</small></span></div><p class="yn"><b data-p="yes">Yes</b><b>No</b></p></div></div>
+          <div class="lockscreen"><p class="clock">9:41<small>Wednesday</small></p><div class="who"><svg viewBox="0 0 24 24"><use href="#i-person"/></svg><p class="pin" data-p="pin" data-aim=".9 .62"><i></i><i></i><i></i><i></i></p></div></div>
+          <span class="pill"></span></div></div>
+        <svg class="pointer" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-pointer"/></svg>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel flip">
+    <div class="say"><h2>Nothing runs until you connect.</h2><p>Darpan uses no processor time while nobody is connected, and about 3% of one core in everyday use. Your games, renders, and training runs keep the rest.</p><p class="fine">Measured on a Linux computer with an NVIDIA graphics card.</p></div>
+    <div class="stage lake" data-play="run 4300 | off 4200 | -run -off 700" style="--day:url(img/idle-light.webp);--night:url(img/idle-dark.webp)" role="img" aria-label="A chart of Darpan's processor use, which drops from 3 percent to zero when you disconnect.">
+      <div class="set run off">
+        <div class="win gauge"><p class="cap">Darpan’s share of one processor core</p><p class="num"><span>3%</span><span>0%</span></p><p class="st"><span>Connected</span><span>Nobody connected</span></p>
+          <svg viewBox="0 0 560 170" preserveAspectRatio="none" aria-hidden="true"><path class="grid" d="M0 42H560M0 85H560M0 128H560"/><g class="rev"><path class="area" d="M0 91.2C1.3 89.1 5.3 82.5 8 78.8C10.7 75.0 13.3 68.5 16 68.6C18.7 68.7 21.3 76.2 24 79.5C26.7 82.8 29.3 88.1 32 88.5C34.7 88.8 37.3 85.5 40 81.7C42.7 78.0 45.3 68.5 48 66.1C50.7 63.7 53.3 65.5 56 67.5C58.7 69.5 61.3 72.0 64 78.3C66.7 84.5 69.3 99.9 72 104.9C74.7 110.0 77.3 107.6 80 108.6C82.7 109.5 85.3 111.7 88 110.5C90.7 109.3 93.3 104.1 96 101.5C98.7 99.0 101.3 96.4 104 95.1C106.7 93.9 109.3 95.8 112 93.9C114.7 92.0 117.3 85.6 120 83.7C122.7 81.7 125.3 84.5 128 82.3C130.7 80.1 133.3 74.4 136 70.3C138.7 66.2 141.3 58.2 144 57.8C146.7 57.3 149.3 64.7 152 67.8C154.7 70.8 157.3 73.4 160 76.0C162.7 78.6 165.3 81.5 168 83.4C170.7 85.3 173.3 87.5 176 87.3C178.7 87.2 181.3 83.6 184 82.3C186.7 80.9 189.3 76.2 192 79.2C194.7 82.2 197.3 96.6 200 100.3C202.7 104.0 205.3 100.4 208 101.4C210.7 102.5 213.3 106.2 216 106.5C218.7 106.8 221.3 105.3 224 103.2C226.7 101.2 229.3 98.8 232 94.2C234.7 89.6 237.3 77.9 240 75.8C242.7 73.6 245.3 82.4 248 81.4C250.7 80.5 253.3 71.4 256 70.1C258.7 68.8 261.3 73.0 264 73.7C266.7 74.3 269.3 74.5 272 74.1C274.7 73.7 277.3 73.5 280 71.2C282.7 68.9 285.3 58.9 288 60.3C290.7 61.7 293.3 74.8 296 79.8C298.7 84.7 300.0 80.0 304 90.0C308.0 100.0 315.7 127.2 320 140.0L330 167.0L338 168.5L560 168.5V170H0Z"/><path class="ln" d="M0 91.2C1.3 89.1 5.3 82.5 8 78.8C10.7 75.0 13.3 68.5 16 68.6C18.7 68.7 21.3 76.2 24 79.5C26.7 82.8 29.3 88.1 32 88.5C34.7 88.8 37.3 85.5 40 81.7C42.7 78.0 45.3 68.5 48 66.1C50.7 63.7 53.3 65.5 56 67.5C58.7 69.5 61.3 72.0 64 78.3C66.7 84.5 69.3 99.9 72 104.9C74.7 110.0 77.3 107.6 80 108.6C82.7 109.5 85.3 111.7 88 110.5C90.7 109.3 93.3 104.1 96 101.5C98.7 99.0 101.3 96.4 104 95.1C106.7 93.9 109.3 95.8 112 93.9C114.7 92.0 117.3 85.6 120 83.7C122.7 81.7 125.3 84.5 128 82.3C130.7 80.1 133.3 74.4 136 70.3C138.7 66.2 141.3 58.2 144 57.8C146.7 57.3 149.3 64.7 152 67.8C154.7 70.8 157.3 73.4 160 76.0C162.7 78.6 165.3 81.5 168 83.4C170.7 85.3 173.3 87.5 176 87.3C178.7 87.2 181.3 83.6 184 82.3C186.7 80.9 189.3 76.2 192 79.2C194.7 82.2 197.3 96.6 200 100.3C202.7 104.0 205.3 100.4 208 101.4C210.7 102.5 213.3 106.2 216 106.5C218.7 106.8 221.3 105.3 224 103.2C226.7 101.2 229.3 98.8 232 94.2C234.7 89.6 237.3 77.9 240 75.8C242.7 73.6 245.3 82.4 248 81.4C250.7 80.5 253.3 71.4 256 70.1C258.7 68.8 261.3 73.0 264 73.7C266.7 74.3 269.3 74.5 272 74.1C274.7 73.7 277.3 73.5 280 71.2C282.7 68.9 285.3 58.9 288 60.3C290.7 61.7 293.3 74.8 296 79.8C298.7 84.7 300.0 80.0 304 90.0C308.0 100.0 315.7 127.2 320 140.0L330 167.0L338 168.5L560 168.5"/></g></svg></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<section class="wrap more">
+  <h2>Everything comes across.</h2>
+  <div class="cards">
+    <article><h3>Files</h3><p>Drop them on the window, or send whole folders either way.</p>
+      <div class="stage mini" data-play="500 | go 1900 | done 2600 | -go -done 500" aria-hidden="true"><div class="set go done"><div class="win pane"><b>This Mac</b><p><svg viewBox="0 0 24 24"><use href="#i-folder"/></svg>Photos</p><p><svg viewBox="0 0 24 24"><use href="#i-folder"/></svg>Papers</p><p class="src"><svg viewBox="0 0 24 24"><use href="#i-doc"/></svg>talk.key</p></div><div class="win pane"><b>Workstation</b><p><svg viewBox="0 0 24 24"><use href="#i-folder"/></svg>model</p><p><svg viewBox="0 0 24 24"><use href="#i-folder"/></svg>data</p><p class="dst"><svg viewBox="0 0 24 24"><use href="#i-doc"/></svg>talk.key</p></div><div class="fly"><svg viewBox="0 0 24 24"><use href="#i-doc"/></svg>talk.key</div></div></div></article>
+    <article><h3>Copy and paste</h3><p>Copy on one computer and paste on the other. From a Mac, ⌘C and ⌘V work in Linux terminals too.</p>
+      <div class="stage mini" data-play="500 | sel 800 | c 900 | -c 500 | v 250 | put 700 | -v 2600 | -sel -put 500" aria-hidden="true"><div class="set sel put"><div class="win snip dark"><p>epoch 40</p><p><mark>loss 0.0231</mark></p><p>saved best.pt</p></div><div class="win snip"><p>Results</p><p class="paste">loss 0.0231</p></div><kbd class="kc">⌘C</kbd><kbd class="kv">⌘V</kbd></div></div></article>
+    <article><h3>Sound</h3><p>Whatever plays there, you hear here.</p>
+      <div class="stage mini" data-play="on 9000" aria-hidden="true"><div class="set on"><div class="win tune"><span class="cover"></span><p>Lake at dawn<small>Playing on Workstation</small></p><div class="eq"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div></div></div></article>
+    <article><h3>Dictation</h3><p>Talk, and your words land at the cursor on the other computer.</p>
+      <div class="stage mini" data-play="500 | talk 900 | w1 700 | w2 800 | w3 900 | w4 600 | -talk 2400 | -w1 -w2 -w3 -w4 300" aria-hidden="true"><div class="set w1 w2 w3 w4"><div class="win memo"><p><span>Move the meeting</span><span> to Friday</span><span> and send everyone</span><span> the new draft.</span></p></div><div class="mic"><svg viewBox="0 0 24 24"><use href="#i-mic"/></svg><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div></div></article>
+    <article><h3>Fits your window</h3><p>A Linux desktop can take the exact size of your window, so text stays sharp.</p>
+      <div class="stage mini" data-play="900 | wide 2800 | -wide 1900" aria-hidden="true"><div class="set wide"><div class="win viewer fit"><div class="tb"><i></i><i></i><i></i><b>Workstation</b></div><div class="screen">{% include desk-linux.html %}</div><svg class="pointer grab" viewBox="0 0 24 24"><use href="#i-pointer"/></svg></div></div></div></article>
+    <article><h3>Any browser</h3><p>On a phone, a tablet, or anywhere without the app, open your computer in a browser. It only needs Tailscale, which is free.</p>
+      <div class="stage mini" aria-hidden="true"><div class="set"><div class="win web"><div class="tb"><i></i><i></i><i></i><span class="url"><svg viewBox="0 0 24 24"><use href="#i-lock"/></svg>workstation</span></div><div class="screen">{% include desk-mac.html %}</div></div></div></div></article>
+  </div>
+</section>
+
+<section id="download" class="wrap download">
+  <h2>Download Darpan.</h2>
+  <p class="lede">Get the full app for the computer you use. For one you only need to reach, Host Only is enough.</p>
+  <div class="picker">
+    <input type="radio" name="os" id="os-macos" checked><input type="radio" name="os" id="os-windows"><input type="radio" name="os" id="os-linux">
+    <div class="tabs"><label for="os-macos">Mac</label><label for="os-windows">Windows</label><label for="os-linux">Linux</label></div>
+
+    <div class="os macos">
+      <article><h3>Full App</h3><p>Connects to your computers, and shares this one.</p><a class="btn dark" href="{{ get }}Darpan-macOS-Full.dmg">Download for Mac</a></article>
+      <article><h3>Host Only</h3><p>Shares this Mac and nothing else. It lives in the menu bar.</p><a class="btn" href="{{ get }}Darpan-macOS-Host.dmg">Download Host Only</a></article>
+      <div class="know"><p>Needs macOS 14 or later, on Apple silicon or Intel.</p><p><b>The first time you open it,</b> macOS says it can’t check Darpan. Click Done, then choose Open Anyway in System Settings, under Privacy &amp; Security.</p><p><b>To share this Mac,</b> allow Screen Recording and Accessibility when it asks.</p></div>
+    </div>
+    <div class="os windows">
+      <article><h3>Full App</h3><p>Connects to your computers, and shares this one.</p><a class="btn dark" href="{{ get }}Darpan-Windows-Full-x64.exe">Download for Windows</a><p class="alt">Also for <a href="{{ get }}Darpan-Windows-Full-arm64.exe">Windows on Arm</a>, or without an installer for <a href="{{ get }}Darpan-Windows-Full-x64.zip">Intel and AMD</a> or <a href="{{ get }}Darpan-Windows-Full-arm64.zip">Arm</a>.</p></article>
+      <article><h3>Host Only</h3><p>Shares this PC and nothing else. It lives in the tray.</p><a class="btn" href="{{ get }}Darpan-Windows-Host-x64.exe">Download Host Only</a><p class="alt">Also for <a href="{{ get }}Darpan-Windows-Host-arm64.exe">Windows on Arm</a>, or without an installer for <a href="{{ get }}Darpan-Windows-Host-x64.zip">Intel and AMD</a> or <a href="{{ get }}Darpan-Windows-Host-arm64.zip">Arm</a>.</p></article>
+      <div class="know"><p>Needs Windows 11, or Windows 10 version 2004 or later.</p><p><b>If Windows doesn’t recognize the app,</b> choose More info, then Run anyway.</p><p><b>To reach the lock screen and administrator prompts,</b> choose that option when you install, and approve it once.</p></div>
+    </div>
+    <div class="os linux">
+      <article><h3>Full App</h3><p>Connects to your computers, and shares this one.</p><a class="btn dark" href="{{ get }}Darpan-Linux-Full-amd64.deb">Download for Linux</a><p class="cmd"><code>sudo apt install ./Darpan-Linux-Full-amd64.deb</code><button type="button" hidden>Copy</button></p></article>
+      <article><h3>Host Only</h3><p>Shares this computer and nothing else.</p><a class="btn" href="{{ get }}Darpan-Linux-Host-amd64.deb">Download Host Only</a><p class="cmd"><code>sudo apt install ./Darpan-Linux-Host-amd64.deb</code><button type="button" hidden>Copy</button></p></article>
+      <div class="know"><p>Needs Ubuntu 24.04 or a similar 64-bit system based on Debian.</p><p><b>To share this computer,</b> choose Ubuntu on Xorg on the login screen. Sharing doesn’t work on Wayland yet, and connecting works on both.</p><p><b>With an NVIDIA graphics card,</b> video costs the processor almost nothing. Others work too, with more effort.</p></div>
+    </div>
+  </div>
+  <p class="fine">Version {{ latest.version }}, released {{ latest.date | date: "%B %-d, %Y" }}. <a href="{{ site.code }}/releases">All versions</a> and <a href="{{ get }}SHA256SUMS.txt">checksums</a>.</p>
+</section>
+
+<section id="setup" class="wrap setup">
+  <h2>Set up in three steps.</h2>
+  <ol>
+    <li><h3>Install it on both computers.</h3><p>On the one you want to reach, turn on sharing.</p></li>
+    <li><h3>Sign in with the same account.</h3><p>Use Google, Apple, GitHub, or Microsoft. The sign-in goes through Tailscale, the free private network inside Darpan.</p></li>
+    <li><h3>Pick your computer.</h3><p>It’s already in the list. The first time, type the password the other computer shows.</p></li>
+  </ol>
+</section>
+
+<section class="wrap latest">
+  <h2>What’s new</h2>
+  <div class="cards">
+  {% for r in releases limit: 4 %}
+    <a href="changelog.html#v{{ r.version }}"><time datetime="{{ r.date | date: '%Y-%m-%d' }}">{{ r.date | date: "%b %-d, %Y" }}</time><span>{{ r.title | smartify }}</span></a>
+  {% endfor %}
+  </div>
+  <p><a href="changelog.html">See every change</a></p>
+</section>
+
+<section class="last">
+  <div class="wrap"><h2>Stop paying for remote desktop.</h2><p class="cta"><a class="btn dark" href="#download">Download<span class="for-os"></span></a></p></div>
+  <div class="shore lake" style="--day:url(img/end-light.webp);--night:url(img/end-dark.webp)"></div>
+</section>

@@ -1,0 +1,13 @@
+# GitHub builds this folder into the website after every push to main. Nothing to run by hand.
+title: Darpan
+description: Darpan is a free, open-source remote desktop for Mac, Windows, and Linux. It feels local, stays private, and uses no processor time while nobody is connected.
+code: https://github.com/poudel-bibek/Darpan
+home: https://poudel-bibek.github.io/Darpan/
+collections:
+  releases:          # _releases/<version>.md, one short file per release
+    output: false
+future: true         # a release dated today shows at once, in any time zone
+timezone: UTC
+kramdown:
+  auto_ids: false
+exclude: [README.md]
