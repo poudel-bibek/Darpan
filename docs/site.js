@@ -30,7 +30,7 @@ const still = matchMedia("(prefers-reduced-motion: reduce)");
 function play(stage) {
   const set = stage.querySelector(".set"), finished = set.className;
   const moments = stage.dataset.play.split("|").map((m) => m.trim().split(/\s+/));
-  let at = 0, timer = 0, on = false, hand = false;
+  let at = 0, from = 0, timer = 0, on = false, hand = false;
   const clear = () => { at = 0; set.className = "set live"; };
   const turn = () => {
     let wait = 0;
@@ -63,14 +63,15 @@ function play(stage) {
     set.classList.add("busy-" + n);
     timer = setTimeout(open, 600);
   };
-  // the steps beside a picture go straight to their part of it (or to the end of that part, when nothing should move)
+  // start over, or at the step someone chose
+  const begin = () => { clear(); while (at < from) turn(); from = 0; };
+  // choosing a step brings the picture into view and plays from there, or shows how it ends when nothing should move
   for (const b of stage.parentNode.querySelectorAll(":scope > ol [data-go]")) b.onclick = () => {
-    const from = moments.findIndex((m) => m[0] === "@" + b.dataset.go);
+    from = moments.findIndex((m) => m[0] === "@" + b.dataset.go);
     clearTimeout(timer);
-    clear();
-    while (at < from) turn();
-    if (!still.matches) return step();
-    do turn(); while (at < moments.length - 2 && moments[at][0][0] !== "@");
+    if (still.matches) { begin(); do turn(); while (at < moments.length - 2 && moments[at][0][0] !== "@"); }
+    else if (on) { begin(); step(); }
+    stage.scrollIntoView({ block: "nearest" });
   };
   // wait at the first moment, so nothing jumps back when the picture comes into view
   if (!still.matches) { clear(); turn(); }
@@ -78,8 +79,8 @@ function play(stage) {
     if (hand || visible === on) return;
     on = visible;
     clearTimeout(timer);
-    if (still.matches) set.className = finished;
-    else if (on) { clear(); void set.offsetWidth; step(); }
+    if (still.matches) { if (!set.classList.contains("live")) set.className = finished; }
+    else if (on) { begin(); void set.offsetWidth; step(); }
   };
 }
 
