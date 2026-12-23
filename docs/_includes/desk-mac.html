@@ -1,6 +1,6 @@
 <div class="desk mac">
   <div class="bar"><b>{{ include.app | default: "Notes" }}</b><span>File</span><span>Edit</span><span>View</span><span class="tray"><svg viewBox="0 0 24 24"><use href="#i-wifi"/></svg><b>9:41</b></span></div>
-  {% unless include.app %}<div class="mw notes"><div class="side"><i></i><i class="on"></i><i></i><i></i></div>
+  {% unless include.app %}<div class="mw notes"><div class="side"><span class="lights"><b></b><b></b><b></b></span><i></i><i class="on"></i><i></i><i></i></div>
     <div class="note"><h4>To do</h4><p class="k k1"><i></i>Send the slides</p><p class="k k2"><i></i>Pay the electric bill</p><p class="k k3"><i></i>Book a dentist</p><p class="k k4"><i></i>Buy printer paper</p><p class="k k5"><i></i>Back up the laptop</p></div></div>{% endunless %}
   <div class="mdock"><i></i><i></i><i class="on"></i><i></i><i></i><i></i></div>
 </div>

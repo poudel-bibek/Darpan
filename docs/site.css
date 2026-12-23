@@ -8,7 +8,7 @@
   --link: #2f5bd3; --button: #2f5bd3; --press: #274ec0; --on-button: #ffffff;
   /* the windows in the pictures, and the three desktops inside them */
   --w: #ffffff; --w2: #f3f5f9; --wi: #171c2e; --wm: #5f677d; --wl: rgb(18 23 43 / .10); --good: #1f9d5b; --bad: #c23a44;
-  --ubuntu: linear-gradient(118deg, #2c0a2b, #5c1d52 38%, #a5354b 72%, #e4572a); --d2: #3f68cf; --d3: #93abe6; --paper: #ffffff; --paper2: #f3f5f9;
+  --ubuntu: linear-gradient(118deg, #2c0a2b, #5c1d52 38%, #a5354b 72%, #e4572a); --win: linear-gradient(160deg, #d3e6fb, #8dbbf1); --folds: 1; --mac: linear-gradient(155deg, #2a6ce0, #6b6ce4 42%, #b27ada 72%, #f0a5bd); --paper: #ffffff; --paper2: #f3f5f9;
   --shade: 0 .1em .2em rgb(18 28 66 / .08), 0 1.2em 3em rgb(18 28 66 / .14);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light dark;
@@ -19,7 +19,7 @@
     --ink: #e6e9f1; --text: #b5bbca; --muted: #939bae; --line: rgb(230 233 241 / .12);
     --link: #8dabff; --button: #6b93ff; --press: #7ea1ff; --on-button: #081126;
     --w: #1d212c; --w2: #262b38; --wi: #e6e9f1; --wm: #9ba3b6; --wl: rgb(230 233 241 / .11); --good: #46c07f; --bad: #ff8c92;
-    --ubuntu: linear-gradient(118deg, #240823, #4d1845 38%, #8a2c40 72%, #c04a25); --d2: #345ab8; --d3: #6f86bf; --paper: #dde2ee; --paper2: #ced5e5;
+    --ubuntu: linear-gradient(118deg, #240823, #4d1845 38%, #8a2c40 72%, #c04a25); --win: linear-gradient(160deg, #2f5a92, #15305c); --folds: .55; --mac: linear-gradient(155deg, #2453ab, #5152b0 42%, #865ca5 72%, #b47b8f); --paper: #dde2ee; --paper2: #ced5e5;
     --shade: 0 .1em .2em rgb(0 0 0 / .25), 0 1.2em 3em rgb(0 0 0 / .32);
   }
 }
@@ -172,42 +172,52 @@ html:not(.js) .under { visibility: hidden; }
 .lines .meter { flex: 1; max-width: 13em; height: .55em; border-radius: 1em; background: #5a3350; overflow: hidden; }
 .lines .meter i { display: block; height: 100%; border-radius: 1em; background: #e95420; transform-origin: 0 0; }
 
-.windows { background: var(--d2); }
+/* Office PC runs Windows 11 */
+.windows { background: var(--win); }
+.windows::before { content: ""; position: absolute; inset: 0; background: url(img/folds.svg) center / cover; opacity: var(--folds); }
 .task { position: absolute; z-index: 3; inset: auto 0 0; height: 3.5em; display: grid; place-content: center; background: var(--paper2); color: #171c2e; }
 .task span { display: flex; gap: .9em; }
-.task i:not(.start) { width: 2.2em; height: 2.2em; border-radius: .55em; background: #b9c7ea; }
-.task .on:not(.start) { background: #2f5bd3; }
+.task i:not(.start) { position: relative; width: 2.2em; height: 2.2em; border-radius: .5em; background: #b5c6de; }
+.task .on:not(.start) { background: #0f7a45; }
+.task .on::after { content: ""; position: absolute; left: 50%; bottom: -.45em; translate: -50%; width: 1.1em; height: .22em; border-radius: 1em; background: #005fb8; }
 .task .start { width: 2.2em; height: 2.2em; display: grid; grid-template-columns: 1fr 1fr; gap: .14em; padding: .2em; }
-.start b { background: #171c2e; border-radius: .1em; }
+.start b { background: #0a6fd6; border-radius: .1em; }
 .task em { position: absolute; right: 1.2em; top: 0; bottom: 0; display: grid; place-content: center; font-style: normal; font-size: 1.1em; }
-.sheet { left: 13%; top: 10%; width: 74%; height: 72%; background: var(--paper); color: #171c2e; }
+.sheet { left: 8%; top: 10%; width: 72%; height: 71%; background: var(--paper); color: #171c2e; }
 .wbar { display: flex; justify-content: space-between; align-items: center; height: 2.3em; padding: 0 1.1em; font-size: 1.15em; font-weight: 500; background: var(--paper2); }
 .wbar span { display: flex; gap: 1em; }
 .wbar i { width: .75em; height: .75em; border: .1em solid #737c93; border-radius: .1em; }
 .wbar i:first-child { height: 0; align-self: center; border-width: .1em 0 0; }
-.wbar i:last-child { border-radius: 50%; }
+.wbar i:last-child { border: 0; background: linear-gradient(45deg, #0000 45%, #737c93 45% 55%, #0000 55%), linear-gradient(-45deg, #0000 45%, #737c93 45% 55%, #0000 55%); }
 .cells { display: grid; grid-template-columns: 1.15fr 1fr; gap: 2em; padding: 1.4em 1.6em; height: calc(100% - 2.6em); }
 .cells table { font-size: 1.4em; border-collapse: collapse; width: 100%; height: 100%; }
-.cells th, .cells td { padding: 0 .7em; border: .07em solid #dbe1ee; text-align: right; font-weight: 400; }
+.cells th, .cells td { padding: 0 .7em; border: .07em solid rgb(18 23 43 / .13); text-align: right; font-weight: 400; }
 .cells th:first-child { text-align: left; color: #4a536b; }
 .cells tr:first-child th { background: var(--paper2); color: #4a536b; }
 .sum th, .sum td { font-weight: 600 !important; }
 .bars { display: flex; align-items: flex-end; gap: .8em; padding: 0 .4em; border-bottom: .1em solid #b3bcd0; }
-.bars i { flex: 1; height: calc(var(--h) * 100%); border-radius: .3em .3em 0 0; background: #2f5bd3; transform-origin: 0 100%; }
+.bars i { flex: 1; height: calc(var(--h) * 100%); border-radius: .3em .3em 0 0; background: #0f7a45; transform-origin: 0 100%; }
 
-.mac { background: var(--d3); }
-.mac .bar { gap: 1.2em; background: rgb(8 12 30 / .34); }
-.mdock { position: absolute; left: 50%; bottom: 1em; translate: -50%; display: flex; gap: .7em; padding: .6em .7em; border-radius: 1.2em; background: rgb(8 12 30 / .2); }
-.mdock i { background: rgb(255 255 255 / .45); }
+/* Home Mac runs macOS */
+.mac { background: var(--mac); }
+.mac .bar { gap: 1.2em; background: rgb(8 12 30 / .26); }
+.mdock { position: absolute; left: 50%; bottom: 1em; translate: -50%; display: flex; gap: .7em; padding: .6em .7em; border-radius: 1.2em; background: rgb(255 255 255 / .26); box-shadow: inset 0 0 0 .07em rgb(255 255 255 / .3); }
+.mdock i { background: rgb(255 255 255 / .5); }
+.mdock .on { position: relative; }
+.mdock .on::after { content: ""; position: absolute; left: 50%; bottom: -.45em; translate: -50%; width: .3em; height: .3em; border-radius: 50%; background: #fff; }
 .notes { left: 17%; top: 12%; width: 66%; height: 68%; display: grid; grid-template-columns: 27% 1fr; background: var(--paper); color: #171c2e; border-radius: 1em; }
-.side { display: grid; align-content: start; gap: .7em; padding: 1.4em 1em; background: var(--paper2); }
-.side i { height: 2.9em; border-radius: .6em; background: linear-gradient(#b9c2d6 0 0) .8em .8em / 60% .45em no-repeat, linear-gradient(#d3daea 0 0) .8em 1.7em / 42% .4em no-repeat; }
-.side .on { background-color: #dce5fa; }
+.side { display: grid; align-content: start; gap: .7em; padding: 1.1em 1em; background: var(--paper2); }
+.lights { display: flex; gap: .55em; margin: 0 0 .5em .15em; }
+.lights b { width: .95em; height: .95em; border-radius: 50%; background: #fe5f57; }
+.lights b:nth-child(2) { background: #febc2e; }
+.lights b:nth-child(3) { background: #28c840; }
+.side i { height: 2.9em; border-radius: .6em; background: linear-gradient(rgb(18 23 43 / .28) 0 0) .8em .8em / 60% .45em no-repeat, linear-gradient(rgb(18 23 43 / .15) 0 0) .8em 1.7em / 42% .4em no-repeat; }
+.side .on { background-color: color-mix(in srgb, #f5c84a 55%, var(--paper2)); }
 .note { padding: 1.9em 2.2em; }
 .note h4 { margin: 0 0 .7em; font-size: 2em; font-weight: 600; letter-spacing: -.012em; }
 .k { display: flex; align-items: center; gap: .65em; margin-bottom: .8em; font-size: 1.5em; }
 .k i { position: relative; width: 1.15em; height: 1.15em; border-radius: 50%; border: .1em solid #aab3c8; flex: none; }
-.k i::after { content: ""; position: absolute; inset: -.1em; border-radius: 50%; background: #2f5bd3; }
+.k i::after { content: ""; position: absolute; inset: -.1em; border-radius: 50%; background: #dd9a00; }
 .k i::before { content: ""; position: absolute; z-index: 1; left: .33em; top: .12em; width: .25em; height: .5em; border: solid #fff; border-width: 0 .13em .13em 0; rotate: 42deg; }
 .k4 i::before, .k4 i::after, .k5 i::before, .k5 i::after { opacity: 0; }
 
@@ -286,13 +296,13 @@ html:not(.js) .under { visibility: hidden; }
 .uac > div { width: 30em; padding: 1.7em; border-radius: .9em; background: var(--paper); color: #171c2e; }
 .uac p { text-wrap: wrap; font-size: 1.5em; font-weight: 500; line-height: 1.3; }
 .prog { display: flex; align-items: center; gap: .9em; margin: 1.3em 0; }
-.prog svg { width: 3.2em; height: 3.2em; color: #2f5bd3; }
+.prog svg { width: 3.2em; height: 3.2em; color: #005fb8; }
 .prog span { font-size: 1.35em; line-height: 1.3; }
 .prog small { display: block; font-size: .85em; color: #535b71; }
 .uac .yn { display: grid; grid-template-columns: 1fr 1fr; gap: .6em; font-size: 1.3em; text-align: center; }
 .yn b { padding: .5em 0; border-radius: .4em; background: color-mix(in srgb, #171c2e, var(--paper) 90%); font-weight: 500; }
-.yn b:first-child { background: #2f5bd3; color: #fff; }
-.lockscreen { color: #fff; background: color-mix(in srgb, var(--d2), #0c1533 40%); }
+.yn b:first-child { background: #005fb8; color: #fff; }
+.lockscreen { color: #fff; background: linear-gradient(165deg, #0b2f7d, #1557b8 70%, #2f78d0); }
 .open .lockscreen { transform: translateY(-101%); }
 .live.open .lockscreen { transition: transform .5s cubic-bezier(.6, 0, .3, 1); }
 .clock { position: absolute; left: 0; right: 0; top: 13%; text-align: center; font-size: 6em; font-weight: 600; line-height: 1; letter-spacing: -.03em; }
@@ -420,7 +430,7 @@ html:not(.js) .under { visibility: hidden; }
 /* setting up: both computers go through it together, then one opens the other */
 .setup, .last { margin-top: clamp(5rem, 10vw, 8.5rem); }
 .duo { aspect-ratio: 120 / 51.5; margin-top: 2rem; }
-.duo .set { --wide: 53.5em; --y: 4em; }
+.duo .set { --wide: 53.5em; --y: 4em; --px: 110em; --py: 36em; }
 .duo .side1 { --x: 4em; } .duo .side2 { --x: 62.5em; }
 .scr { position: relative; height: 40em; border-radius: 1em; overflow: hidden; box-shadow: var(--shade); }
 .app { left: 50%; top: 45.5%; width: 32em; height: 29em; translate: -50% -50%; }
@@ -564,7 +574,7 @@ html:not(.js) .under { visibility: hidden; }
   .net .other { --x: 61em !important; --y: 46.5em !important; }
   /* setting up: one above the other */
   .duo { aspect-ratio: 50 / 75; }
-  .duo .set { font-size: 2cqw; --wide: 45em; }
+  .duo .set { font-size: 2cqw; --wide: 45em; --px: 44em; --py: 66em; }
   .duo .side1, .duo .side2 { --x: 2.5em; } .duo .side1 { --y: 2.2em; } .duo .side2 { --y: 38.5em; }
   .side1 > .cap, .side2 > .cap { font-size: 1.75em; }
   .scr { height: 31em; }

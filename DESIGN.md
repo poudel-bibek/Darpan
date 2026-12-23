@@ -29,10 +29,11 @@ One hue does the work. It's the cobalt in the middle of the logo, and the app's 
 | Green | `#1f9d5b` | `#46c07f` | A computer that's ready |
 | Red | `#c23a44` | `#ff8c92` | Somebody refused |
 
-* Gold and pink belong to the logo and appear nowhere else.
-* Workstation looks like Ubuntu, so people see at once that it's Linux: aubergine to orange, an aubergine
-  terminal, and orange for what's running. We draw it ourselves and use none of Ubuntu's own artwork.
-* The Windows and Mac desktops are shades of cobalt. You tell them apart by their bars.
+* Gold and pink belong to the logo. Apart from those desktops, they appear nowhere else.
+* Each desktop in a picture looks like its own system, so people know at once which one it is. Workstation is
+  Ubuntu: aubergine to orange, with an aubergine terminal. Office PC is Windows 11: soft blue folds, with a pale
+  taskbar. Home Mac is macOS: blue to violet to pink, with red, yellow, and green buttons. We draw all three
+  ourselves and use nobody's wallpaper, logo, or app icons.
 * The site follows the visitor's light or dark setting. In dark, no large area is white: paper in a picture
   is `#dde2ee`.
 * Text has a contrast of at least 4.5 to 1 with what's behind it.
