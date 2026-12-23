@@ -93,7 +93,7 @@ html:not(.js) .under { visibility: hidden; }
 .cap { font-size: 1.15em; font-weight: 500; color: var(--wm); }
 .pointer { position: absolute; left: 0; top: 0; z-index: 9; width: 2.5em !important; height: 2.5em !important; margin: -.17em 0 0 -.31em; transform: translate(var(--px, 60em), var(--py, 30em)); transition: transform .75s cubic-bezier(.45, .05, .2, 1), opacity .3s; filter: drop-shadow(0 .15em .25em rgb(0 0 0 / .3)); }
 .set:not(.live) .pointer, .hand .pointer { opacity: 0; }
-.press .pointer { scale: .86; }
+.press .pointer { transform: translate(var(--px), var(--py)) scale(.86); transform-origin: 12% 7%; transition-duration: .12s; }
 
 /* the list of computers */
 .connect { left: 9em; bottom: calc(100% - var(--shore)); width: 28em; padding: 0 1.9em 1.5em; display: flex; flex-direction: column; align-items: center; z-index: 5; }
@@ -133,7 +133,9 @@ html:not(.js) .under { visibility: hidden; }
 .front-1 .v1, .front-2 .v2, .front-3 .v3 { z-index: 4; }
 .on-1.front-2 .v1, .on-1.front-3 .v1, .on-2.front-1 .v2, .on-2.front-3 .v2, .on-3.front-1 .v3, .on-3.front-2 .v3 { z-index: 2; transform: translateY(-2.9em) scale(.955); transform-origin: 50% 0; }
 .on-1.on-2.front-3 .v1, .on-2.on-3.front-1 .v3, .on-1.on-3.front-2 .v3 { z-index: 1; transform: translateY(-5.4em) scale(.91); }
-.end .viewer { opacity: 0 !important; }
+/* the ones behind go first, so nothing shows through the one in front */
+.end .viewer { opacity: 0 !important; transition: opacity .15s; }
+.end.front-3 .v3 { transition: opacity .35s .15s; }
 .screen { position: relative; aspect-ratio: 16 / 10; overflow: hidden; }
 .pill { position: absolute; z-index: 6; right: 11%; top: 6%; width: 3.4em; height: 1.7em; border-radius: 1em; background: rgb(18 20 24 / .62); border: .08em solid rgb(255 255 255 / .14); }
 .pill::before { content: ""; position: absolute; left: .85em; top: .4em; width: .55em; height: .75em; background: radial-gradient(circle, rgb(255 255 255 / .6) 38%, #0000 42%) 0 0 / .3em .3em; }
