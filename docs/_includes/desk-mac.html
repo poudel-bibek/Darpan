@@ -1,6 +1,6 @@
 <div class="desk mac">
-  <div class="bar"><svg viewBox="0 0 24 24"><use href="#i-apple"/></svg><b>Notes</b><span>File</span><span>Edit</span><span>View</span><span class="tray"><svg viewBox="0 0 24 24"><use href="#i-wifi"/></svg><b>9:41</b></span></div>
-  <div class="mw notes"><div class="side"><i></i><i class="on"></i><i></i><i></i></div>
-    <div class="note"><h4>Trip to Pokhara</h4><p class="k k1"><i></i>Boat on the lake at dawn</p><p class="k k2"><i></i>Walk up to Sarangkot</p><p class="k k3"><i></i>Call home</p><p class="k k4"><i></i>Pack the warm jacket</p><div class="photo"></div></div></div>
-  <div class="mdock"><i style="--c:#4f8df0"></i><i style="--c:#54c06a"></i><i style="--c:#f4c542"></i><i style="--c:#e8604c"></i><i style="--c:#9b6be0"></i><i style="--c:#9aa3b2"></i></div>
+  <div class="bar"><b>{{ include.app | default: "Notes" }}</b><span>File</span><span>Edit</span><span>View</span><span class="tray"><svg viewBox="0 0 24 24"><use href="#i-wifi"/></svg><b>9:41</b></span></div>
+  {% unless include.app %}<div class="mw notes"><div class="side"><i></i><i class="on"></i><i></i><i></i></div>
+    <div class="note"><h4>To do</h4><p class="k k1"><i></i>Send the slides</p><p class="k k2"><i></i>Pay the electric bill</p><p class="k k3"><i></i>Book a dentist</p><p class="k k4"><i></i>Buy printer paper</p><p class="k k5"><i></i>Back up the laptop</p></div></div>{% endunless %}
+  <div class="mdock"><i></i><i></i><i class="on"></i><i></i><i></i><i></i></div>
 </div>

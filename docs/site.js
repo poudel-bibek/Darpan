@@ -23,68 +23,71 @@ for (const b of document.querySelectorAll(".cmd button")) {
   };
 }
 
-// Pictures that stand on the water get their reflection: a second copy, upside down, that follows every change
-for (const set of document.querySelectorAll(".big .set, [data-draw] .set, .set:has(.solo), .set:has(.gauge)")) {
-  const twin = set.cloneNode(true);
-  twin.classList.add("mirror");
-  twin.inert = true;
-  twin.removeAttribute("role");
-  twin.setAttribute("aria-hidden", "true");
-  set.parentNode.prepend(twin);
-}
-
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-// A scene is a list of moments: "+class -class >target milliseconds". The styles do the moving; this only turns the pages.
+// A picture is a list of moments: "@part +class -class >target milliseconds". The styles do the moving; this only
+// turns the pages.
 function play(stage) {
-  const sets = [...stage.querySelectorAll(".set")], lead = sets.at(-1), first = lead.className;
+  const set = stage.querySelector(".set"), finished = set.className;
   const moments = stage.dataset.play.split("|").map((m) => m.trim().split(/\s+/));
   let at = 0, timer = 0, on = false, hand = false;
-  const each = (f) => sets.forEach((s) => f(s.classList));
-  const clear = () => sets.forEach((s) => { s.className = "set live" + (s === lead ? "" : " mirror"); });
-  const step = () => {
-    if (at === moments.length) { at = 0; clear(); }
+  const clear = () => { at = 0; set.className = "set live"; };
+  const turn = () => {
     let wait = 0;
     for (const t of moments[at++]) {
       if (/^\d+$/.test(t)) wait = +t;
       else if (t[0] === ">") aim(t.slice(1));
-      else if (t[0] === "-") each((c) => c.remove(t.slice(1)));
-      else each((c) => c.add(t));
+      else if (t[0] === "-") set.classList.remove(t.slice(1));
+      else if (t[0] !== "@") set.classList.add(t);
     }
-    timer = setTimeout(step, wait);
+    return wait;
+  };
+  const step = () => {
+    if (at === moments.length) clear();
+    timer = setTimeout(step, turn());
   };
   const aim = (name) => {
-    const goal = lead.querySelector(`[data-p="${name}"]`), [x, y] = (goal.dataset.aim || ".62 .55").split(" ");
-    const to = goal.getBoundingClientRect(), box = lead.getBoundingClientRect(), em = parseFloat(getComputedStyle(lead).fontSize);
-    for (const s of sets) {
-      s.style.setProperty("--px", (to.left + to.width * x - box.left) / em + "em");
-      s.style.setProperty("--py", (to.top + to.height * y - box.top) / em + "em");
-    }
+    const goal = set.querySelector(`[data-p="${name}"]`), [x, y] = (goal.dataset.aim || ".62 .55").split(" ");
+    const to = goal.getBoundingClientRect(), box = set.getBoundingClientRect(), em = parseFloat(getComputedStyle(set).fontSize);
+    set.style.setProperty("--px", (to.left + to.width * x - box.left) / em + "em");
+    set.style.setProperty("--py", (to.top + to.height * y - box.top) / em + "em");
   };
   // a click takes over from the show
-  for (const b of lead.querySelectorAll("[data-pick]")) b.onclick = () => {
+  for (const b of set.querySelectorAll("[data-pick]")) b.onclick = () => {
     const n = b.dataset.pick;
     clearTimeout(timer);
-    if (!hand) { hand = true; each((c) => { c.remove("end", "press", "busy-1", "busy-2", "busy-3"); c.add("live", "hand"); }); }
-    const open = () => each((c) => { c.remove("busy-" + n, "front-1", "front-2", "front-3"); c.add("on-" + n, "front-" + n); });
-    if (lead.classList.contains("on-" + n)) return open();
-    each((c) => { c.remove("busy-1", "busy-2", "busy-3"); c.add("busy-" + n); });
+    if (!hand) { hand = true; set.classList.remove("end", "press"); set.classList.add("live", "hand"); }
+    set.classList.remove("busy-1", "busy-2", "busy-3");
+    const open = () => { set.classList.remove("busy-" + n, "front-1", "front-2", "front-3"); set.classList.add("on-" + n, "front-" + n); };
+    if (set.classList.contains("on-" + n)) return open();
+    set.classList.add("busy-" + n);
     timer = setTimeout(open, 600);
   };
+  // the steps beside a picture go straight to their part of it (or to the end of that part, when nothing should move)
+  for (const b of stage.parentNode.querySelectorAll(":scope > ol [data-go]")) b.onclick = () => {
+    const from = moments.findIndex((m) => m[0] === "@" + b.dataset.go);
+    clearTimeout(timer);
+    clear();
+    while (at < from) turn();
+    if (!still.matches) return step();
+    do turn(); while (at < moments.length - 2 && moments[at][0][0] !== "@");
+  };
+  // wait at the first moment, so nothing jumps back when the picture comes into view
+  if (!still.matches) { clear(); turn(); }
   return (visible) => {
     if (hand || visible === on) return;
     on = visible;
     clearTimeout(timer);
-    if (still.matches) return sets.forEach((s) => (s.className = first + (s === lead ? "" : " mirror")));
-    if (on) { at = 0; clear(); void lead.offsetWidth; step(); }
+    if (still.matches) set.className = finished;
+    else if (on) { clear(); void set.offsetWidth; step(); }
   };
 }
 
-// One lotus, drawn on both screens at once
+// One sketch, drawn on both screens at once
 function draw(stage) {
-  const sheets = [...stage.querySelectorAll(".lotus")].map((s) => ({ paths: [...s.querySelectorAll("path[pathLength]")], pen: s.querySelector(".pen") }));
+  const sheets = [...stage.querySelectorAll(".sketch")].map((s) => ({ paths: [...s.querySelectorAll("path[pathLength]")], pen: s.querySelector(".pen") }));
   const sizes = sheets[0].paths.map((p) => { p.removeAttribute("pathLength"); const n = p.getTotalLength(); p.setAttribute("pathLength", 1); return n; });
-  const total = sizes.reduce((a, b) => a + b), speed = 330, hold = 2600;
+  const total = sizes.reduce((a, b) => a + b), speed = 260, hold = 3000;
   let frame = 0, begun = 0, on = false;
   const show = (now) => {
     begun ||= now;
@@ -92,24 +95,23 @@ function draw(stage) {
     if (left > total + (hold / 1000) * speed) { begun = now; left = 0; }
     let i = 0;
     while (i < sizes.length && left >= sizes[i]) left -= sizes[i++];
-    const over = i === sizes.length, tip = sheets[0].paths[Math.min(i, sizes.length - 1)];
-    const spot = over ? null : tip.getPointAtLength(left);
+    const last = sheets[0].paths[Math.min(i, sizes.length - 1)], spot = last.getPointAtLength(i < sizes.length ? left : sizes.at(-1));
     for (const { paths, pen } of sheets) {
       paths.forEach((p, k) => {
         const part = k < i ? 1 : k === i ? left / sizes[k] : 0;
         p.style.strokeDashoffset = 1 - part;
         p.style.visibility = part ? "visible" : "hidden";
-        p.style.fillOpacity = part < 1 ? 0 : 1;
       });
-      if (spot) pen.setAttribute("transform", `translate(${spot.x} ${spot.y})`);
+      pen.setAttribute("transform", `translate(${spot.x} ${spot.y})`);
     }
     frame = requestAnimationFrame(show);
   };
+  if (!still.matches) sheets.forEach(({ paths }) => paths.forEach((p) => (p.style.visibility = "hidden")));
   return (visible) => {
     if (visible === on || still.matches) return;
     on = visible;
     cancelAnimationFrame(frame);
-    stage.querySelectorAll(".set").forEach((s) => s.classList.add("live"));
+    stage.querySelector(".set").classList.add("live");
     if (on) { begun = 0; frame = requestAnimationFrame(show); }
   };
 }
