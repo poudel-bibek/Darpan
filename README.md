@@ -62,10 +62,10 @@ with the same account, and open the host's address in Chrome, Safari, Edge, or F
 * **Never locked out.** Sign in after a restart, unlock the screen, and approve what Windows asks, with
   nobody at the other computer. Turn it on once, on Windows or Linux.
 * **Light.** 0 % CPU while nobody is connected, and about 3 % of one core in everyday use.
-* **Everything comes across.** Files and folders, copy and paste, sound, and dictation. ⌘C and ⌘V work in
-  Linux terminals too.
-* **Fits your window.** A Linux desktop takes the exact size of your window, so text stays sharp. Open
-  several computers at once, and pick any monitor.
+* **Everything comes across.** Files and folders, copy and paste, sound, and dictation. From a Mac, ⌘C
+  and ⌘V work in Linux terminals too.
+* **Fits your window.** A Linux desktop can take the exact size of your window, so text stays sharp.
+  Open several computers at once, and pick any monitor.
 * **Any browser.** Without the app, open your computer in Chrome, Safari, Edge, or Firefox.
 
 ## Performance

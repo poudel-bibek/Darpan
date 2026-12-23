@@ -439,7 +439,7 @@ html:not(.js) .under { visibility: hidden; }
 .shore { height: clamp(14rem, 34vw, 32rem); margin-top: 1rem; background-color: transparent; background-position: 50% 60%; -webkit-mask: linear-gradient(#0000, #000 45%); mask: linear-gradient(#0000, #000 45%); }
 
 .foot { padding: 3rem 0 3.5rem; background: var(--card); }
-.log ~ .foot, main:has(.log) + .foot { margin-top: 6rem; }
+main:has(.log) + .foot { margin-top: 6rem; }
 .foot .wrap { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 2rem; }
 .foot h2 { margin-bottom: .5rem; font-size: .9375rem; font-weight: 400; letter-spacing: 0; line-height: 1.6; color: var(--muted); }
 .foot a { display: block; width: fit-content; padding: .2rem 0; color: var(--ink); font-size: .9375rem; }
@@ -462,7 +462,7 @@ html:not(.js) .under { visibility: hidden; }
 .what ul { padding-left: 1.05rem; }
 .what li { margin-bottom: .4rem; padding-left: .1rem; }
 .what li::marker { color: var(--muted); font-size: .8em; }
-.what li b, .what li strong { font-weight: 500; }
+.what li strong { font-weight: 500; }
 .what li > em:last-child { margin-left: .3rem; color: var(--ink); font-size: .8125rem; font-style: normal; white-space: nowrap; }
 .older { padding-top: 2.25rem; border-top: 1px solid var(--line); }
 
