@@ -63,7 +63,8 @@ One set, in `docs/_includes/icons.html`.
 * An icon sits beside a word or inside a picture of the app. It never stands alone as decoration.
 * No emoji, which look different on every system, and no other company's logo.
 * The pointer is the one in the logo, white with a dark outline. It's the only pointer in any picture.
-* The logo is used whole, with nothing added and no recoloring, and never smaller than 24 pixels.
+* The logo is used whole, with nothing added and no recoloring, and never smaller than 24 pixels
+  except in a browser tab. `favicon.ico` and `apple-touch-icon.png` in `docs/` are drawn from it.
 
 ## Windows and shapes
 
