@@ -28,7 +28,7 @@ Every desktop platform comes in two builds: **Full App** *(connect to other comp
 
 Or open any host in **Chrome, Safari, Edge, or Firefox** — nothing to install. Checksums: [SHA256SUMS.txt](https://github.com/poudel-bibek/Darpan/releases/latest/download/SHA256SUMS.txt) · [All releases](https://github.com/poudel-bibek/Darpan/releases).
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/readme-dark.webp"><img src="docs/img/readme-light.webp" width="880" alt="Darpan's list of computers beside the open desktops of a workstation, an office PC and a home Mac"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/readme-dark.webp"><img src="docs/img/readme-light.webp" width="880" alt="Three computers in a row, with a workstation open and an office PC and a home Mac waiting beside it"></picture></p>
 
 ## Get started
 

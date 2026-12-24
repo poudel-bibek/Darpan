@@ -9,6 +9,18 @@ if (os) {
   pick(os);
   for (const e of document.querySelectorAll(".for-os")) e.textContent = " for " + { windows: "Windows", linux: "Linux", macos: "Mac" }[os];
 }
+// Darpan doesn't install on a phone or tablet, so there the page offers to send itself to a computer
+if (phone) {
+  document.documentElement.classList.add("phone");
+  const send = document.querySelector(".handoff .btn"), url = "https://" + location.host + location.pathname + "#download";
+  if (send && !navigator.share) send.textContent = "Copy the link";
+  if (send) send.onclick = async () => {
+    if (navigator.share) return navigator.share({ title: "Darpan", url }).catch(() => {});   // closed without sending
+    await navigator.clipboard.writeText(url);
+    send.textContent = "Copied";
+    setTimeout(() => (send.textContent = "Copy the link"), 1400);
+  };
+}
 const fromHash = () => { if (/^#(macos|windows|linux)$/.test(location.hash) && pick(location.hash.slice(1))) document.getElementById("download").scrollIntoView(); };
 addEventListener("hashchange", fromHash);
 fromHash();
@@ -54,14 +66,10 @@ function play(stage) {
   };
   // a click takes over from the show
   for (const b of set.querySelectorAll("[data-pick]")) b.onclick = () => {
-    const n = b.dataset.pick;
     clearTimeout(timer);
-    if (!hand) { hand = true; set.classList.remove("end", "press"); set.classList.add("live", "hand"); }
-    set.classList.remove("busy-1", "busy-2", "busy-3");
-    const open = () => { set.classList.remove("busy-" + n, "front-1", "front-2", "front-3"); set.classList.add("on-" + n, "front-" + n); };
-    if (set.classList.contains("on-" + n)) return open();
-    set.classList.add("busy-" + n);
-    timer = setTimeout(open, 600);
+    hand = true;
+    set.classList.remove("press", "front-1", "front-2", "front-3");
+    set.classList.add("live", "hand", "front-" + b.dataset.pick);
   };
   // start over, or at the step someone chose
   const begin = () => { clear(); while (at < from) turn(); from = 0; };
