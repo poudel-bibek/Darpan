@@ -24,17 +24,13 @@
 <body>
 {% include icons.html %}
 <a class="skip" href="#main">Skip to content</a>
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="./"><img src="logo.svg" alt="" width="26" height="26">Darpan</a>
-    <nav aria-label="Main">
-      <a class="wide" href="./#features">Features</a>
-      <a href="changelog.html"{% if page.name == "changelog.html" %} aria-current="page"{% endif %}>Changelog</a>
-      <a class="wide" href="{{ site.code }}">GitHub</a>
-    </nav>
-    <a class="btn main small" href="./#download">Download</a>
-  </div>
-</header>
+<header class="top"><div class="wrap"><a class="brand" href="./"><img src="logo.svg" alt="" width="30" height="30">Darpan</a></div></header>
+<div class="menu"><nav aria-label="Main">
+  <a class="wide" href="./#features">Features</a>
+  <a href="changelog.html"{% if page.name == "changelog.html" %} aria-current="page"{% endif %}>Changelog</a>
+  <a class="wide" href="{{ site.code }}">GitHub</a>
+  <a class="get" href="./#download">Download</a>
+</nav></div>
 <main id="main">
 {{ content }}
 </main>
